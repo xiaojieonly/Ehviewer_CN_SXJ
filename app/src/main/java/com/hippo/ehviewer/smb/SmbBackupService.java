@@ -36,6 +36,9 @@ import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.ui.MainActivity;
 import com.hippo.unifile.UniFile;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -49,6 +52,7 @@ public class SmbBackupService extends Service {
     private static final int NOTIFICATION_ID = 0x734D62; // "Smb"
     private static final String ACTION_START = "com.hippo.ehviewer.smb.START";
     private static final String ACTION_CANCEL = "com.hippo.ehviewer.smb.CANCEL";
+    private static final String EXTRA_AGGRESSIVE = "aggressive";
 
     private static final AtomicBoolean sRunning = new AtomicBoolean(false);
 
@@ -57,14 +61,20 @@ public class SmbBackupService extends Service {
     private ExecutorService mExecutor;
     private PowerManager.WakeLock mWakeLock;
     private volatile boolean mCancelled;
+    private volatile boolean mAggressive;
 
     public static boolean isRunning() {
         return sRunning.get();
     }
 
     public static void start(Context context) {
+        startWithAggressive(context, false);
+    }
+
+    public static void startWithAggressive(Context context, boolean aggressive) {
         Intent intent = new Intent(context, SmbBackupService.class);
         intent.setAction(ACTION_START);
+        intent.putExtra(EXTRA_AGGRESSIVE, aggressive);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent);
         } else {
@@ -121,6 +131,7 @@ public class SmbBackupService extends Service {
 
         if (sRunning.compareAndSet(false, true)) {
             mCancelled = false;
+            mAggressive = intent != null && intent.getBooleanExtra(EXTRA_AGGRESSIVE, false);
             startForeground(NOTIFICATION_ID, mBuilder.build());
             acquireWakeLock();
             mExecutor.execute(this::doSync);
@@ -131,22 +142,29 @@ public class SmbBackupService extends Service {
     }
 
     private void doSync() {
+        Log.d(TAG, "doSync started");
         SmbBackupSettings backupSettings = new SmbBackupSettings(this);
         SmbConfig config = backupSettings.loadConfigIfEnabled();
         if (config == null) {
+            Log.d(TAG, "config is null, aborting");
             finish(null);
             return;
         }
+        Log.d(TAG, "config loaded: " + config.getHost() + "/" + config.getShare());
 
         UniFile localDir = Settings.getDownloadLocation();
-        if (localDir == null || !localDir.isDirectory()
+        Log.d(TAG, "download location: " + (localDir != null ? localDir.getUri() : "null"));
+        if (localDir == null
                 || (localDir.getUri() != null && "smb".equals(localDir.getUri().getScheme()))) {
+            Log.d(TAG, "local dir is null or SMB - aborting");
             finish(null);
             return;
         }
 
         UniFile[] localDirs = localDir.listFiles();
+        Log.d(TAG, "found " + (localDirs != null ? localDirs.length : 0) + " directories");
         if (localDirs == null || localDirs.length == 0) {
+            Log.d(TAG, "no directories found - aborting");
             finish(new int[]{0, 0});
             return;
         }
@@ -154,6 +172,9 @@ public class SmbBackupService extends Service {
         int total = localDirs.length;
         int successCount = 0;
         int failCount = 0;
+
+        boolean aggressiveMode = mAggressive;
+        long ramBufferSize = aggressiveMode ? backupSettings.getRamBufferSize(this) : 0;
 
         SmbConnection connection = new SmbConnection(config);
         try {
@@ -195,8 +216,13 @@ public class SmbBackupService extends Service {
                                 fileIdx++;
                                 updateNotification(i + 1, total,
                                         dirname + " (" + fileIdx + "/" + fileCount + ")", 0);
-                                try (InputStream is = file.openInputStream()) {
-                                    connection.writeFile(filePath, is);
+                                
+                                if (aggressiveMode && ramBufferSize > 0) {
+                                    uploadWithRamBuffer(connection, file, filePath, ramBufferSize);
+                                } else {
+                                    try (InputStream is = file.openInputStream()) {
+                                        connection.writeFile(filePath, is);
+                                    }
                                 }
                             }
                         }
@@ -215,6 +241,33 @@ public class SmbBackupService extends Service {
         }
 
         finish(new int[]{successCount, failCount});
+    }
+
+    private void uploadWithRamBuffer(SmbConnection connection, UniFile file, String smbPath, long bufferSize) throws IOException {
+        byte[] buffer = new byte[(int) Math.min(bufferSize, Integer.MAX_VALUE)];
+        java.io.ByteArrayOutputStream ramBuffer = new java.io.ByteArrayOutputStream();
+        long flushThreshold = bufferSize / 2; // 50% threshold
+        
+        try (InputStream is = file.openInputStream()) {
+            int bytesRead;
+            while ((bytesRead = is.read(buffer)) != -1) {
+                ramBuffer.write(buffer, 0, bytesRead);
+                if (ramBuffer.size() >= flushThreshold) {
+                    flushRamBufferToSmb(connection, smbPath, ramBuffer);
+                    ramBuffer.reset();
+                }
+            }
+            if (ramBuffer.size() > 0) {
+                flushRamBufferToSmb(connection, smbPath, ramBuffer);
+            }
+        }
+    }
+
+    private void flushRamBufferToSmb(SmbConnection connection, String smbPath, java.io.ByteArrayOutputStream ramBuffer) throws IOException {
+        byte[] data = ramBuffer.toByteArray();
+        try (InputStream is = new java.io.ByteArrayInputStream(data)) {
+            connection.writeFile(smbPath, is);
+        }
     }
 
     private void updateNotification(int current, int total, String text, int speedBps) {
