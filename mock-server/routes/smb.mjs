@@ -9,7 +9,7 @@ let smbConfig = {
   host: '<lan-host>0',
   port: 445,
   share: 'backups',
-  path: 'ehviewer',
+  path: 'anotherviewer',
   loginMode: 'GUEST',
   username: null,
   enabled: false,
