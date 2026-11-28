@@ -27,9 +27,12 @@ import com.hippo.anotherviewer.client.SiteCacheKeyFactory;
 import com.hippo.anotherviewer.client.data.GalleryInfo;
 import com.hippo.anotherviewer.dao.DownloadInfo;
 import com.hippo.anotherviewer.dao.HistoryInfo;
+import com.hippo.anotherviewer.spider.SpiderDen;
 import com.hippo.beerbelly.BeerBelly;
 import com.hippo.conaco.Conaco;
 import com.hippo.lib.image.Image;
+import com.hippo.unifile.UniFile;
+import com.hippo.lib.yorozuya.IOUtils;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -90,6 +93,7 @@ final class WebUiThumbPrefetcher {
             if (count > 0) {
                 belly.flush();
             }
+            prefetchDownloadCovers(context, config, client);
         } catch (Throwable ignored) {
             // Best-effort: sync must not fail because of thumbnail prefetch.
         }
@@ -128,6 +132,87 @@ final class WebUiThumbPrefetcher {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static void prefetchDownloadCovers(Context context, WebUiConfig config, OkHttpClient client) {
+        try {
+            List<DownloadInfo> downloads = SiteDB.getAllDownloadInfo();
+            if (downloads == null || downloads.isEmpty()) {
+                return;
+            }
+            int count = 0;
+            for (DownloadInfo info : downloads) {
+                if (count >= 50) {
+                    break;
+                }
+                if (info == null || info.gid <= 0) {
+                    continue;
+                }
+                if (info.state != DownloadInfo.STATE_FINISH) {
+                    continue;
+                }
+                try {
+                    SpiderDen den = new SpiderDen(info);
+                    UniFile dir = den.getDownloadDir();
+                    if (dir == null || !dir.isDirectory()) {
+                        continue;
+                    }
+                    if (SpiderDen.findImageFile(dir, 0) != null) {
+                        continue;
+                    }
+                    if (fetchCoverToDir(config, info.gid, dir)) {
+                        count++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean fetchCoverToDir(WebUiConfig config, long gid, UniFile dir) {
+        try (Response response = WebUiApiClient.fetchImage(config, gid, 0)) {
+            if (response == null || !response.isSuccessful()) {
+                return false;
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                return false;
+            }
+            String ext = extensionFromContentType(response.header("Content-Type"));
+            if (ext == null) {
+                ext = ".jpg";
+            }
+            String filename = String.format(java.util.Locale.US, "%08d%s", 1, ext);
+            UniFile file = dir.createFile(filename);
+            if (file == null) {
+                return false;
+            }
+            java.io.OutputStream os = null;
+            try {
+                os = file.openOutputStream();
+                IOUtils.copy(body.byteStream(), os);
+                os.flush();
+                return true;
+            } finally {
+                IOUtils.closeQuietly(os);
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String extensionFromContentType(String contentType) {
+        if (contentType == null) {
+            return null;
+        }
+        int semicolon = contentType.indexOf(';');
+        String mime = semicolon >= 0 ? contentType.substring(0, semicolon).trim() : contentType.trim();
+        String ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+        if (ext != null) {
+            return "." + ext;
+        }
+        return null;
     }
 
     private static String buildRequestUrl(WebUiConfig config, String originalUrl) {
