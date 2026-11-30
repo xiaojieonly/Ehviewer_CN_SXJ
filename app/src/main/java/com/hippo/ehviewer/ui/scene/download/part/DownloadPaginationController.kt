@@ -109,22 +109,21 @@ class DownloadPaginationController(private val mHost: Host) {
         }
         paginationIndicator!!.visibility = View.VISIBLE
         needInitPageSize = true
-        paginationIndicator!!.initPaginationIndicator(
-            pageSize,
-            perPageCountChoices,
-            list.size,
-            indexPage
-        )
-        //        mPaginationIndicator.setTotalCount();
-        paginationIndicator!!.setListener(myPageChangeListener)
-
-        // 同步分页监听器的状态
+        // 先挂上监听并同步当前页，初始化回调才能清掉同页回声，而不是把标记留到下次翻页
         if (myPageChangeListener != null) {
             myPageChangeListener!!.indexPage = indexPage
             myPageChangeListener!!.pageSize = pageSize
             myPageChangeListener!!.isNeedInitPage = this.isNeedInitPage
             myPageChangeListener!!.isDoNotScroll = doNotScroll
         }
+        paginationIndicator!!.setListener(myPageChangeListener)
+        paginationIndicator!!.initPaginationIndicator(
+            pageSize,
+            perPageCountChoices,
+            list.size,
+            indexPage
+        )
+        isNeedInitPage = false
     }
 
     @SuppressLint("NotifyDataSetChanged")
