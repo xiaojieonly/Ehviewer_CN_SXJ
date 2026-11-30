@@ -94,10 +94,7 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
         if (imageResolution != null) {
             imageResolution.setSummary(getString(R.string.settings_download_image_resolution_summary, Settings.getImageResolution()));
         }
-        if (downloadTimeout != null) {
-            String timeoutStr = Settings.getDownloadTimeout() == 0 ? getString(R.string.download_timeout_unlimited) : String.valueOf(Settings.getDownloadTimeout());
-            downloadTimeout.setSummary(getString(R.string.settings_download_timeout_summary, timeoutStr));
-        }
+        updateDownloadTimeoutSummary(downloadTimeout);
         if(preloadImage != null){
             preloadImage.setSummary(getString(R.string.settings_download_preload_image_summary, String.valueOf(Settings.getPreloadImage())));
         }
@@ -335,10 +332,26 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
         }else if (Settings.KEY_DOWNLOAD_TIMEOUT.equals(key)) {
             if (newValue instanceof String) {
                 Settings.setDownloadTimeout(toTimeoutTime(newValue));
+                updateDownloadTimeoutSummary(preference);
             }
             return true;
         }
         return false;
+    }
+
+    /**
+     * 刷新下载超时摘要。0 表示仍使用客户端默认的 10 秒读超时，不写成不限时。
+     */
+    private void updateDownloadTimeoutSummary(@Nullable Preference preference) {
+        if (preference == null) {
+            return;
+        }
+        if (Settings.getDownloadTimeout() == 0) {
+            preference.setSummary(getString(R.string.settings_download_timeout_summary_default));
+        } else {
+            preference.setSummary(getString(R.string.settings_download_timeout_summary,
+                    String.valueOf(Settings.getDownloadTimeout())));
+        }
     }
 
     private int toTimeoutTime(Object newValue) {

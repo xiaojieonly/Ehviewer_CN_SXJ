@@ -72,6 +72,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
@@ -86,15 +87,22 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.Call;
+import okhttp3.Connection;
+import okhttp3.Interceptor;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okio.BufferedSource;
+import okio.ForwardingSource;
+import okio.Okio;
 
 public final class SpiderQueen implements Runnable {
 
@@ -165,8 +173,6 @@ public final class SpiderQueen implements Runnable {
     private volatile int mDownloadPage = -1;
     private final AtomicReference<String> showKey = new AtomicReference<>();
 
-    private final int downloadTimeout;
-
     private long receiveBytesBefore;
 
     private SpiderQueen(EhApplication application, @NonNull GalleryInfo galleryInfo) {
@@ -187,7 +193,6 @@ public final class SpiderQueen implements Runnable {
                 0, TimeUnit.SECONDS, new LinkedBlockingDeque<>(),
                 new PriorityThreadFactory(SpiderWorker.class.getSimpleName(), Process.THREAD_PRIORITY_BACKGROUND));
         mDownloadDelay = Settings.getDownloadDelay();
-        downloadTimeout = Settings.getDownloadTimeout();
     }
 
     @UiThread
@@ -1410,9 +1415,7 @@ public final class SpiderQueen implements Runnable {
                         Log.d(TAG, "Start download image " + index);
                     }
 
-                    // disable Call Timeout for image-downloading requests
-                    Call call = mHttpClient.newBuilder()
-                            .callTimeout(downloadTimeout, TimeUnit.SECONDS).build()
+                    Call call = newImageDownloadClient()
                             .newCall(new EhRequestBuilder(targetImageUrl, referer).build());
                     Response response = call.execute();
                     ResponseBody responseBody = response.body();
@@ -1903,6 +1906,119 @@ public final class SpiderQueen implements Runnable {
 
             if (DEBUG_LOG) {
                 Log.i(TAG, Thread.currentThread().getName() + ": end");
+            }
+        }
+    }
+
+    /**
+     * 为这一张图创建客户端。设置大于 0 时作为读超时，连续这段时间没有新字节就中断；
+     * 0 沿用 {@code mHttpClient} 默认的 10 秒，避免 OkHttp 把 {@code readTimeout(0)} 当成不限时。
+     */
+    private OkHttpClient newImageDownloadClient() {
+        int readTimeoutSeconds = Settings.getDownloadTimeout();
+        if (readTimeoutSeconds <= 0) {
+            return mHttpClient;
+        }
+        return mHttpClient.newBuilder()
+                .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+                .addNetworkInterceptor(chain -> applyHttp1ReadTimeout(chain, readTimeoutSeconds))
+                .build();
+    }
+
+    /**
+     * 复用的 HTTP/1.1 连接不会随本次 {@code readTimeout} 更新 SO_TIMEOUT。
+     * 只改这一次请求，并在响应体关闭后恢复，HTTP/2 的 socket 超时必须保持 0。
+     */
+    private static Response applyHttp1ReadTimeout(Interceptor.Chain chain, int readTimeoutSeconds) throws IOException {
+        Connection connection = chain.connection();
+        if (connection == null) {
+            return chain.proceed(chain.request());
+        }
+        Protocol protocol = connection.protocol();
+        if (protocol != Protocol.HTTP_1_1 && protocol != Protocol.HTTP_1_0) {
+            return chain.proceed(chain.request());
+        }
+        Socket socket = connection.socket();
+        int previousTimeoutMillis = socket.getSoTimeout();
+        socket.setSoTimeout((int) TimeUnit.SECONDS.toMillis(readTimeoutSeconds));
+        try {
+            Response response = chain.proceed(chain.request());
+            ResponseBody body = response.body();
+            if (body == null) {
+                restoreReadTimeout(socket, previousTimeoutMillis);
+                return response;
+            }
+            return response.newBuilder()
+                    .body(new RestoreSocketTimeoutResponseBody(body, socket, previousTimeoutMillis))
+                    .build();
+        } catch (IOException e) {
+            restoreReadTimeout(socket, previousTimeoutMillis);
+            throw e;
+        }
+    }
+
+    /**
+     * 把 socket 读超时恢复为借出前的值。连接已经关闭时忽略失败。
+     */
+    private static void restoreReadTimeout(Socket socket, int timeoutMillis) {
+        try {
+            socket.setSoTimeout(timeoutMillis);
+        } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * 在响应体关闭时恢复 HTTP/1.1 连接原来的读超时，避免本次下载的超时留在连接池里。
+     * 关闭流或关闭响应都会走到这里，并且先恢复超时再释放连接。
+     */
+    private static final class RestoreSocketTimeoutResponseBody extends ResponseBody {
+        private final ResponseBody delegate;
+        private final Socket socket;
+        private final int previousTimeoutMillis;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private BufferedSource bufferedSource;
+
+        RestoreSocketTimeoutResponseBody(ResponseBody delegate, Socket socket, int previousTimeoutMillis) {
+            this.delegate = delegate;
+            this.socket = socket;
+            this.previousTimeoutMillis = previousTimeoutMillis;
+        }
+
+        @Nullable
+        @Override
+        public MediaType contentType() {
+            return delegate.contentType();
+        }
+
+        @Override
+        public long contentLength() {
+            return delegate.contentLength();
+        }
+
+        @Override
+        public BufferedSource source() {
+            synchronized (this) {
+                if (bufferedSource == null) {
+                    bufferedSource = Okio.buffer(new ForwardingSource(delegate.source()) {
+                        @Override
+                        public void close() throws IOException {
+                            if (!closed.compareAndSet(false, true)) {
+                                return;
+                            }
+                            restoreReadTimeout(socket, previousTimeoutMillis);
+                            super.close();
+                        }
+                    });
+                }
+                return bufferedSource;
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                source().close();
+            } catch (IOException ignored) {
             }
         }
     }

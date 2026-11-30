@@ -1553,11 +1553,11 @@ public class Settings {
 
     public static final String KEY_DOWNLOAD_TIMEOUT = "download_timeout";
 
-    public static int DEFAULT_DOWNLOAD_TIMEOUT = 0;
+    public static int DEFAULT_DOWNLOAD_TIMEOUT = 10;
 
     public static int getDownloadTimeout() {
-        int size = getIntFromStr(KEY_DOWNLOAD_TIMEOUT, DEFAULT_DOWNLOAD_TIMEOUT);
-        return Math.max(size, DEFAULT_DOWNLOAD_TIMEOUT);
+        int timeout = getIntFromStr(KEY_DOWNLOAD_TIMEOUT, DEFAULT_DOWNLOAD_TIMEOUT);
+        return timeout < 0 ? DEFAULT_DOWNLOAD_TIMEOUT : timeout;
     }
 
     public static void setDownloadTimeout(int value) {
