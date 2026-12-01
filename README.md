@@ -21,17 +21,17 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 点击前往下载：
 
 [//]: # (- [Appteka]&#40;https://appteka.store/app/acdr168648&#41;)
-- [百度云](https://pan.baidu.com/s/1eMMJond8VgWFuoxInMy4Ag) 提取码：miuj
-- [夸克网盘](https://pan.quark.cn/s/d19c3f5a1201) 提取码：zA7u
-- [蓝奏云](https://wwbfg.lanzoum.com/i2Oa14i27fxa)，电脑端可正常下载 提取码：5tk7
+- [百度云](https://pan.baidu.com/s/1s0TFiOEm7EbkqZYUD6n38Q) 提取码：1ck3
+- [夸克网盘](https://pan.quark.cn/s/b0242bf50531) 提取码：Mfwv
+- [蓝奏云](https://wwbfg.lanzoum.com/iw6C74i26idc)，电脑端可正常下载 提取码：60u7
 - [GitHub](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases)
-- Torrent链接:magnet:?xt=urn:btih:7c0ec2c24545cab0f4ae311c92884c8b313c7794&xt=urn:btmh:1220db2a8f1231383c3df113ba7676b690763324878704998fb5ff75909d7ffbdb72&dn=EhViewer-2.0.2.10.apk&xl=28213498
+- Torrent链接:magnet:?xt=urn:btih:63f945e7ce4190746b3d0570c6d28f3be1893388&xt=urn:btmh:1220c0645a177992eaa12e699a4afd80ffb3cf17c13f4a405e6be3a577aa246f8979&dn=EhViewer-2.0.2.9.apk&xl=28213483
 
 
 # Changelog
 
 ## 2026/12/01
-### 新版发布2.0.2.10
+### 新版发布2.0.2.9
 - 改进 GLRootView 与 GalleryActivity 中的 EGL 显示初始化与错误处理
 - 为目录获取方法增加 sContext 空值检查
 - 增加分页分割检查与复制方法，改进状态管理
