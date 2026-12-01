@@ -1,15 +1,16 @@
 {
-  "version": "2.0.2.7",
+  "version": "2.0.2.8",
   "versionCode": 111,
   "mustUpdate": false,
   "updateContent": {
     "fileDownloadUrl": "",
-    "title": "新版发布2.0.2.6",
+    "title": "新版发布2.0.2.8",
     "content": [
-      "添加本地导入筛选功能",
-      "修复导入本地画廊信息时可能崩溃的问题",
-      "新增从 CBOR 格式读取本地画廊的功能",
-      "汞齐 ：avoid leaking the buffer global ref in create stream helpers (#2878)"
+      "改进 GLRootView 与 GalleryActivity 中的 EGL 显示初始化与错误处理",
+      "为目录获取方法增加 sContext 空值检查",
+      "增加分页分割检查与复制方法，改进状态管理",
+      "更新下载超时设置并改进相关界面处理",
+      "重构 DownloadsScene 与 DownloadPaginationController 的分页处理"
     ]
   }
 }

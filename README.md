@@ -21,14 +21,23 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 点击前往下载：
 
 [//]: # (- [Appteka]&#40;https://appteka.store/app/acdr168648&#41;)
-- [百度云](https://pan.baidu.com/s/1Vp7H8NhuUix33BZCpfX_pA) 提取码：26d1
-- [夸克网盘](https://pan.quark.cn/s/a2a1bdc3a742) 提取码：S31f
-- [蓝奏云](https://wwbfg.lanzoum.com/i4AyK4eewfmh)，电脑端可正常下载 提取码：f3bu
+- [百度云](https://pan.baidu.com/s/1s2BwOvImQAN4cfnowOiOew) 提取码：pbkt
+- [夸克网盘](https://pan.quark.cn/s/d01147147d8a) 提取码：JREd
+- [蓝奏云](https://wwbfg.lanzoum.com/iIuSb4i1cayf)，电脑端可正常下载 提取码：a4cv
 - [GitHub](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases)
-- Torrent链接:magnet:?xt=urn:btih:9952183b0cfe6436777c0e98647b3b679918d3fa&xt=urn:btmh:12204c2d4243e981d7677c80bb16bcc1192051fe5b85569905974fd152a54682ecf6&dn=EhViewer-2.0.2.7.apk&xl=28245951
+- Torrent链接:magnet:?xt=urn:btih:c2986a2e5890c7bb172788eaec6c57017d5e6a28&xt=urn:btmh:122002981bd5df343f013f2d607116a890a703075c2aa8db60775fce952c104d1599&dn=EhViewer-2.0.2.8.apk&xl=28213489
 
 
 # Changelog
+
+## 2026/12/01
+### 新版发布2.0.2.8
+- 改进 GLRootView 与 GalleryActivity 中的 EGL 显示初始化与错误处理
+- 为目录获取方法增加 sContext 空值检查
+- 增加分页分割检查与复制方法，改进状态管理
+- 更新下载超时设置并改进相关界面处理
+- 重构 DownloadsScene 与 DownloadPaginationController 的分页处理
+
 
 ## 2026/11/02
 ### 新版发布2.0.2.7
@@ -36,6 +45,12 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 - 修复导入本地画廊信息时可能崩溃的问题
 - 新增从 CBOR 格式读取本地画廊的功能
 - 汞齐 ：avoid leaking the buffer global ref in create stream helpers (#2878)
+- [百度云](https://pan.baidu.com/s/1Vp7H8NhuUix33BZCpfX_pA) 提取码：26d1
+- [夸克网盘](https://pan.quark.cn/s/a2a1bdc3a742) 提取码：S31f
+- [蓝奏云](https://wwbfg.lanzoum.com/i4AyK4eewfmh)，电脑端可正常下载 提取码：f3bu
+- [GitHub](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases)
+- Torrent链接:magnet:?xt=urn:btih:9952183b0cfe6436777c0e98647b3b679918d3fa&xt=urn:btmh:12204c2d4243e981d7677c80bb16bcc1192051fe5b85569905974fd152a54682ecf6&dn=EhViewer-2.0.2.7.apk&xl=28245951
+
 
 ## 2026/10/21
 ### 新版发布2.0.2.6 
