@@ -156,6 +156,8 @@ public final class SpiderQueen implements Runnable {
     private final Object showKeyLock = new Object();
     // Store page error
     private final ConcurrentHashMap<Integer, String> mPageErrorMap = new ConcurrentHashMap<>();
+    // 解码失败后已经自动重下过的页，同一轮阅读或下载里每页只重试一次
+    private final SparseBooleanArray mDecodeRetried = new SparseBooleanArray();
     // Store page download percent
     private final ConcurrentHashMap<Integer, Float> mPagePercentMap = new ConcurrentHashMap<>();
     private final List<OnSpiderListener> mSpiderListeners = new ArrayList<>();
@@ -1538,8 +1540,6 @@ public final class SpiderQueen implements Runnable {
                     }
 
                     OutputStreamPipe osPipe = null;
-                    try {
-                        // Get out put pipe
                         osPipe = mSpiderDen.openOutputStreamPipe(index, extension);
                         if (osPipe == null) {
                             // Can't get pipe
@@ -1651,6 +1651,8 @@ public final class SpiderQueen implements Runnable {
                         interrupt = true;
                         error = "Interrupted";
                         break;
+                    }
+
                     }
 
                     if (DEBUG_LOG) {
@@ -1949,8 +1951,6 @@ public final class SpiderQueen implements Runnable {
                 if (is != null) {
                     try {
                         image = Image.decode((FileInputStream) is, false);
-                    } catch (OutOfMemoryError e){
-                        Analytics.recordException(e);
                     } finally {
                         try {
                             is.close();
@@ -1967,6 +1967,8 @@ public final class SpiderQueen implements Runnable {
                 // Notify
                 if (image != null) {
                     notifyGetImageSuccess(index, image);
+                } else {
+                    notifyGetImageFailure(index, error);
                 } else {
                     notifyGetImageFailure(index, error);
                 }

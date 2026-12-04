@@ -959,6 +959,14 @@ public final class MainActivity extends StageActivity
 
     }
 
+    /**
+     * 返回侧栏图片配额控件。归档对话框在页面没有余额时从这里读取。
+     */
+    @Nullable
+    public LimitsCountView getLimitsCountView() {
+        return limitsCountView;
+    }
+
     @Override
     public void onDrawerOpened(View drawerView) {
         if (limitsCountView != null) {

@@ -45,6 +45,13 @@ class LimitsCountView : FrameLayout {
 
     private val rows: MutableList<TextView?> = ArrayList()
 
+    /**
+     * 侧栏图片配额就绪后的回调。未登录、关闭显示或请求失败时不会调用。
+     */
+    fun interface ImageLimitsCallback {
+        fun onImageLimits(text: String)
+    }
+
     constructor(context: Context) : super(context) {
         this.context = context
         init(context)
@@ -131,6 +138,30 @@ class LimitsCountView : FrameLayout {
         EhApplication.getEhClient(context).execute(request)
     }
 
+    /**
+     * 读取侧栏已加载的图片配额。已有数据时立即回调；尚未加载则沿用首页请求，成功后再回调。
+     * 未登录、关闭配额显示或请求失败时不回调，调用方应保留原有文案。
+     */
+    fun loadImageLimits(callback: ImageLimitsCallback) {
+        val loaded = homeDetail
+        if (loaded != null) {
+            callback.onImageLimits(loaded.getCountGP(context))
+            return
+        }
+        if (!Settings.isLogin() || !Settings.getShowEhLimits()) {
+            return
+        }
+        if (refreshIcon == null || refreshing == null || limitsCount == null) {
+            return
+        }
+        refreshIcon!!.visibility = GONE
+        refreshing!!.visibility = VISIBLE
+        val request = EhRequest()
+            .setMethod(EhClient.METHOD_GET_HOME)
+            .setCallback(LimitsCountDataListener(context, callback))
+        EhApplication.getEhClient(context).execute(request)
+    }
+
     fun onLoadData(view: View, checkData: Boolean) {
         if (!Settings.isLogin()) {
             return
@@ -198,18 +229,18 @@ class LimitsCountView : FrameLayout {
 
     private fun bindingData() {
         fromGallery!!.text =
-            resources.getString(R.string.from_gallery_visits, homeDetail!!.fromGalleryVisits)
+            resources.getString(R.string.from_gallery_visits, homeDetail!!.getFromGalleryVisits())
         fromTorrent!!.text =
             resources.getString(
                 R.string.from_torrent_completions,
-                homeDetail!!.fromTorrentCompletions
+                homeDetail!!.getFromTorrentCompletions()
             )
         fromDownload!!.text =
-            resources.getString(R.string.from_archive_download, homeDetail!!.fromArchiveDownloads)
+            resources.getString(R.string.from_archive_download, homeDetail!!.getFromArchiveDownloads())
         fromHentai!!.text =
-            resources.getString(R.string.from_hentai_home, homeDetail!!.fromHentaiAtHome)
+            resources.getString(R.string.from_hentai_home, homeDetail!!.getFromHentaiAtHome())
         //        currentPower.setText(getResources().getString(R.string.current_moderation_power, homeDetail.getCurrentModerationPower()));
-        resetLimits!!.text = resources.getString(R.string.reset_cost, homeDetail!!.resetCost)
+        resetLimits!!.text = resources.getString(R.string.reset_cost, homeDetail!!.getResetCost())
     }
 
     fun hide() {
@@ -275,6 +306,7 @@ class LimitsCountView : FrameLayout {
     protected inner class LimitsCountDataListener : EhClient.Callback<HomeDetail> {
         private val context: Context
         private var view: View? = null
+        private var imageLimitsCallback: ImageLimitsCallback? = null
 
         constructor(context: Context) {
             this.context = context
@@ -285,12 +317,20 @@ class LimitsCountView : FrameLayout {
             this.view = view
         }
 
+        constructor(context: Context, imageLimitsCallback: ImageLimitsCallback) {
+            this.context = context
+            this.imageLimitsCallback = imageLimitsCallback
+        }
+
         override fun onSuccess(result: HomeDetail) {
             homeDetail = result
-            limitsCount!!.text = homeDetail!!.getImageLimits(context)
+            val limitsText = homeDetail!!.getImageLimits(context)
+            val getCountGP = homeDetail!!.getCountGP(context)
+            limitsCount!!.text = limitsText
             refreshIcon!!.visibility = VISIBLE
             refreshing!!.visibility = GONE
             bindingData()
+            imageLimitsCallback?.onImageLimits(getCountGP)
             if (view != null && gone) {
                 onClick(view!!)
             }

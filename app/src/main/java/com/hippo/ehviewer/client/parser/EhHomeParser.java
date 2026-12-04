@@ -93,8 +93,8 @@ public class EhHomeParser {
         long used = NumberUtils.parseLongSafely(getGroupIntString(1,matcher), -1L);
         long total = NumberUtils.parseLongSafely(getGroupIntString(2,matcher), -1L);
         long resetCost = NumberUtils.parseLongSafely(getGroupIntString(3,matcher), -1L);
-        homeDetail.setUsed(used);
-        homeDetail.setTotal(total);
+        homeDetail.used = used;
+        homeDetail.total = total;
         homeDetail.setResetCost(resetCost);
     }
 

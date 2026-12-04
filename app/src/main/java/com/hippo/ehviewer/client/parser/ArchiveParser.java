@@ -18,15 +18,12 @@ package com.hippo.ehviewer.client.parser;
 
 import android.util.Pair;
 
-import com.hippo.ehviewer.Settings;
-import com.hippo.ehviewer.client.EhUrl;
 import com.hippo.ehviewer.client.data.ArchiverData;
-import com.hippo.network.UrlBuilder;
 
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
-import org.w3c.dom.NodeList;
+import org.jsoup.select.Elements;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -60,42 +57,73 @@ public class ArchiveParser {
 
     public static ArchiverData parseArchiver(String body) {
         ArchiverData data = new ArchiverData();
+        if (body == null || body.isEmpty()) {
+            return data;
+        }
         Document document = Jsoup.parse(body);
-        if (Settings.getGallerySite() == EhUrl.SITE_E) {
-            try {
-                Element bodyElement = (Element) document.childNode(2).childNode(3).childNode(1);
-                data.funds = bodyElement.child(2).text();
-
-                Element original = bodyElement.child(3).child(0);
-                data.originalCost = original.child(0).child(0).text();
-                data.originalSize = original.child(2).child(0).text();
-                data.originalUrl = original.child(1).attr("action");
-
-                Element resample = bodyElement.child(3).child(1);
-                data.resampleCost = resample.child(0).child(0).text();
-                data.resampleSize = resample.child(2).child(0).text();
-                data.resampleUrl = resample.child(1).attr("action");
-            } catch (Exception ignore) {
-            }
-        } else {
-            try {
-                Element bodyElement = (Element) document.childNode(2).childNode(3).childNode(1);
-                data.funds = bodyElement.child(0).text();
-
-                Element original = bodyElement.child(1).child(0);
-                data.originalCost = original.child(0).child(0).text();
-                data.originalSize = original.child(2).child(0).text();
-                data.originalUrl = original.child(1).attr("action");
-
-                Element resample = bodyElement.child(1).child(1);
-                data.resampleCost = resample.child(0).child(0).text();
-                data.resampleSize = resample.child(2).child(0).text();
-                data.resampleUrl = resample.child(1).attr("action");
-            } catch (Exception ignore) {
-            }
+        Element db = document.getElementById("db");
+        if (db == null) {
+            return data;
         }
 
+        Element title = db.selectFirst("h1");
+        if (title != null) {
+            data.galleryName = title.text();
+        }
+        Elements paragraphs = db.select("p");
+        for (int i = 0; i < paragraphs.size(); i++) {
+            String text = paragraphs.get(i).text();
+            if (text.contains("GP")) {
+                data.funds = text;
+                break;
+            }
+        }
+        Elements forms = db.select("form");
+        for (int i = 0; i < forms.size(); i++) {
+            Element form = forms.get(i);
+            Element typeInput = form.selectFirst("input[name=dltype]");
+            if (typeInput == null) {
+                continue;
+            }
+            fillDownloadOption(data, form, typeInput.attr("value"));
+        }
         return data;
+    }
+
+    /**
+     * 从原档或重采样列读取费用、大小和提交地址。费用与大小只保留 strong 中的文字。
+     */
+    private static void fillDownloadOption(ArchiverData data, Element form, String dltype) {
+        Element column = form.parent();
+        if (column == null) {
+            return;
+        }
+        String cost = strongText(column.selectFirst("div"));
+        String size = strongText(column.selectFirst("p"));
+        String url = form.attr("action");
+        if ("org".equals(dltype)) {
+            data.originalCost = cost;
+            data.originalSize = size;
+            data.originalUrl = url;
+        } else if ("res".equals(dltype)) {
+            data.resampleCost = cost;
+            data.resampleSize = size;
+            data.resampleUrl = url;
+        }
+    }
+
+    /**
+     * 读取容器里第一个 strong 的文字。容器不存在或没有 strong 时返回 null。
+     */
+    private static String strongText(Element container) {
+        if (container == null) {
+            return null;
+        }
+        Element strong = container.selectFirst("strong");
+        if (strong == null) {
+            return null;
+        }
+        return strong.text();
     }
 
     public static String parseArchiverDownloadUrl(String body) {

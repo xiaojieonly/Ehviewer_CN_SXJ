@@ -44,6 +44,7 @@ import com.hippo.lib.yorozuya.Utilities;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Locale;
 
@@ -286,8 +287,8 @@ public final class SpiderDen {
             return false;
         }
 
-        // Find image file in download dir
         return findImageFile(dir, index) != null;
+    }
     }
 
     /**
@@ -333,7 +334,6 @@ public final class SpiderDen {
             }
             // Fix extension
             extension = fixExtension(extension);
-            // Copy from cache to download dir
             UniFile file = dir.createFile(generateImageFilename(index, extension));
             if (file == null) {
                 return false;
@@ -342,6 +342,7 @@ public final class SpiderDen {
             IOUtils.copy(pipe.open(), os);
             return true;
         } catch (IOException e) {
+            return false;
             return false;
         } finally {
             IOUtils.closeQuietly(os);
@@ -374,7 +375,6 @@ public final class SpiderDen {
         if (dir == null) {
             return false;
         }
-
         boolean result = false;
         for (int i = 0, n = GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS.length; i < n; i++) {
             String filename = generateImageFilename(index, GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS[i]);
@@ -382,6 +382,7 @@ public final class SpiderDen {
             if (file != null) {
                 result |= file.delete();
             }
+        }
         }
         return result;
     }
@@ -417,11 +418,11 @@ public final class SpiderDen {
             extension = fixExtension(extension);
         }
 
-        UniFile file = dir.createFile(generateImageFilename(index, extension));
         if (file != null) {
             return new UniFileOutputStreamPipe(file);
         } else {
             return null;
+        }
         }
     }
 
