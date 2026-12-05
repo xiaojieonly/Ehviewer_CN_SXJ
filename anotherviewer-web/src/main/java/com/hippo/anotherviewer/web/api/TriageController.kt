@@ -67,12 +67,19 @@ class TriageController(
         @RequestParam(defaultValue = "100") limit: Int,
     ): ResponseEntity<*> {
         val username = usernameProvider.currentUsername()
-        val pageable = PageRequest.of(offset.coerceAtLeast(0), limit.coerceIn(1, 500))
-        val verdict = state.toVerdictFilter()
-            ?: return errorEnvelope(
+        // A5 契约（同 DownloadService.listDownloads）：offset 是行偏移、limit 是
+        // 每页条数；PageRequest 收的是页码，故换算 pageIndex = offset / size。
+        // 直接 PageRequest.of(offset, limit) 会让第 2 页跳过 20×size 行。
+        val size = limit.coerceIn(1, 500)
+        val pageable = PageRequest.of(offset.coerceAtLeast(0) / size, size)
+        val stateFilter = state.toVerdictFilter()
+        if (!stateFilter.valid) {
+            return errorEnvelope(
                 HttpStatus.BAD_REQUEST, "STATE_INVALID",
                 "state 必须是 pending/accepted/rejected/skip/all：$state",
             )
+        }
+        val verdict = stateFilter.verdict
         val page = if (verdict == null) {
             triageRepository.findByUsernameAndDeletedFalseOrderByCreatedAtDesc(username, pageable)
         } else {
@@ -164,14 +171,22 @@ class TriageController(
     // ── 内部 ──
 
     /** state 查询参数 → 落库 verdict 过滤值（null = 不过滤=all）。 */
-    private fun String.toVerdictFilter(): String? = when (trim().lowercase()) {
-        "", "all" -> null
-        "pending" -> "PENDING"
-        "accepted" -> "ACCEPT"
-        "rejected" -> "REJECT"
-        "skip" -> "SKIP"
-        else -> "" // 非法值：空串触发 BAD_REQUEST（区别于 all 的 null）
+    private fun String.toVerdictFilter(): StateFilter = when (trim().lowercase()) {
+        "", "all" -> StateFilter(valid = true, verdict = null)
+        "pending" -> StateFilter(verdict = "PENDING")
+        "accepted", "accept" -> StateFilter(verdict = "ACCEPT")
+        "rejected", "reject" -> StateFilter(verdict = "REJECT")
+        "skip" -> StateFilter(verdict = "SKIP")
+        else -> StateFilter(valid = false)
     }
+
+    /**
+     * state 参数的解析结果。
+     *
+     * 用三元结构而非 `String?`：`null` 既可能是「all（无 verdict 过滤）」也可能是
+     * 「非法值」，两者语义相反，单值无法区分。
+     */
+    private data class StateFilter(val valid: Boolean = true, val verdict: String? = null)
 
     /** triage_decision 行 → 收件箱 DTO（与功能① SubscriptionController 同形）。 */
     private fun TriageDecisionEntity.toDto() = CandidateDto(
