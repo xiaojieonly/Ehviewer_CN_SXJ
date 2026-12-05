@@ -36,6 +36,8 @@ import com.hippo.anotherviewer.spider.SpiderInfo;
 import com.hippo.anotherviewer.webui.WebUiApiClient;
 import com.hippo.anotherviewer.webui.WebUiAutoSyncScheduler;
 import com.hippo.anotherviewer.webui.WebUiConfig;
+import com.hippo.lib.glgallery.GalleryProvider.Listener;
+import com.hippo.lib.glview.image.ImageWrapper;
 import com.hippo.lib.glview.view.GLRoot;
 import com.hippo.lib.image.Image;
 import com.hippo.lib.yorozuya.IOUtils;
@@ -81,8 +83,13 @@ public class WebUiGalleryProvider extends GalleryProvider2 {
 
     /** How long to keep reading direct after the paired server was seen
      *  unreachable, before the server is tried again. Mirrors the Tier-2
-     *  browsing proxy so both surfaces degrade in the same rhythm. */
-    private static final long DEGRADE_WINDOW_MS = 60_000L;
+     *  browsing proxy so both surfaces degrade in the same rhythm. ADR-0007
+     *  D7：60s → 15s；直连读页也失败时进一步缩到
+     *  {@link #FAILED_FALLBACK_RETRY_MS}。 */
+    private static final long DEGRADE_WINDOW_MS = 15_000L;
+
+    /** 降级窗口内直连读页也失败 → 窗口缩到最短（直连无用，尽快回服务器）。 */
+    private static final long FAILED_FALLBACK_RETRY_MS = 3_000L;
 
     private final Context mContext;
     private final GalleryInfo mGalleryInfo;
@@ -126,7 +133,7 @@ public class WebUiGalleryProvider extends GalleryProvider2 {
         mListener = listener;
         SiteGalleryProvider fallback = mFallback;
         if (fallback != null) {
-            fallback.setListener(listener);
+            fallback.setListener(wrapFallbackListener(listener));
         }
     }
 
@@ -365,7 +372,7 @@ public class WebUiGalleryProvider extends GalleryProvider2 {
         fallback = createFallbackProvider();
         mFallback = fallback;
         if (mListener != null) {
-            fallback.setListener(mListener);
+            fallback.setListener(wrapFallbackListener(mListener));
         }
         if (mGLRoot != null) {
             fallback.setGLRoot(mGLRoot);
@@ -415,6 +422,68 @@ public class WebUiGalleryProvider extends GalleryProvider2 {
         }
         new Handler(Looper.getMainLooper()).post(() ->
                 Toast.makeText(app, app.getString(resId), Toast.LENGTH_SHORT).show());
+    }
+
+    /**
+     * 直连 fallback 的监听包装（ADR-0007 D7）：转发全部回调，并在「直连读页
+     * 也失败」时把降级窗口缩到最短——直连并不比服务器好用，下一个页面请求
+     * 尽快回到服务器（「偶发转直连导致不可用」由此在数秒内自愈）。
+     */
+    @Nullable
+    private Listener wrapFallbackListener(@Nullable Listener listener) {
+        return listener == null ? null : new FallbackListener(listener, this::shrinkDegradeWindow);
+    }
+
+    /**
+     * 直连兜底失败：把降级窗口缩到最短，让下一个页面请求尽快回到服务器。
+     * 只缩短、不建立：{@code 0}（未降级）经 min 后仍为 0，过期窗口保持过期。
+     */
+    private void shrinkDegradeWindow() {
+        long target = System.currentTimeMillis() + FAILED_FALLBACK_RETRY_MS;
+        mDegradedUntil.accumulateAndGet(target, Math::min);
+    }
+
+    /** 纯转发壳，唯一附加语义是「直连失败 → 缩窗」。 */
+    private static final class FallbackListener implements Listener {
+
+        private final Listener target;
+        private final Runnable onDirectFailure;
+
+        FallbackListener(@NonNull Listener target, @NonNull Runnable onDirectFailure) {
+            this.target = target;
+            this.onDirectFailure = onDirectFailure;
+        }
+
+        @Override
+        public void onDataChanged() {
+            target.onDataChanged();
+        }
+
+        @Override
+        public void onPageWait(int index) {
+            target.onPageWait(index);
+        }
+
+        @Override
+        public void onPagePercent(int index, float percent) {
+            target.onPagePercent(index, percent);
+        }
+
+        @Override
+        public void onPageSucceed(int index, ImageWrapper image) {
+            target.onPageSucceed(index, image);
+        }
+
+        @Override
+        public void onPageFailed(int index, String error) {
+            onDirectFailure.run();
+            target.onPageFailed(index, error);
+        }
+
+        @Override
+        public void onDataChanged(int index) {
+            target.onDataChanged(index);
+        }
     }
 
     private void decodeAndNotify(int index, InputStreamPipe pipe) {
