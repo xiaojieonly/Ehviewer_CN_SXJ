@@ -226,7 +226,7 @@ STOMP: 新候选/自动下载 → 复用 syncInvalidation 思路或直接 /topic
 
 **已实现但本次不作为验收目标**：② `triage/`（LlmClient/LlmTriageService/TriageBudgetService/TriageScheduler + `llm.*` KV + `ServerAiSettings.vue`）、③ `feedback/`（RuleStat/FeedbackService/BehaviorEventListener）。两者默认关闭（`llm.enabled=false`、`feedback.enabled=false`），编译与测试均绿。
 
-**验收基线**：`:anotherviewer-web:compileKotlin`/`compileTestKotlin` 绿；①②③ 相关 121 例测试全绿；前端 `typecheck` 0 错、`build` 通过、1367 例全绿；模块全量测试 1544 例中 39 例失败，与改动前基线为**同一批**未触碰文件（storage/health/integrity，Windows 路径分隔符等既有问题）。
+**验收基线**：`:anotherviewer-web:compileKotlin`/`compileTestKotlin` 绿；①②③ 相关 119 例测试全绿（6 个类：规则引擎 26 / 预算 15 / 集成 19 / watched 标签 23 / 会话 25 / 反馈 11）；前端 `typecheck` 0 错、`build` 通过、1367 例全绿；模块全量测试 1544 例中 39 例失败，与改动前基线为**同一批**未触碰文件（storage/health/integrity，Windows 路径分隔符等既有问题）。
 
 ## 11. 交付后修补（2026-12-05，commit 480a22a7）
 
