@@ -94,3 +94,23 @@ App 的 EH API 调用（api.php POST）自带 `Origin: https://exhentai.org`，T
 ### 真机评估
 
 在一台 8.8 吋平板宿主上评估（阅读菜单摘要按宿主 xdpi/ydpi 实测换算）：**Surface Duo 2 档展开态拟合后 ≈8.2 吋，约为真机 8.3 吋的 99%**，单面板相应缩至可读宽度；Surface Duo 一档真机展开 8.1 吋。结论：8.8 吋级设备上的模拟尺寸与真机 Duo 展开态基本一致，足以评估 Duo 双页阅读体验。无 Duo 真机时，也可配合微软归档的 Surface Duo 模拟器镜像验证真实 `FoldingFeature` 路径（真实与模拟路径在 splitX 语义上共用同一套双页缝逻辑）。
+
+## 6. GSI / 无 FoldingFeature 的铰链角度兜底（2026-10-18）
+
+在刷 GSI 的 Surface Duo 上实测：vendor overlay 仍把铰链声明为 `fold-[1392,0,1392,1800]`（零宽、occlusion NONE），且 `config_device_state_postures` 把 OPENED 映射为 FLAT；`FoldPolicy` 与 `FoldSplitDetector` 的零宽/非分隔判断会把它拒绝，两栏与阅读器双页因而都退化为单屏。
+
+新增 `ui/pane/DuoHingeMonitor`：按名称查找 `Hinge Angle` 传感器（优先 non-wakeup），`SENSOR_DELAY_UI`，主线程回调；0–10° 与 ≥340° 视为单屏，≤330° 视为双屏，330–340° 用 10° 回差保持；仅在 `DuoSupport.isDuoHardware()` 时启用。
+
+接入：
+
+- `FoldSplitDetector`：`FoldingFeature` 优先；无可用特征时按铰链角度在窗口中心切两栏；角度明确单屏时忽略残留特征。
+- `GalleryActivity`：无可用特征时按角度决定双页/单页，splitX 取窗口中心；转到竖屏自动回单页。
+
+验证（GSI，平放 180°）：主页两栏左栏 1392px，阅读器双页；转竖屏回单页；转回横屏恢复双页。90° 笔记本姿态当前也按双屏处理（若只想让上屏显示，把 `DuoHingeMonitor` 的双屏下限调高即可）。折到背面 360° 时窗口尺寸是否变为单面板尚未实测。
+
+## 7. 双页阅读器的交互修复（2026-10-18）
+
+- **菜单应用不再降回单页**：菜单里的“阅读方向”是单页方向。双页姿态下应用任何设置时保留当前 `LAYOUT_DUAL_PAGE`（`shouldKeepDualPage()` + `rebuildDuoLayout(true)`），音量键翻页等偏好不再顺手打断双页。
+- **双页进度条热区**：双页时底部 25% 全宽可唤出进度条；其余区域仍按左/右 1/3 翻页、上半中间菜单。单页保持原“下半中间”热区。
+- **打码占位不再吞点击**：隐私打码页是不可点击的 error 占位（`GalleryPageView.setError(..., false)`），点击继续走翻页/菜单/进度条，而不是只触发“点击隐藏错误”。
+- **窗口未测量时不动布局**：`applyDuoHingeState()` 在宽/高为 0 时等待 `onLayoutChange`，避免把双页误判成单页。

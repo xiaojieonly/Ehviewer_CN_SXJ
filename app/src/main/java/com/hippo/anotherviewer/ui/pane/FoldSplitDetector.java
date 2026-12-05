@@ -17,6 +17,7 @@
 package com.hippo.anotherviewer.ui.pane;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.util.Log;
 import android.view.View;
@@ -111,6 +112,12 @@ public final class FoldSplitDetector {
     private android.view.View.OnLayoutChangeListener mLayoutListener;
     private int mLastWidth = -1;
     private int mLastHeight = -1;
+    @Nullable
+    private WindowLayoutInfo mLastLayoutInfo;
+    @Nullable
+    private DuoHingeMonitor mHingeMonitor;
+    @Nullable
+    private DuoHingeMonitor.Listener mHingeListener;
 
     private final Consumer<WindowLayoutInfo> mConsumer = this::onLayoutInfoChanged;
 
@@ -147,6 +154,15 @@ public final class FoldSplitDetector {
             };
             content.addOnLayoutChangeListener(mLayoutListener);
         }
+        if (DuoSupport.isDuoHardware()) {
+            DuoHingeMonitor monitor = new DuoHingeMonitor(mActivity);
+            if (monitor.isAvailable()) {
+                mHingeListener = this::onHingeChanged;
+                monitor.addListener(mHingeListener);
+                monitor.start();
+                mHingeMonitor = monitor;
+            }
+        }
     }
 
     /** 重注册窗口布局监听：强制系统重推一次当前折叠几何（含"无分隔"状态）。 */
@@ -181,27 +197,58 @@ public final class FoldSplitDetector {
         mLayoutListener = null;
         mLastWidth = -1;
         mLastHeight = -1;
+        mLastLayoutInfo = null;
+        if (mHingeMonitor != null) {
+            mHingeMonitor.removeListener(mHingeListener);
+            mHingeMonitor.stop();
+            mHingeMonitor = null;
+            mHingeListener = null;
+        }
     }
 
     /** 仅供同包单元测试直调；处理一条窗口布局信息并去重回报。 */
     void onLayoutInfoChanged(@NonNull WindowLayoutInfo info) {
+        mLastLayoutInfo = info;
+        applyLayoutInfo(info);
+    }
+
+    private void onHingeChanged(boolean dual) {
+        applyLayoutInfo(mLastLayoutInfo);
+    }
+
+    private void applyLayoutInfo(@Nullable WindowLayoutInfo info) {
+        DuoHingeMonitor monitor = mHingeMonitor;
+        if (monitor != null && monitor.hasReading() && !monitor.isDual()) {
+            // 角度明确为单屏（合上/折到背面）：忽略可能残留的折叠特征。
+            applySplit(null);
+            return;
+        }
         Split split = null;
-        for (DisplayFeature feature : info.getDisplayFeatures()) {
-            if (feature instanceof FoldingFeature) {
-                FoldingFeature folding = (FoldingFeature) feature;
-                Rect bounds = folding.getBounds();
-                Split candidate = computeSplit(bounds.left, bounds.top, bounds.right, bounds.bottom,
-                        mapOrientation(folding.getOrientation()),
-                        mapState(folding.getState()),
-                        mapOcclusion(folding.getOcclusionType()),
-                        getWindowWidth(), minPaneWidthPx());
-                // 取第一条可用的竖向分隔特征；多个特征时后续的忽略
-                if (candidate != null) {
-                    split = candidate;
-                    break;
+        if (info != null) {
+            for (DisplayFeature feature : info.getDisplayFeatures()) {
+                if (feature instanceof FoldingFeature) {
+                    FoldingFeature folding = (FoldingFeature) feature;
+                    Rect bounds = folding.getBounds();
+                    Split candidate = computeSplit(bounds.left, bounds.top, bounds.right, bounds.bottom,
+                            mapOrientation(folding.getOrientation()),
+                            mapState(folding.getState()),
+                            mapOcclusion(folding.getOcclusionType()),
+                            getWindowWidth(), minPaneWidthPx());
+                    // 取第一条可用的竖向分隔特征；多个特征时后续的忽略
+                    if (candidate != null) {
+                        split = candidate;
+                        break;
+                    }
                 }
             }
         }
+        if (split == null) {
+            split = hingeFallbackSplit();
+        }
+        applySplit(split);
+    }
+
+    private void applySplit(@Nullable Split split) {
         // 去重：窗口布局信息流会重复推送相同状态
         Split last = mLastSplit;
         if (split == null && last == null) {
@@ -215,6 +262,33 @@ public final class FoldSplitDetector {
         // 全局双栏状态：跨屏时列表布局管理器据此钳制单列（见 TwoPaneState）
         TwoPaneState.setActive(split != null);
         mListener.onSplitChanged(split);
+    }
+
+    /**
+     * 系统没有给出可用折叠特征时的 Duo 兜底：铰链角度处于双屏区间且窗口为
+     * 横屏时，按窗口中心切成两栏（Duo 两块面板等宽）。
+     */
+    @Nullable
+    private Split hingeFallbackSplit() {
+        DuoHingeMonitor monitor = mHingeMonitor;
+        if (monitor == null || !monitor.isDual()) {
+            return null;
+        }
+        if (mActivity.getResources().getConfiguration().orientation
+                != Configuration.ORIENTATION_LANDSCAPE) {
+            return null;
+        }
+        int width = getWindowWidth();
+        int minPaneWidth = minPaneWidthPx();
+        if (width <= 0) {
+            return null;
+        }
+        int leftPaneWidth = width / 2;
+        int rightPaneWidth = width - leftPaneWidth;
+        if (leftPaneWidth < minPaneWidth || rightPaneWidth < minPaneWidth) {
+            return null;
+        }
+        return new Split(leftPaneWidth, rightPaneWidth, width);
     }
 
     /**

@@ -93,6 +93,7 @@ import com.hippo.anotherviewer.gallery.GalleryProvider2;
 import com.hippo.anotherviewer.gallery.WebUiGalleryProvider;
 import com.hippo.anotherviewer.spider.SpiderDen;
 import com.hippo.anotherviewer.spider.SpiderInfo;
+import com.hippo.anotherviewer.ui.pane.DuoHingeMonitor;
 import com.hippo.anotherviewer.ui.pane.DuoSupport;
 import com.hippo.anotherviewer.webui.WebUiConfig;
 import com.hippo.anotherviewer.webui.WebUiAutoSyncScheduler;
@@ -207,6 +208,10 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
     private int mLastRootWidth = -1;
     private int mLastRootHeight = -1;
     private WindowInfoTrackerCallbackAdapter mWindowInfoTracker;
+    @Nullable
+    private DuoHingeMonitor mDuoHingeMonitor;
+    @Nullable
+    private DuoHingeMonitor.Listener mDuoHingeListener;
     private final Consumer<WindowLayoutInfo> mWindowLayoutInfoConsumer = info -> {
         if (mGalleryView == null) {
             return;
@@ -234,6 +239,21 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
                         // fold bounds are in window coordinates
                         getWindow().getDecorView().getWidth());
                 break;
+            }
+        }
+        if (DuoSupport.isDuoHardware() && mDuoHingeMonitor != null) {
+            int width = getWindow().getDecorView().getWidth();
+            int height = getWindow().getDecorView().getHeight();
+            if (width <= 0 && mDuoHingeMonitor.hasReading() && mDuoHingeMonitor.isDual()) {
+                // 窗口还没测量完：不要用空特征把布局压成单页，等 onLayoutChange。
+                return;
+            }
+            if (mDuoHingeMonitor.hasReading() && !mDuoHingeMonitor.isDual()) {
+                // 角度明确为单屏（合上/折到背面）：忽略可能残留的折叠特征。
+                splitX = -1;
+            } else if (splitX < 0 && mDuoHingeMonitor.isDual() && width > height) {
+                // 系统没有给出可用折叠特征时，用铰链角度兜底：横屏双屏按窗口中心分页。
+                splitX = width / 2;
             }
         }
         if (DuoSupport.isDuoHardware()) {
@@ -533,6 +553,9 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
                 }
                 mLastRootWidth = width;
                 mLastRootHeight = height;
+                if (mDuoHingeMonitor != null) {
+                    applyDuoHingeState();
+                }
             });
         }
         mGalleryProvider.setListener(mGalleryAdapter);
@@ -670,6 +693,14 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
         if (dual == isDual) {
             return;
         }
+        rebuildDuoLayout(dual);
+    }
+
+    /** 按双页/单页强制重建 GL 内容面板，保留当前页码（调用方已确认需要切换）。 */
+    private void rebuildDuoLayout(boolean dual) {
+        if (mGalleryView == null || mGLRootView == null) {
+            return;
+        }
         // 窗口重排可能已把 GL 视图的瞬时页码重置为 0，用翻页回调的最后已知页码
         int currentIndex = mLastKnownPageIndex >= 0
                 ? mLastKnownPageIndex
@@ -691,6 +722,77 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
         mLayoutMode = layoutMode;
         mSpreadMode = spreadMode;
         updateSlider();
+    }
+
+    /** 启动 Duo 铰链角度监听；系统没有折叠特征时用它兜底双页/单页。 */
+    private void startDuoHingeMonitor() {
+        if (!DuoSupport.isDuoHardware()) {
+            return;
+        }
+        if (mDuoHingeMonitor == null) {
+            DuoHingeMonitor monitor = new DuoHingeMonitor(this);
+            if (!monitor.isAvailable()) {
+                return;
+            }
+            mDuoHingeListener = this::onDuoHingeChanged;
+            monitor.addListener(mDuoHingeListener);
+            mDuoHingeMonitor = monitor;
+        }
+        mDuoHingeMonitor.start();
+    }
+
+    private void stopDuoHingeMonitor() {
+        DuoHingeMonitor monitor = mDuoHingeMonitor;
+        if (monitor == null) {
+            return;
+        }
+        monitor.removeListener(mDuoHingeListener);
+        monitor.stop();
+        mDuoHingeMonitor = null;
+        mDuoHingeListener = null;
+    }
+
+    private void onDuoHingeChanged(boolean dual) {
+        // 等一帧再应用，避免在传感器回调中重建 GL 内容；同时让窗口尺寸稳定。
+        getWindow().getDecorView().post(this::applyDuoHingeState);
+    }
+
+    private void applyDuoHingeState() {
+        if (mGalleryView == null) {
+            return;
+        }
+        DuoHingeMonitor monitor = mDuoHingeMonitor;
+        if (monitor == null) {
+            return;
+        }
+        int width = getWindow().getDecorView().getWidth();
+        int height = getWindow().getDecorView().getHeight();
+        if (width <= 0 || height <= 0) {
+            // 布局还没完成：R.id.main 的 onLayoutChange 会再次调用。
+            return;
+        }
+        boolean dual = monitor.isDual() && width > height;
+        applyDuoPostureLayout(dual);
+        if (mGalleryView != null) {
+            mGalleryView.setSplitX(dual ? width / 2 : -1);
+        }
+    }
+
+    /** 菜单应用后是否应保留当前的双页布局（只看姿态/尺寸，不管菜单里的单页方向）。 */
+    private boolean shouldKeepDualPage(boolean wasDualPage) {
+        if (!wasDualPage) {
+            return false;
+        }
+        int width = getWindow().getDecorView().getWidth();
+        int height = getWindow().getDecorView().getHeight();
+        if (width > 0 && width <= height) {
+            return false;
+        }
+        if (DuoSupport.isDuoHardware() && mDuoHingeMonitor != null) {
+            // 角度已明确单屏（折到背面/合上）时不要恢复双页。
+            return !mDuoHingeMonitor.hasReading() || mDuoHingeMonitor.isDual();
+        }
+        return true;
     }
 
     /** 重注册折叠信息监听：Duo 上窗口尺寸变化不会触发推送，重注册可强制刷新一次几何。 */
@@ -720,6 +822,7 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
             mWindowInfoTracker.removeWindowLayoutInfoListener(mWindowLayoutInfoConsumer);
             mWindowInfoTracker = null;
         }
+        stopDuoHingeMonitor();
         if (!transferService.isShutdown()) {
             transferService.shutdown();
             transferService = null;
@@ -769,6 +872,7 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
     protected void onPause() {
         super.onPause();
 
+        stopDuoHingeMonitor();
         if (mGLRootView != null) {
             mGLRootView.onPause();
         }
@@ -788,6 +892,7 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
         if (mGLRootView != null) {
             mGLRootView.onResume();
         }
+        startDuoHingeMonitor();
     }
 
     @Override
@@ -1586,6 +1691,10 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
             if (mGalleryView == null) {
                 return;
             }
+            // 菜单里的“阅读方向”是单页方向。Duo/折叠设备当前处于双页时，
+            // 应用设置不能顺手把布局降回单页（否则改任何一项都会回单屏）。
+            boolean wasDualPage = mLayoutMode == GalleryView.LAYOUT_DUAL_PAGE
+                    || mGalleryView.getLayoutMode() == GalleryView.LAYOUT_DUAL_PAGE;
 
             int screenRotation = mScreenRotation.getSelectedItemPosition();
             int layoutMode = GalleryView.sanitizeLayoutMode(mReadingDirection.getSelectedItemPosition());
@@ -1668,6 +1777,11 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
             // Update slider
             mLayoutMode = layoutMode;
             updateSlider();
+
+            // 双页姿态下菜单只改“单页方向”等偏好，不能改变当前的双页布局。
+            if (shouldKeepDualPage(wasDualPage)) {
+                rebuildDuoLayout(true);
+            }
 
             if (oldReadingFullscreen != readingFullscreen) {
                 recreate();
