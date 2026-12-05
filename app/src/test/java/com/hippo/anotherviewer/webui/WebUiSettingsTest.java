@@ -235,4 +235,50 @@ public class WebUiSettingsTest {
                 .edit().putInt("client_tier", -1).commit();
         assertEquals(1, settings.clientTier());
     }
+
+    // ----- ADR-0007 网络归属 -----
+
+    @Test
+    public void testCellularSyncDefaultsOffAndRoundTrips() {
+        assertEquals("蜂窝默认不访问服务器（敏感应用 + 局域网服务器不可达）",
+                false, settings.cellularSyncAllowed());
+
+        settings.setCellularSyncAllowed(true);
+        assertEquals(true, settings.cellularSyncAllowed());
+    }
+
+    @Test
+    public void testPairedSubnetScopedPerServer() {
+        assertEquals("未记录 = null（门控按异网络处理并等待自愈补录）",
+                null, settings.pairedSubnet(serverA.baseUrl()));
+
+        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+
+        assertEquals("<lan-subnet>/24", settings.pairedSubnet(serverA.baseUrl()));
+        assertEquals("按 baseUrl 作用域：不泄漏到另一台服务器",
+                null, settings.pairedSubnet(serverB.baseUrl()));
+    }
+
+    @Test
+    public void testSaveConfigWithoutWifiKeepsExistingFingerprint() {
+        // Robolectric 默认无 Wi-Fi 网络：saveConfig 的重录分支拿不到子网，
+        // 必须「保留旧值」而不是擦除（保存发生在蜂窝下时旧指纹仍有效）。
+        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+
+        settings.saveConfig(serverA);
+
+        assertEquals("<lan-subnet>/24", settings.pairedSubnet(serverA.baseUrl()));
+    }
+
+    @Test
+    public void testClearConfigWipesFingerprintAndCellularFlag() {
+        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+        settings.setCellularSyncAllowed(true);
+        settings.saveConfig(serverA);
+
+        settings.clearConfig();
+
+        assertEquals(null, settings.pairedSubnet(serverA.baseUrl()));
+        assertEquals(false, settings.cellularSyncAllowed());
+    }
 }

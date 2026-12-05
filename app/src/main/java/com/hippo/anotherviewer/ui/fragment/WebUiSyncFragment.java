@@ -41,7 +41,9 @@ import androidx.preference.SwitchPreferenceCompat;
 import com.hippo.anotherviewer.R;
 import com.hippo.anotherviewer.webui.PreferenceSyncHelper;
 import com.hippo.anotherviewer.webui.WebUiApiClient;
+import com.hippo.anotherviewer.webui.WebUiAutoSyncScheduler;
 import com.hippo.anotherviewer.webui.WebUiConfig;
+import com.hippo.anotherviewer.webui.WebUiNetworkGate;
 import com.hippo.anotherviewer.webui.WebUiSettings;
 import com.hippo.anotherviewer.webui.WebUiSyncEngine;
 import com.hippo.anotherviewer.webui.WebUiSyncModels;
@@ -61,11 +63,13 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
 
     private static final String KEY_CONFIGURE = "webui_configure";
     private static final String KEY_STATUS = "webui_status";
+    private static final String KEY_NETWORK_STATE = "webui_network_state";
     private static final String KEY_SYNC_NOW = "webui_sync_now";
     private static final String KEY_REMOTE_READ = "webui_remote_read";
     private static final String KEY_CONFLICT_STRATEGY = "webui_conflict_strategy";
     private static final String KEY_AUTO_SYNC_INTERVAL = "webui_auto_sync_interval";
     private static final String KEY_AUTO_UPLOAD = "webui_auto_upload";
+    private static final String KEY_CELLULAR_SYNC = "webui_cellular_sync";
     private static final String KEY_PAIR = "webui_pair";
     private static final String KEY_UNPAIR = "webui_unpair";
     private static final String KEY_SYNC_PREFERENCES = "webui_sync_preferences";
@@ -80,6 +84,7 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
 
     private Preference mConfigure;
     private Preference mStatus;
+    private Preference mNetworkState;
     private Preference mSyncNow;
     private Preference mSyncPreferences;
     private Preference mPullPreferences;
@@ -97,6 +102,7 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
 
         mConfigure = findPreference(KEY_CONFIGURE);
         mStatus = findPreference(KEY_STATUS);
+        mNetworkState = findPreference(KEY_NETWORK_STATE);
         mSyncNow = findPreference(KEY_SYNC_NOW);
         mSyncPreferences = findPreference(KEY_SYNC_PREFERENCES);
         mPullPreferences = findPreference(KEY_PULL_PREFERENCES);
@@ -111,6 +117,20 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
         if (mStatus != null) {
             mStatus.setOnPreferenceClickListener(p -> {
                 refreshStatus();
+                return true;
+            });
+        }
+        if (mNetworkState != null) {
+            // ADR-0007：点击 = 用户主动重试——豁免网络归属门控跑一轮（例如
+            // 身处异网络但想手动碰一次运气），几秒后回读一次归属状态刷新文案。
+            mNetworkState.setOnPreferenceClickListener(p -> {
+                Context context = requireContext().getApplicationContext();
+                WebUiAutoSyncScheduler.retryNow(context);
+                updateNetworkStateSummary();
+                Handler handler = mMainHandler;
+                if (handler != null) {
+                    handler.postDelayed(this::updateNetworkStateSummary, 5000);
+                }
                 return true;
             });
         }
@@ -225,8 +245,64 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
             });
         }
 
+        // 蜂窝门控开关（ADR-0007 D3）：默认关——无 Wi-Fi 时同步完全静默（零
+        // 流量）；直写 webui_settings 的 cellular_sync_allowed 布尔键。变更即
+        // 唤醒调度器重评（静默态可能已停排周期腿）。
+        SwitchPreferenceCompat cellularSync = findPreference(KEY_CELLULAR_SYNC);
+        if (cellularSync != null) {
+            cellularSync.setPersistent(false);
+            cellularSync.setChecked(policySettings.cellularSyncAllowed());
+            cellularSync.setOnPreferenceChangeListener((pref, newValue) -> {
+                policySettings.setCellularSyncAllowed(Boolean.TRUE.equals(newValue));
+                WebUiAutoSyncScheduler.notifySettingsChanged(requireContext().getApplicationContext());
+                updateNetworkStateSummary();
+                return true;
+            });
+        }
+
         updateConfigureSummary();
         updateLastSyncSummary();
+        updateNetworkStateSummary();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        // 回到页面时刷新网络归属状态行（离开期间网络环境可能已变）。
+        updateNetworkStateSummary();
+    }
+
+    /**
+     * 网络归属状态行（ADR-0007）：把门控状态映射成用户可读文案。UI 只呈现
+     * 归属类别，不显示任何网络名称/地址细节（应用敏感，且 SSID 读取需要
+     * 定位权限——本设计零新增权限）。
+     */
+    private void updateNetworkStateSummary() {
+        if (mNetworkState == null || !isAdded()) return;
+        mNetworkState.setSummary(getString(networkStateSummaryRes(
+                WebUiNetworkGate.peekState(requireContext().getApplicationContext()))));
+    }
+
+    /** 门控状态 → 文案资源（包私有供单测钉映射完备性）。 */
+    static int networkStateSummaryRes(WebUiNetworkGate.State state) {
+        switch (state) {
+            case PAIRED_NETWORK:
+                return R.string.settings_webui_network_paired;
+            case OTHER_NETWORK_REACHABLE:
+                return R.string.settings_webui_network_other_reachable;
+            case OTHER_NETWORK:
+                return R.string.settings_webui_network_other;
+            case MOBILE_NETWORK:
+                return R.string.settings_webui_network_mobile;
+            case SERVER_UNREACHABLE:
+                return R.string.settings_webui_network_unreachable;
+            case SILENT_CELLULAR:
+                return R.string.settings_webui_network_silent_cellular;
+            case SILENT_OFFLINE:
+                return R.string.settings_webui_network_offline;
+            default:
+                return R.string.settings_webui_network_unknown;
+        }
     }
 
     /** D2 disclosure: the strategy is App-authoritative; WebUI edits get overwritten. */
@@ -707,6 +783,9 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
                 WebUiConfig config = new WebUiConfig(protocol, host, port,
                         pairUsername != null ? pairUsername : username, token);
                 new WebUiSettings(fragment.requireContext()).saveConfig(config);
+                // 保存即重录网络指纹（ADR-0007 D1）→ 唤醒调度器按新归属重评
+                // （可能刚从静默停排态恢复）。
+                WebUiAutoSyncScheduler.notifySettingsChanged(fragment.requireContext().getApplicationContext());
                 dialog.dismiss();
                 fragment.updateConfigureSummary();
                 Toast.makeText(fragment.requireActivity(), R.string.settings_webui_connected, Toast.LENGTH_LONG).show();
@@ -815,6 +894,8 @@ public class WebUiSyncFragment extends PreferenceFragmentCompat {
             if (error == null) {
                 WebUiConfig config = new WebUiConfig(protocol, host, port, username, token);
                 new WebUiSettings(fragment.requireContext()).saveConfig(config);
+                // 保存即重录网络指纹（ADR-0007 D1）→ 唤醒调度器按新归属重评。
+                WebUiAutoSyncScheduler.notifySettingsChanged(fragment.requireContext().getApplicationContext());
                 dialog.dismiss();
                 fragment.updateConfigureSummary();
                 Toast.makeText(fragment.requireActivity(), R.string.settings_webui_pair_done, Toast.LENGTH_LONG).show();

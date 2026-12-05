@@ -33,6 +33,7 @@ import com.hippo.anotherviewer.R;
 import com.hippo.anotherviewer.Settings;
 import com.hippo.anotherviewer.ui.MainActivity;
 import com.hippo.anotherviewer.webui.WebUiApiClient;
+import com.hippo.anotherviewer.webui.WebUiAutoSyncScheduler;
 import com.hippo.anotherviewer.webui.WebUiConfig;
 import com.hippo.anotherviewer.webui.WebUiSettings;
 import com.hippo.anotherviewer.webui.WebUiSyncModels;
@@ -130,6 +131,9 @@ public final class WebUiSetupScene extends SolidScene implements View.OnClickLis
         final Context ctx = context;
         final WebUiConfig config = new WebUiConfig(WebUiConfig.PROTOCOL_HTTP, hostValue, portNumber, "", "");
         new WebUiSettings(context).saveConfig(config);
+        // ADR-0007 D1：保存即重录网络指纹 → 唤醒调度器按新归属重评（首启时
+        // 进程刚起、调度器可能正处于静默停排态）。
+        WebUiAutoSyncScheduler.notifySettingsChanged(context.getApplicationContext());
         Toast.makeText(context, R.string.settings_webui_setup_saved, Toast.LENGTH_LONG).show();
         redirectTo();
         // Background auto-pair: on servers with auto-pairing enabled this

@@ -18,9 +18,6 @@ package com.hippo.anotherviewer.webui;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -38,12 +35,20 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Network-aware auto-sync (ADR-0003 D4): a sync cycle runs when the network
- * changes (default-network callback, API 24+) and periodically every
- * {@code autoSyncIntervalSec} while a paired server is configured.
- * {@code autoSyncIntervalSec == 0} disables the periodic leg (network-change
- * only). New networks never auto-pair — an unconfigured server simply does not
- * trigger anything.
+ * Network-aware auto-sync (ADR-0003 D4), gated by server network attribution
+ * (ADR-0007): a sync cycle runs when the network environment changes (Wi-Fi
+ * availability / subnet / default network, observed by {@link WebUiNetworkGate})
+ * and periodically every {@code autoSyncIntervalSec} while a paired server is
+ * configured. {@code autoSyncIntervalSec == 0} disables the periodic leg
+ * (network-change only). New networks never auto-pair — an unconfigured server
+ * simply does not trigger anything.
+ *
+ * <p>Every trigger passes through the network-attribution gate: silent states
+ * (no Wi-Fi with the cellular switch off, or no network at all) skip the cycle
+ * without any network I/O; off-network states retry on a slowed cadence; and
+ * the periodic leg is not even scheduled while silent (network events and
+ * settings changes wake it back up). Explicit user retries ({@link #retryNow})
+ * bypass the gate.
  *
  * <p>All sync work runs on a background executor; the engine is synchronous.
  */
@@ -85,10 +90,29 @@ public final class WebUiAutoSyncScheduler {
         void afterCycleSuccess(WebUiConfig config, String deviceId);
     }
 
+    /**
+     * Testability seam (ADR-0007): the network-attribution gate deciding
+     * whether a cycle may touch the network right now and how the periodic leg
+     * should be paced. Production implementation is {@link WebUiNetworkGate};
+     * unit tests inject fakes. A {@code null} gate in {@code runTriggerOnce}
+     * means no gating — the pre-ADR-0007 behavior the existing test suite pins.
+     */
+    interface Gate {
+        /** @param force true = 用户主动重试，门控必须放行。 */
+        boolean shouldAttempt(@NonNull String serverKey, boolean force);
+
+        /** 门控调整后的周期间隔秒；{@code -1} = 停排周期腿（静默态）。 */
+        int adjustedIntervalSec(@NonNull String serverKey, int baseSec);
+
+        /** 一轮周期的真实结果回写（失败计数/可达证言，驱动降频与提升）。 */
+        void onCycleResult(@NonNull String serverKey, boolean success);
+    }
+
     private final Context appContext;
     private final SettingsSource settings;
     private final SyncRunner runner;
     private final PrefSyncLeg prefLeg;
+    private final WebUiNetworkGate gate;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "webui-auto-sync");
@@ -96,7 +120,9 @@ public final class WebUiAutoSyncScheduler {
         return t;
     });
 
-    private ConnectivityManager.NetworkCallback networkCallback;
+    /** 进程内在跑的调度器（设置变更/用户重试的唤醒入口）；start/stop 维护。 */
+    private static volatile WebUiAutoSyncScheduler sInstance;
+
     private boolean running;
 
     public WebUiAutoSyncScheduler(@NonNull Context context) {
@@ -105,6 +131,10 @@ public final class WebUiAutoSyncScheduler {
         runner = WebUiSyncEngine::sync;
         // 生产偏好腿：随周期拉取/推送用户偏好（见 PreferenceSyncHook）。
         prefLeg = new PreferenceSyncHook(appContext);
+        // ADR-0007：网络归属门控。观察事件（Wi-Fi 出现/消失/换子网）到达时
+        // 重排周期腿并立即尝试一轮——是否真正发起由门控裁决。
+        gate = new WebUiNetworkGate(appContext);
+        gate.setListener(this::onNetworkChanged);
     }
 
     private static SettingsSource wrap(@NonNull final WebUiSettings s) {
@@ -126,49 +156,43 @@ public final class WebUiAutoSyncScheduler {
     public synchronized void start() {
         if (running) return;
         running = true;
-        registerNetworkCallback();
+        sInstance = this;
+        // gate.start() 注册观察并立即上报一次（首次评估 + 可能的启动即同步）。
+        gate.start();
         scheduleNextPeriodic();
     }
 
     public synchronized void stop() {
         running = false;
         handler.removeCallbacksAndMessages(null);
-        unregisterNetworkCallback();
-    }
-
-    private void registerNetworkCallback() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm == null) return;
-        networkCallback = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(@NonNull Network network) {
-                trigger();
-            }
-        };
-        try {
-            cm.registerDefaultNetworkCallback(networkCallback);
-        } catch (Exception ignored) {
-            // Best effort: some OEMs throw on late registration.
-            networkCallback = null;
+        gate.stop();
+        if (sInstance == this) {
+            sInstance = null;
         }
     }
 
-    private void unregisterNetworkCallback() {
-        if (networkCallback == null) return;
-        ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm != null) {
-            try {
-                cm.unregisterNetworkCallback(networkCallback);
-            } catch (Exception ignored) {
-                // Already unregistered.
+    /**
+     * 门控事件（任意线程）：网络环境发生实质变化（Wi-Fi 出现/消失/换子网/
+     * 默认网络切换）→ 重排周期腿（静默态可能已停排、迁移可能改变节拍）并立即
+     * 尝试一轮；是否真正发起由门控裁决。
+     */
+    private void onNetworkChanged() {
+        handler.post(() -> {
+            synchronized (WebUiAutoSyncScheduler.this) {
+                if (!running) return;
+                handler.removeCallbacksAndMessages(null);
+                scheduleNextPeriodic();
             }
-        }
-        networkCallback = null;
+            trigger();
+        });
     }
 
     private void scheduleNextPeriodic() {
-        long delay = periodicDelayMs(settings.autoSyncIntervalSec());
+        int base = settings.autoSyncIntervalSec();
+        WebUiConfig config = settings.loadConfig();
+        // ADR-0007：节拍由门控调整（静默 = -1 停排；异网络/连续失败 = 慢节拍）。
+        int effective = config != null ? gate.adjustedIntervalSec(config.baseUrl(), base) : base;
+        long delay = periodicDelayMs(effective);
         if (delay < 0) return;
         handler.postDelayed(() -> {
             trigger();
@@ -178,9 +202,16 @@ public final class WebUiAutoSyncScheduler {
         }, delay);
     }
 
-    /** Runs one sync cycle if a server is configured; failures are swallowed. */
+    /** Runs one sync cycle if configuration + network attribution allow it; failures are swallowed. */
     public void trigger() {
-        executor.submit(() -> runTriggerOnce(settings, runner, prefLeg));
+        trigger(false);
+    }
+
+    /**
+     * @param force true = 用户主动重试（设置页网络状态行）：绕过网络归属门控。
+     */
+    public void trigger(boolean force) {
+        executor.submit(() -> runTriggerOnce(settings, runner, prefLeg, gate, force));
     }
 
     /**
@@ -191,14 +222,50 @@ public final class WebUiAutoSyncScheduler {
      * (no token); the watermark advances only on success and failures are
      * swallowed, exactly like the auto-sync legs. EH 登录后的一次性周期同样带
      * 偏好腿——否则刚登录拿到的偏好要等下一个自动周期才会同步。
+     *
+     * <p>ADR-0007：一次性周期同样过网络归属门控（蜂窝未开启时零流量）；
+     * 用户主动重试走 {@link #retryNow}（豁免）。
      */
     public static void triggerOnce(@NonNull Context context) {
+        triggerOnce(context, false);
+    }
+
+    /**
+     * 用户主动重试（设置页网络状态行点击）：豁免门控强制跑一轮，并唤醒
+     * 进程内在跑的调度器（重排周期腿——可能处于静默停排态——并立即再触发
+     * 一轮）。调度器未在跑（异常路径）时退化为一次强制的一次性周期。
+     */
+    public static void retryNow(@NonNull Context context) {
+        WebUiAutoSyncScheduler instance = sInstance;
+        if (instance != null) {
+            instance.onNetworkChanged();
+            instance.trigger(true);
+        } else {
+            triggerOnce(context, true);
+        }
+    }
+
+    /**
+     * 设置变更（蜂窝开关等）后重评：唤醒在跑的调度器（重排 + 依门控尝试
+     * 一轮）；调度器未启动时退化为一次门控约束下的一次性周期。
+     */
+    public static void notifySettingsChanged(@NonNull Context context) {
+        WebUiAutoSyncScheduler instance = sInstance;
+        if (instance != null) {
+            instance.onNetworkChanged();
+        } else {
+            triggerOnce(context);
+        }
+    }
+
+    static void triggerOnce(@NonNull Context context, boolean force) {
         final WebUiSettings settings = new WebUiSettings(context.getApplicationContext());
         if (settings.loadConfig() == null) return;
         Thread thread = new Thread(() -> {
             try {
                 runTriggerOnce(wrap(settings), WebUiSyncEngine::sync,
-                        new PreferenceSyncHook(context.getApplicationContext()));
+                        new PreferenceSyncHook(context.getApplicationContext()),
+                        new WebUiNetworkGate(context.getApplicationContext()), force);
             } catch (Throwable ignored) {
                 // Fire-and-forget: never surface sync failures.
             }
@@ -214,33 +281,55 @@ public final class WebUiAutoSyncScheduler {
      * failed sync leaves the watermark untouched so the next trigger retries.
      * A configured-but-unpaired server (no token yet) also skips the cycle.
      *
+     * <p>ADR-0007：{@code gate} 非空时先过网络归属门控——静默态（蜂窝未开启
+     * 的无 Wi-Fi、无网络）直接返回 false，不发起任何网络请求；周期结果回写
+     * 门控（成功清零/提升可达证言，IOException 累计失败降频）。
+     *
      * @return {@code true} if a sync cycle ran successfully, {@code false} if
-     *         skipped (no server configured / not paired) or the sync threw.
+     *         skipped (no server configured / not paired / gate refused) or the
+     *         sync threw.
      */
     static boolean runTriggerOnce(@NonNull SettingsSource settings, @NonNull SyncRunner runner) {
-        // 2 参旧签名保留委托 null 偏好腿：既有测试与调用方零改动。
-        return runTriggerOnce(settings, runner, null);
+        return runTriggerOnce(settings, runner, null, null, false);
+    }
+
+    static boolean runTriggerOnce(@NonNull SettingsSource settings, @NonNull SyncRunner runner,
+            @Nullable PrefSyncLeg prefLeg) {
+        return runTriggerOnce(settings, runner, prefLeg, null, false);
+    }
+
+    static boolean runTriggerOnce(@NonNull SettingsSource settings, @NonNull SyncRunner runner,
+            @Nullable PrefSyncLeg prefLeg, @Nullable Gate gate) {
+        return runTriggerOnce(settings, runner, prefLeg, gate, false);
     }
 
     /**
-     * 三参核心：{@code prefLeg} 非空时在主周期成功且水位持久化之后执行偏好腿。
+     * 五参核心：{@code prefLeg} 非空时在主周期成功且水位持久化之后执行偏好腿。
      * 偏好腿被 try/catch(Throwable) 兜底——失败只记日志，绝不影响本方法的
      * 返回值与已持久化的水位（主周期成功是事实，不能被附加腿回滚）。
      */
     static boolean runTriggerOnce(@NonNull SettingsSource settings, @NonNull SyncRunner runner,
-            @Nullable PrefSyncLeg prefLeg) {
+            @Nullable PrefSyncLeg prefLeg, @Nullable Gate gate, boolean force) {
         WebUiConfig config = settings.loadConfig();
         if (config == null) return false;
         if (TextUtils.isEmpty(config.getToken())) return false;
         String serverKey = config.baseUrl();
+        if (gate != null && !gate.shouldAttempt(serverKey, force)) {
+            // ADR-0007：静默状态零流量——水位不动，环境变化由门控事件唤醒重评。
+            return false;
+        }
         try {
             WebUiSyncEngine.Result result = runner.run(config, settings.deviceId(), settings.lastSyncTimestamp(serverKey));
             settings.setLastSyncTimestamp(serverKey, result.serverTimestamp);
             // skipped（引擎字段）：本轮被一个并发周期代表、水位已由对方安全回填。
             // 静默处理：不跑偏好腿（代表性周期已带它自己的腿），也不安排立即
             // 重试——下一节拍自然重试即可，立刻重试只会撞上同一个并发周期。
+            // 门控同样不回写：并发周期自己会回写它的结果，本轮无独立结论。
             if (result.skipped) {
                 return true;
+            }
+            if (gate != null) {
+                gate.onCycleResult(serverKey, true);
             }
             if (prefLeg != null) {
                 try {
@@ -252,6 +341,9 @@ public final class WebUiAutoSyncScheduler {
             }
             return true;
         } catch (IOException ignored) {
+            if (gate != null) {
+                gate.onCycleResult(serverKey, false);
+            }
             // Server unreachable: retry on the next trigger.
             return false;
         }

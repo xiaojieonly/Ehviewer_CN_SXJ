@@ -48,6 +48,12 @@ public final class WebUiSettings {
     private static final String KEY_LAST_SYNC_TIMESTAMP = "last_sync_timestamp";
     private static final String KEY_REMOTE_READ = "remote_read_enabled";
 
+    /** 蜂窝（WWAN）下是否也尝试访问服务器；默认关（ADR-0007 D3）。 */
+    private static final String KEY_CELLULAR_SYNC_ALLOWED = "cellular_sync_allowed";
+
+    /** 配对网络指纹的按服务器（baseUrl）作用域后缀，见 {@link #pairedSubnet}。 */
+    private static final String PAIRED_SUBNET_SUFFIX = ".paired_subnet";
+
     private static final MediaType JSON_MEDIA = MediaType.get("application/json; charset=utf-8");
 
     private final Context appContext;
@@ -88,15 +94,24 @@ public final class WebUiSettings {
     /**
      * Persists the connection. The supplied {@code token} is stored encrypted.
      * Call this after a successful login/connection test.
+     *
+     * <p>ADR-0007 D1：保存即重录「配对网络指纹」——换路由器/改子网本来就伴随
+     * 修改服务器地址（用户口径），在这一刻记录当前 Wi-Fi 子网即可覆盖指纹
+     * 失效场景，无需任何失效检测。不在 Wi-Fi 上时保留旧值（改为蜂窝/公网
+     * 场景下旧指纹自然不匹配，由探测与慢节拍兜底）。
      */
     public void saveConfig(@NonNull WebUiConfig config) {
-        preferences.edit()
+        SharedPreferences.Editor editor = preferences.edit()
                 .putString(KEY_PROTOCOL, config.getProtocol())
                 .putString(KEY_HOST, config.getHost())
                 .putInt(KEY_PORT, config.getPort())
                 .putString(KEY_USERNAME, config.getUsername())
-                .putString(KEY_TOKEN, credentialStore.save(config.getToken()))
-                .apply();
+                .putString(KEY_TOKEN, credentialStore.save(config.getToken()));
+        String subnet = WebUiNetworkGate.currentWifiSubnet(appContext);
+        if (subnet != null) {
+            editor.putString(config.baseUrl() + PAIRED_SUBNET_SUFFIX, subnet);
+        }
+        editor.apply();
     }
 
     public void clearConfig() {
@@ -278,5 +293,40 @@ public final class WebUiSettings {
 
     public void setAutoSyncIntervalSec(int seconds) {
         preferences.edit().putInt(KEY_AUTO_SYNC_INTERVAL_SEC, Math.max(0, seconds)).apply();
+    }
+
+    // ----- ADR-0007 网络归属（子网指纹 + 蜂窝门控） -----
+
+    /**
+     * 蜂窝（WWAN）下是否也尝试访问服务器。默认 false：无 Wi-Fi 时自动同步
+     * 完全静默（零流量）——服务器在局域网内时蜂窝必不可达；服务器有公网
+     * 地址的用户可在设置页开启。
+     */
+    public boolean cellularSyncAllowed() {
+        return preferences.getBoolean(KEY_CELLULAR_SYNC_ALLOWED, false);
+    }
+
+    public void setCellularSyncAllowed(boolean allowed) {
+        preferences.edit().putBoolean(KEY_CELLULAR_SYNC_ALLOWED, allowed).apply();
+    }
+
+    /**
+     * 配对网络指纹：保存服务器地址那一刻本机 Wi-Fi 的 IPv4 子网
+     * （如 {@code <lan-subnet>/24}），按 baseUrl 作用域存储。{@code null} =
+     * 未记录（老配置升级 / 配对发生在蜂窝下）——门控按「异网络」处理并
+     * 在首次证实可达时自愈补录。写入点只有 {@link #saveConfig}（自动重录）
+     * 与门控的补录，不存在其它改绑路径。
+     */
+    @Nullable
+    public String pairedSubnet(@NonNull String serverKey) {
+        return preferences.getString(serverKey + PAIRED_SUBNET_SUFFIX, null);
+    }
+
+    public void setPairedSubnet(@NonNull String serverKey, @Nullable String subnet) {
+        if (subnet == null) {
+            preferences.edit().remove(serverKey + PAIRED_SUBNET_SUFFIX).apply();
+        } else {
+            preferences.edit().putString(serverKey + PAIRED_SUBNET_SUFFIX, subnet).apply();
+        }
     }
 }

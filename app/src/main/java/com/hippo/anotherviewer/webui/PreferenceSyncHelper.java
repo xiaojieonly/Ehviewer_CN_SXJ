@@ -165,12 +165,24 @@ public final class PreferenceSyncHelper {
                             .connectTimeout(10, TimeUnit.SECONDS)
                             .readTimeout(10, TimeUnit.SECONDS)
                             .writeTimeout(10, TimeUnit.SECONDS)
+                            // ADR-0007 D4：偏好腿随主周期一起绑定（同一条同步
+                            // 触发链，路由策略必须一致）。
+                            .socketFactory(WebUiNetworkBinding.socketFactory())
+                            .dns(WebUiNetworkBinding.dns())
                             .build();
                     sClient = client;
                 }
             }
         }
         return client;
+    }
+
+    /** 驱逐连接池（绑定目标变化时由 {@link WebUiNetworkBinding} 调用）。 */
+    static void invalidateConnections() {
+        OkHttpClient client = sClient;
+        if (client != null) {
+            client.connectionPool().evictAll();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -72,12 +72,28 @@ public final class WebUiApiClient {
                             .readTimeout(120, TimeUnit.SECONDS)
                             .writeTimeout(30, TimeUnit.SECONDS)
                             .retryOnConnectionFailure(true)
+                            // ADR-0007 D4：socket/DNS 绑定（指纹匹配时钉在 Wi-Fi
+                            // 网络，免疫默认网络翻转；未绑定时委托系统默认路由，
+                            // 行为与引入门控前一致）。
+                            .socketFactory(WebUiNetworkBinding.socketFactory())
+                            .dns(WebUiNetworkBinding.dns())
                             .build();
                     sClient = client;
                 }
             }
         }
         return client;
+    }
+
+    /**
+     * 驱逐连接池（绑定目标变化时由 {@link WebUiNetworkBinding} 调用）：
+     * keep-alive 连接绑死在旧接口上，换绑定必须让它们退役。
+     */
+    static void invalidateConnections() {
+        OkHttpClient client = sClient;
+        if (client != null) {
+            client.connectionPool().evictAll();
+        }
     }
 
     /** POST /api/v1/auth/login — obtains a bearer token. permitAll on the server. */

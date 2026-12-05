@@ -30,6 +30,14 @@
         android:title="@string/settings_webui_status"
         app:iconSpaceReserved="false" />
 
+    <!-- ADR-0007 网络归属状态行：文案由 Fragment 按门控状态渲染，点击 =
+         豁免门控强制重试一轮。 -->
+    <Preference
+        android:key="webui_network_state"
+        android:summary="@string/settings_webui_network_unknown"
+        android:title="@string/settings_webui_network_state"
+        app:iconSpaceReserved="false" />
+
     <Preference
         android:key="webui_sync_now"
         android:summary="@string/settings_webui_sync_now_summary"
@@ -81,6 +89,17 @@
         android:key="webui_auto_sync_interval"
         android:summary="@string/settings_webui_auto_sync_interval_summary"
         android:title="@string/settings_webui_auto_sync_interval"
+        app:iconSpaceReserved="false" />
+
+    <!-- ADR-0007 D3 蜂窝门控：默认关（无 Wi-Fi 时零流量）；服务器有公网地址
+         的用户可开启。本体 setPersistent(false)，直写 "webui_settings" prefs
+         的 cellular_sync_allowed 布尔键（WebUiSettings 侧契约）。 -->
+    <SwitchPreferenceCompat
+        android:key="webui_cellular_sync"
+        android:defaultValue="false"
+        android:summary="@string/settings_webui_cellular_sync_summary"
+        android:title="@string/settings_webui_cellular_sync"
+        app:allowDividerAbove="true"
         app:iconSpaceReserved="false" />
 
     <!-- 下载自动上传开关：本体不落 androidx preference 存储（Fragment 里
