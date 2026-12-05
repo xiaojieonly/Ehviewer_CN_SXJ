@@ -214,6 +214,7 @@ class SubscriptionController(
         token = token,
         title = title,
         titleJpn = titleJpn,
+        thumb = thumb,
         simpleTags = simpleTags?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
         category = category,
         rating = rating,

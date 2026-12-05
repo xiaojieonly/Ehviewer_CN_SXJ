@@ -203,7 +203,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import { AppSegmented } from '@/components/form'
-import { subscriptionApi, type CandidateDto, type CandidateState } from '@/api/subscription'
+import { type CandidateDto, type CandidateState, subscriptionApi } from '@/api/subscription'
 import { triageApi } from '@/api/triage'
 import { favoriteApi } from '@/api/favorite'
 import { downloadApi } from '@/api/download'
@@ -218,6 +218,7 @@ const STATE_OPTIONS: Array<{ value: CandidateState; label: string }> = [
   { value: 'pending', label: '待处理' },
   { value: 'accepted', label: '已接受' },
   { value: 'rejected', label: '已忽略' },
+  { value: 'skip', label: '跳过' },
 ]
 
 const VERDICT_LABELS: Record<string, string> = {
@@ -283,7 +284,7 @@ async function refresh(resetPage = false): Promise<void> {
   error.value = null
   try {
     const res = await subscriptionApi.candidates(state.value, page.value, PAGE_SIZE)
-    items.value = res.candidates ?? res.items ?? []
+    items.value = res.data ?? []
     total.value = res.total ?? 0
   } catch (err) {
     console.error('[SubscriptionInbox] failed to load candidates', err)
