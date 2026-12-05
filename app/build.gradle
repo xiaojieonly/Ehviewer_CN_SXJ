@@ -32,10 +32,12 @@ android {
         // 已具备；本次新增 <queries>（包可见性）并修复 DownloadService 的 PendingIntent
         // 可变性标志（targetSdk 31+ 运行时强制）。存储沿用 MANAGE_EXTERNAL_STORAGE 策略。
         targetSdkVersion 34
-        versionCode 111
-        versionName "2.0.2.2"
+        versionCode 112
+        versionName "2.0.2.3"
         vectorDrawables.useSupportLibrary = true
-        resourceConfigurations += ['zh', 'zh-rCN', 'zh-rHK', 'zh-rTW', 'es', 'ja', 'ko', 'fr', 'de', 'th']
+        // en 必须显式列出：缺失时 AAPT2 会把 values-en 整个裁掉（APK 内
+        // 实测无任何 en 配置），用户把语言切成 English 会整体回落简体中文。
+        resourceConfigurations += ['zh', 'zh-rCN', 'zh-rHK', 'zh-rTW', 'en', 'es', 'ja', 'ko', 'fr', 'de', 'th']
         testOptions.unitTests.includeAndroidResources = true
         multiDexEnabled true
         ndk {
