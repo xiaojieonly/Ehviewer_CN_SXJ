@@ -51,6 +51,8 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
       // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader）。
       { path: '/settings/server/metadata', label: '元数据巡检', icon: 'magnify-dark' },
+      // plan-2026-12-06-comment-capture：评论抓取巡检（详情页 hc=1 抓评论落库）。
+      { path: '/settings/server/comment', label: '评论抓取', icon: 'comment-dark' },
       { path: '/settings/server/processing', label: '图像处理', icon: 'similar-primary' },
       { path: '/settings/server/advanced', label: '高级', icon: 'dots-vertical-secondary-dark' },
       { path: '/settings/server/about', label: '关于', icon: 'info-dark' },

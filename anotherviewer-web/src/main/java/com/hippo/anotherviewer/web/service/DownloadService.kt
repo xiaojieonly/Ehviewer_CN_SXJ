@@ -90,6 +90,8 @@ class DownloadService(
     // 写入口）。默认 null 仅为既有直构测试的源兼容保留——null 时跳过标签落库，
     // 其余字段回填不受影响；Spring 装配按类型注入。
     private val galleryTagService: GalleryTagService? = null,
+    // 评论捕获（2026-12-06）：下载完成异步抓一次，可空以便既有测试构造。
+    private val commentCaptureService: CommentCaptureService? = null,
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(DownloadService::class.java)
 
@@ -968,6 +970,10 @@ class DownloadService(
                 it.error = null
             }
             publishProgress(task, 3, completed, totalPages)
+            // 评论捕获（2026-12-06）：刚下载完的作品此前一条评论都不会有，详情页
+            // 永远空着。这里异步抓一次（独立线程，绝不拖慢收尾）。
+            metaRow?.let { commentCaptureService?.captureByGid(task.gid, it.token) }
+                ?: commentCaptureService?.captureByGid(task.gid, task.token)
         } else {
             progressPersister.flush(task.id)
             updateEntity(task.id) {

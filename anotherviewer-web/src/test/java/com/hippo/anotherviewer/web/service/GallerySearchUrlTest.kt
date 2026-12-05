@@ -1,4 +1,4 @@
-﻿package com.hippo.anotherviewer.web.service
+package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.client.SiteEngine
 import com.hippo.anotherviewer.client.SiteUrl
@@ -57,6 +57,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
+            mock(CommentFetchService::class.java),
+            mock(CommentCaptureService::class.java),
         )
     }
 
@@ -347,6 +349,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
+            mock(CommentFetchService::class.java),
+            mock(CommentCaptureService::class.java),
         )
 
         mockStatic(SiteEngine::class.java).use { engine ->
@@ -394,6 +398,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
+            mock(CommentFetchService::class.java),
+            mock(CommentCaptureService::class.java),
         )
 
         mockStatic(SiteEngine::class.java).use { engine ->

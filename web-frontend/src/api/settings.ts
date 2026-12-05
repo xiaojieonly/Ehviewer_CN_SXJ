@@ -105,6 +105,8 @@ export interface Settings {
   llm?: LlmSettings
   /** 存量元数据巡检（plan-2026-12-06；旧服务器不下发时调用方需容错）。 */
   metadata?: MetadataSettings
+  /** 评论抓取巡检（plan-2026-12-06-comment-capture；旧服务器不下发时调用方需容错）。 */
+  comment?: CommentSettings
 }
 
 /** 存量元数据巡检配置（GET /settings 的 metadata 段）。 */
@@ -123,14 +125,28 @@ export interface MetadataSettingsUpdate {
   lookbackDays?: number
 }
 
+/** 评论抓取巡检配置（GET /settings 的 comment 段）。 */
+export interface CommentSettings {
+  enabled: boolean
+  /** 刷新间隔（天；下限 1，默认 7）。评论要逐条打详情页，比元数据贵。 */
+  refreshDays: number
+}
+
+/** 评论抓取配置更新请求体（PUT /settings 的 comment 段；缺省字段保留旧值）。 */
+export interface CommentSettingsUpdate {
+  enabled?: boolean
+  refreshDays?: number
+}
+
 /**
  * PUT /settings 请求体：按段整体提交的可选补丁。
  * llm 段用写入形状 {@link LlmSettingsUpdate}——apiKey 只存在于写入侧，
  * 因此不能复用读形状 LlmSettings（否则调用方必须伪造一个 apiKey 字段）。
  */
-export type SettingsUpdate = Partial<Omit<Settings, 'llm' | 'metadata'>> & {
+export type SettingsUpdate = Partial<Omit<Settings, 'llm' | 'metadata' | 'comment'>> & {
   llm?: LlmSettingsUpdate
   metadata?: MetadataSettingsUpdate
+  comment?: CommentSettingsUpdate
 }
 
 export const settingsApi = {
