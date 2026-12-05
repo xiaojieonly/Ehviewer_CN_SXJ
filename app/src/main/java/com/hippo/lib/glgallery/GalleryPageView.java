@@ -43,6 +43,7 @@ public class GalleryPageView extends GLFrameLayout {
     private final int mMinHeight;
 
     private int mIndex = INVALID_INDEX;
+    private boolean mErrorTappable = true;
 
     public GalleryPageView(ImageMovableTextTexture pageTextTexture,
             int progressColor, int progressBgColor, int progressSize,
@@ -170,6 +171,11 @@ public class GalleryPageView extends GLFrameLayout {
     }
 
     public void setError(String error, GalleryView galleryView) {
+        setError(error, galleryView, true);
+    }
+
+    public void setError(String error, GalleryView galleryView, boolean tappable) {
+        mErrorTappable = tappable;
         unbindError();
         if (error == null) {
             mError.setVisibility(GONE);
@@ -189,6 +195,11 @@ public class GalleryPageView extends GLFrameLayout {
 
     boolean isError() {
         return mError.getVisibility() == VISIBLE;
+    }
+
+    /** 占位型“错误”（如内容打码）不应吞掉点击，点击应继续走翻页/菜单/进度条。 */
+    boolean isErrorTappable() {
+        return mErrorTappable;
     }
 
     boolean isUnderInfo(float x, float y) {
