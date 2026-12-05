@@ -66,12 +66,24 @@ public final class WebUiUploadClient {
                             .readTimeout(120, TimeUnit.SECONDS)
                             .writeTimeout(60, TimeUnit.SECONDS)
                             .retryOnConnectionFailure(true)
+                            // ADR-0007 D4：与同步客户端同源绑定（上传是最重的
+                            // 流量，默认网络翻转时最不能被打断）。
+                            .socketFactory(WebUiNetworkBinding.socketFactory())
+                            .dns(WebUiNetworkBinding.dns())
                             .build();
                     sClient = client;
                 }
             }
         }
         return client;
+    }
+
+    /** 驱逐连接池（绑定目标变化时由 {@link WebUiNetworkBinding} 调用）。 */
+    static void invalidateConnections() {
+        OkHttpClient client = sClient;
+        if (client != null) {
+            client.connectionPool().evictAll();
+        }
     }
 
     /**

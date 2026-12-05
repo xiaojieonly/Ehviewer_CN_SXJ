@@ -18,6 +18,7 @@ package com.hippo.anotherviewer.webui;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -95,6 +96,32 @@ public class WebUiAutoSyncSchedulerTest {
             lastConfig = config;
             lastDeviceId = deviceId;
             if (throwOnCall != null) throw throwOnCall;
+        }
+    }
+
+    /** Fake {@link WebUiAutoSyncScheduler.Gate}（ADR-0007）：放行/拒绝可控，记录结果回写。 */
+    private static final class FakeGate implements WebUiAutoSyncScheduler.Gate {
+        boolean allow = true;
+        boolean forceSeen = false;
+        Boolean lastResult = null;
+
+        @Override
+        public boolean shouldAttempt(String serverKey, boolean force) {
+            if (force) {
+                forceSeen = true;
+                return true;
+            }
+            return allow;
+        }
+
+        @Override
+        public int adjustedIntervalSec(String serverKey, int baseSec) {
+            return baseSec;
+        }
+
+        @Override
+        public void onCycleResult(String serverKey, boolean success) {
+            lastResult = success;
         }
     }
 
@@ -195,6 +222,81 @@ public class WebUiAutoSyncSchedulerTest {
         WebUiAutoSyncScheduler.runTriggerOnce(settings, runner);
 
         assertEquals("android-abc", runner.capturedDeviceId);
+    }
+
+    // ==================== 网络归属门控（ADR-0007） ====================
+
+    @Test
+    public void trigger_gateRefuses_skipsWithoutTouchingNetwork() {
+        FakeSettings settings = new FakeSettings();
+        settings.config = configured();
+        settings.storedWatermark = 777;
+        FakeRunner runner = new FakeRunner();
+        FakeGate gate = new FakeGate();
+        gate.allow = false;
+
+        boolean ran = WebUiAutoSyncScheduler.runTriggerOnce(settings, runner, null, gate);
+
+        assertFalse("静默态（蜂窝未开启的无 Wi-Fi）不得发起周期", ran);
+        assertEquals("零网络：runner 绝不能被调用", -1L, runner.capturedSince);
+        assertEquals("水位不动，环境变化后整体重试", Long.MIN_VALUE, settings.savedWatermark);
+        assertNull("被门控拦下无独立结论：不回写门控", gate.lastResult);
+    }
+
+    @Test
+    public void trigger_forceBypassesGateRefusal() {
+        FakeSettings settings = new FakeSettings();
+        settings.config = configured();
+        FakeRunner runner = new FakeRunner();
+        FakeGate gate = new FakeGate();
+        gate.allow = false;
+
+        boolean ran = WebUiAutoSyncScheduler.runTriggerOnce(settings, runner, null, gate, true);
+
+        assertTrue("用户主动重试豁免门控", ran);
+        assertTrue("门控收到 force 标记", gate.forceSeen);
+        assertEquals("周期真实执行", 0L, runner.capturedSince);
+    }
+
+    @Test
+    public void trigger_success_reportsSuccessToGate() {
+        FakeSettings settings = new FakeSettings();
+        settings.config = configured();
+        FakeRunner runner = new FakeRunner();
+        FakeGate gate = new FakeGate();
+
+        boolean ran = WebUiAutoSyncScheduler.runTriggerOnce(settings, runner, null, gate);
+
+        assertTrue(ran);
+        assertEquals("成功回写（清零失败计数/提升可达证言）", Boolean.TRUE, gate.lastResult);
+    }
+
+    @Test
+    public void trigger_failure_reportsFailureToGate() {
+        FakeSettings settings = new FakeSettings();
+        settings.config = configured();
+        FakeRunner runner = new FakeRunner();
+        runner.throwOnRun = true;
+        FakeGate gate = new FakeGate();
+
+        boolean ran = WebUiAutoSyncScheduler.runTriggerOnce(settings, runner, null, gate);
+
+        assertFalse(ran);
+        assertEquals("IOException 回写失败（驱动连续失败降频）", Boolean.FALSE, gate.lastResult);
+    }
+
+    @Test
+    public void trigger_skippedResult_doesNotReportToGate() {
+        FakeSettings settings = new FakeSettings();
+        settings.config = configured();
+        FakeRunner runner = new FakeRunner();
+        runner.skipped = true; // 本轮被并发周期代表，无独立结论
+        FakeGate gate = new FakeGate();
+
+        boolean ran = WebUiAutoSyncScheduler.runTriggerOnce(settings, runner, null, gate);
+
+        assertTrue(ran);
+        assertNull("skipped 不回写门控（并发周期自己回写它的结论）", gate.lastResult);
     }
 
     // ==================== PrefSyncLeg 接缝 ====================

@@ -1180,6 +1180,17 @@
     <string name="settings_webui_tier_3_deferred_note">Tier-3 下载托管押后至独立波；当前按 Tier-2 浏览代理生效；画廊详情页已有手动委托下载入口可用</string>
     <string name="settings_webui_auto_sync_interval">自动同步间隔（秒）</string>
     <string name="settings_webui_auto_sync_interval_summary">进入已配对网络后的周期同步间隔，默认 10 秒；0=仅网络变化时触发同步</string>
+    <string name="settings_webui_network_state">网络归属</string>
+    <string name="settings_webui_network_unknown">未配置服务器，或暂无法识别当前网络</string>
+    <string name="settings_webui_network_paired">已连接配对网络（正常同步）</string>
+    <string name="settings_webui_network_other">不在配对网络，同步已降频——点按重试</string>
+    <string name="settings_webui_network_other_reachable">当前网络可访问服务器（公网地址或同网段）</string>
+    <string name="settings_webui_network_mobile">移动数据下同步已开启</string>
+    <string name="settings_webui_network_unreachable">服务器无响应，同步已降频——点按重试</string>
+    <string name="settings_webui_network_silent_cellular">移动数据下不访问服务器，同步静默——点按重试</string>
+    <string name="settings_webui_network_offline">无网络连接，同步静默</string>
+    <string name="settings_webui_cellular_sync">移动数据下也尝试同步</string>
+    <string name="settings_webui_cellular_sync_summary">默认在移动数据下不访问服务器（局域网服务器在蜂窝下不可达）；服务器有公网地址时可开启</string>
     <string name="settings_webui_auto_upload">下载完成自动上传到 WebUI</string>
     <string name="settings_webui_auto_upload_summary">下载完成后在局域网内静默上传到服务器，无需手动推送</string>
     <string name="settings_webui_sync_preferences">同步配置</string>
