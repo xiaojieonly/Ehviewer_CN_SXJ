@@ -1,0 +1,151 @@
+package com.hippo.anotherviewer.web.subscription
+
+import com.hippo.anotherviewer.web.dto.JobSubmitResponse
+import com.hippo.anotherviewer.web.dto.JobType
+import com.hippo.anotherviewer.web.service.EhAvailabilityService
+import com.hippo.anotherviewer.web.service.JobService
+import com.hippo.anotherviewer.web.service.ServerConfigService
+import com.hippo.anotherviewer.web.service.SubscriptionBudgetService
+import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
+import jakarta.annotation.PostConstruct
+import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
+import org.springframework.scheduling.annotation.Scheduled
+import org.springframework.stereotype.Component
+import java.util.concurrent.Executors
+
+/**
+ * 订阅刷新调度器（docs/plan-2026-11-29-autoharvest-llm-triage.md §2.3 / §7）。
+ *
+ * 门控形状照抄 processing/ProcessingAutomation.periodicScan：
+ * - KV 开关 subscription.automation_enabled（默认 false，用户显式开启）。
+ * - subscription.last_scan + subscription.refresh_interval_minutes（最小 15，
+ *   默认 60）到期判断；**未到期直接返回**。
+ * - 到期先写 last_scan=now 再跑（防重试风暴，ProcessingAutomation:121 同形）。
+ * - 单线程 executor 串行跑刷新（**不抢下载 workerPool**）。
+ * - EH 熔断 DOWN 时沉默跳过本轮，绝不触发探测（计划 §7.2）。
+ *
+ * 手动触发：[runNow] 经 [JobService.submit] 提交 JobType.SUBSCRIPTION_REFRESH
+ * 任务（每 type 单活守卫免费），供 REST「立即刷新」端点调用。
+ */
+@Component
+class SubscriptionScheduler(
+    private val serverConfig: ServerConfigService,
+    private val availability: EhAvailabilityService,
+    private val refreshService: SubscriptionRefreshService,
+    private val budgetService: SubscriptionBudgetService,
+    private val jobService: JobService,
+    // 心跳间隔（与 @Scheduled fixedDelayString 同源占位符）；当前未被方法体直接读取
+    // （@Scheduled 经占位符自行解析间隔），保留为构造属性供未来自适应间隔逻辑使用。
+    @Value("\${anotherviewer.subscription.scan-interval-ms:60000}") private val scanIntervalMs: Long,
+) {
+
+    private val logger = LoggerFactory.getLogger(SubscriptionScheduler::class.java)
+
+    /** 单线程刷新执行器：订阅刷新串行，绝不占用下载 workerPool。 */
+    private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "subscription-refresh").apply { isDaemon = true }
+    }
+
+    @PostConstruct
+    fun startupNote() {
+        // 启动只记录状态，不自动跑刷新（避免服务重启即打上游）。
+        val enabled = serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_AUTOMATION_ENABLED, false)
+        logger.info(
+            "订阅调度器已启动：automation_enabled={}，刷新间隔 {} 分钟，扫描心跳 {} ms",
+            enabled,
+            serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_REFRESH_INTERVAL, 60L),
+            scanIntervalMs,
+        )
+    }
+
+    /**
+     * 心跳扫描：门控 → 到期判断 → 先写水位再串行跑。
+     * 任何异常都吞掉只 WARN（非致命，下一轮心跳自愈）。
+     */
+    @Scheduled(fixedDelayString = "\${anotherviewer.subscription.scan-interval-ms:60000}")
+    fun periodicScan() {
+        try {
+            // 1. KV 开关。
+            if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_AUTOMATION_ENABLED, false)) return
+
+            // 2. 到期判断（最小 15 分钟，默认 60）。
+            val now = System.currentTimeMillis()
+            val intervalMinutes = serverConfig
+                .getLong(ServerConfigService.KEY_SUBSCRIPTION_REFRESH_INTERVAL, 60L)
+                .coerceAtLeast(15L)
+            val lastScan = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_LAST_SCAN, 0L)
+            if (now - lastScan < intervalMinutes * 60_000L) return
+
+            // 3. 熔断 gate：DOWN 沉默跳过本轮（last_scan 不推进，下轮心跳再试）。
+            if (availability.isBlocked()) {
+                logger.debug("订阅刷新跳过：EH 熔断 DOWN（沉默，不触发探测）")
+                return
+            }
+
+            // 4. 限流冷却 gate（budget.noteRateLimited 推后的窗口）。
+            if (budgetService.isRateLimited()) {
+                logger.debug("订阅刷新跳过：限流冷却中")
+                return
+            }
+
+            // 5. 先写水位再跑（防重试风暴）。
+            serverConfig.set(ServerConfigService.KEY_SUBSCRIPTION_LAST_SCAN, now.toString())
+
+            // 6. 串行提交单线程 executor。
+            refreshExecutor.execute { runRefreshSafely() }
+        } catch (e: Exception) {
+            logger.warn("订阅调度心跳失败（非致命）：{}", e.message)
+        }
+    }
+
+    /** executor 内实际执行（异常吞掉只 WARN，水位已先行写入）。 */
+    private fun runRefreshSafely() {
+        try {
+            val summary = refreshService.refresh()
+            logger.info(
+                "订阅刷新完成：rules={} new={} accept={} reject={} ambiguous={} downloads={}{}",
+                summary.rulesRun, summary.newCandidates, summary.accepted, summary.rejected,
+                summary.ambiguous, summary.downloadsStarted,
+                summary.skippedReason?.let { " skipped=$it" } ?: "",
+            )
+        } catch (e: Exception) {
+            logger.warn("订阅刷新失败（非致命）：{}", e.message)
+        }
+    }
+
+    /**
+     * 手动触发：经 [JobService] 提交 SUBSCRIPTION_REFRESH 任务（每 type 单活，
+     * 重复提交抛 IllegalStateException → 控制器映射 409）。
+     *
+     * @param ruleId 仅刷新指定规则（null = 全部启用规则）。
+     * @return 提交回执（jobId + 初始状态）。
+     */
+    fun runNow(ruleId: Long? = null): JobSubmitResponse {
+        val job = jobService.submit(
+            JobType.SUBSCRIPTION_REFRESH,
+            prep = { /* 无前置：手动触发不要求开关开启（用户显式意图） */ },
+            worker = { handle ->
+                handle.stage("refresh")
+                try {
+                    if (availability.isBlocked()) {
+                        logger.info("手动订阅刷新跳过：EH 熔断 DOWN")
+                        handle.stage("skipped:EH_UNAVAILABLE")
+                    } else {
+                        val summary = refreshService.refresh(ruleId)
+                        handle.progress("refresh", summary.newCandidates.toLong(), summary.newCandidates.toLong())
+                        logger.info(
+                            "手动订阅刷新完成：rules={} new={} accept={} reject={} ambiguous={} downloads={}",
+                            summary.rulesRun, summary.newCandidates, summary.accepted,
+                            summary.rejected, summary.ambiguous, summary.downloadsStarted,
+                        )
+                    }
+                } catch (e: Exception) {
+                    logger.warn("手动订阅刷新失败：{}", e.message)
+                    handle.stage("failed")
+                }
+            },
+        )
+        return JobSubmitResponse(job.jobId, job.state)
+    }
+}

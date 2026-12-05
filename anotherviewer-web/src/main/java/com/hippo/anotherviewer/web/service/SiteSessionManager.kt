@@ -143,6 +143,7 @@ class SiteSessionManager(
         val displayName = SiteEngine.signIn(null, okHttpClient, username, password)
         lastValidatedAt.set(System.currentTimeMillis())
         lastState.set(SessionState.VALID)
+        syncLoginFlag(SessionState.VALID)
         logger.info("Gallery Site sign-in succeeded")
         saveSessionSnapshot(displayName)
         displayName
@@ -160,6 +161,7 @@ class SiteSessionManager(
         cookieStore.clear()
         lastValidatedAt.set(0L)
         lastState.set(SessionState.SIGNED_OUT)
+        syncLoginFlag(SessionState.SIGNED_OUT)
         if (hadSession) writeTombstone()
         logger.info("Gallery Site session cleared")
     }
@@ -191,6 +193,9 @@ class SiteSessionManager(
         }
         ehSessionRepository.save(entity)
         logger.info("Persisted Gallery Site session snapshot ({} cookies)", records.size)
+        // Cookie import lands here without a signIn(); re-derive the flag from what
+        // is actually in the store rather than assuming success.
+        syncLoginFlag(getStatus().state)
     }
 
     /**
@@ -209,6 +214,9 @@ class SiteSessionManager(
         }
         if (records.isNotEmpty()) {
             lastValidatedAt.set(System.currentTimeMillis())
+            // Startup restore is a login without a signIn() call: the flag must be on
+            // before the first request, otherwise core's watched-tag methods bail.
+            syncLoginFlag(getStatus().state)
             logger.info("Restored persisted Gallery Site session ({} cookie records)", records.size)
         }
     }
@@ -250,6 +258,7 @@ class SiteSessionManager(
                 })
             }
             cookieStore.clear()
+            syncLoginFlag(SessionState.SIGNED_OUT)
             return false
         }
 
@@ -275,6 +284,8 @@ class SiteSessionManager(
         }
         ehSessionRepository.save(entity)
         materializeCookies(incoming)
+        // 同步会话落地后重算标志位：incoming 的 identity cookie 才是判据。
+        syncLoginFlag(getStatus().state)
         return existing != null
     }
 
@@ -454,12 +465,34 @@ class SiteSessionManager(
             else -> SessionState.VALID
         }
         lastState.set(state)
+        syncLoginFlag(state)
         return SessionStatus(
             state = state,
             signedIn = signedIn,
             expired = expired,
             lastValidatedAt = lastValidatedAt.get(),
         )
+    }
+
+    /**
+     * Mirror the WebUI session state into the core [Settings.isLogin] flag.
+     *
+     * Core's `SiteEngine` watched-tag methods (`getWatchedList` / `addTag` /
+     * `deleteWatchedTag`) short-circuit on that flag: they `return null` the moment
+     * it is false, so without this mirror a signed-in server could never reach
+     * `/mytags`. Only real sign-in flips it on; SIGNED_OUT and EXPIRED both flip it
+     * off (an expired cookie cannot authenticate a request either).
+     *
+     * Writes only on change so the periodic health check does not thrash the
+     * volatile field. Call from every state transition; [getStatus] also covers it
+     * for any path that merely observes the state.
+     */
+    private fun syncLoginFlag(state: SessionState) {
+        val login = state == SessionState.VALID
+        if (Settings.isLogin() != login) {
+            Settings.setLoginState(login)
+            logger.debug("Synced core login flag to {}", login)
+        }
     }
 
     /**

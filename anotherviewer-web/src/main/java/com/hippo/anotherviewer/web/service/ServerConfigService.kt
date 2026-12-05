@@ -184,6 +184,21 @@ class ServerConfigService(
         // 定期补跑上次触发时间（epoch millis，调度器自记录，无 UI）。
         const val KEY_AUTOMATION_LAST_SCAN = "processing.automation_last_scan"
 
+        // 自动订阅 + LLM 甄别（docs/plan-2026-11-29-autoharvest-llm-triage.md）。
+        // llm.api_key 走 enc:v1: 加密（见 isSecretKey）；其余为明文 KV。
+        const val KEY_LLM_ENABLED = "llm.enabled"
+        const val KEY_LLM_BASE_URL = "llm.base_url"
+        const val KEY_LLM_MODEL = "llm.model"
+        const val KEY_LLM_API_KEY = "llm.api_key"
+        const val KEY_LLM_SYSTEM_PROMPT = "llm.system_prompt"
+        const val KEY_LLM_DAILY_BUDGET = "llm.daily_call_budget"
+        const val KEY_LLM_CONFIDENCE_THRESHOLD = "llm.confidence_threshold"
+        const val KEY_LLM_AUTO_DOWNLOAD_POLICY = "llm.auto_download_policy"
+        // 订阅刷新调度自记录（epoch millis，无 UI）。
+        const val KEY_SUBSCRIPTION_LAST_SCAN = "subscription.last_scan"
+        const val KEY_SUBSCRIPTION_REFRESH_INTERVAL = "subscription.refresh_interval_minutes"
+        const val KEY_SUBSCRIPTION_AUTOMATION_ENABLED = "subscription.automation_enabled"
+
         val defaults = mapOf(
             // LAN personal deployment: auth is off by default; the operator
             // opts in via ANOTHERVIEWER_REQUIRE_AUTH or a DB value.
@@ -205,10 +220,24 @@ class ServerConfigService(
             KEY_AUTOMATION_ENABLED to "false",
             KEY_PERIODIC_ENABLED to "false",
             KEY_PERIODIC_INTERVAL to "60",
+            // 自动订阅 + LLM 甄别默认（保守：功能默认关，间隔≥30min）。
+            KEY_LLM_ENABLED to "false",
+            KEY_LLM_BASE_URL to "",
+            KEY_LLM_MODEL to "",
+            KEY_LLM_API_KEY to "",
+            KEY_LLM_SYSTEM_PROMPT to "",
+            KEY_LLM_DAILY_BUDGET to "200",
+            KEY_LLM_CONFIDENCE_THRESHOLD to "0.9",
+            KEY_LLM_AUTO_DOWNLOAD_POLICY to "suggest",
+            KEY_SUBSCRIPTION_LAST_SCAN to "0",
+            KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",
+            KEY_SUBSCRIPTION_AUTOMATION_ENABLED to "false",
         )
 
         /** 落盘需加密的键（静态加密 enc:v1:，get 时透明解密）。 */
         private fun isSecretKey(key: String): Boolean =
-            key == WebProxyManager.KEY_PASSWORD || key == KEY_ENTRYPOINT_TOKEN
+            key == WebProxyManager.KEY_PASSWORD ||
+                key == KEY_ENTRYPOINT_TOKEN ||
+                key == KEY_LLM_API_KEY
     }
 }

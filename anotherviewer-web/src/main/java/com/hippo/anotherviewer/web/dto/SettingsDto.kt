@@ -12,6 +12,7 @@ data class SettingsResponse(
     val security: SecuritySettings,
     val processing: ProcessingSettings,
     val proxy: ProxySettings,
+    val llm: LlmSettings = LlmSettings(),
 )
 
 data class DownloadSettings(
@@ -50,6 +51,7 @@ data class SettingsUpdateRequest(
     @field:Valid val security: SecuritySettingsUpdate? = null,
     @field:Valid val processing: ProcessingSettingsUpdate? = null,
     @field:Valid val proxy: ProxySettingsUpdate? = null,
+    @field:Valid val llm: LlmSettingsUpdate? = null,
 )
 
 /** PUT /settings download section — nullable fields are applied only when present. */
@@ -104,6 +106,52 @@ data class ProcessingSettingsUpdate(
     @field:Min(15, message = "periodicIntervalMinutes must be at least 15")
     @field:Max(10080, message = "periodicIntervalMinutes must be at most 10080")
     val periodicIntervalMinutes: Int? = null,
+)
+
+/**
+ * LLM 甄别设置节（docs/plan-2026-11-29-autoharvest-llm-triage.md §3.1）。
+ * 只在本地服务器运行；api_key 永不明文回传（只报 apiKeySet）。
+ */
+data class LlmSettingsUpdate(
+    val enabled: Boolean? = null,
+    @field:Size(max = 255, message = "baseUrl must be at most 255 characters")
+    val baseUrl: String? = null,
+    @field:Size(max = 128, message = "model must be at most 128 characters")
+    val model: String? = null,
+    /** Write-only: 空/缺失保留已存 key（照搬 entrypointToken/proxy.password 语义）。 */
+    @field:Size(max = 255, message = "apiKey must be at most 255 characters")
+    val apiKey: String? = null,
+    @field:Size(max = 4000, message = "systemPrompt must be at most 4000 characters")
+    val systemPrompt: String? = null,
+    @field:Min(1, message = "dailyCallBudget must be at least 1")
+    @field:Max(100000, message = "dailyCallBudget must be at most 100000")
+    val dailyCallBudget: Int? = null,
+    @field:Min(0, message = "confidenceThreshold must be between 0 and 1")
+    @field:Max(1, message = "confidenceThreshold must be between 0 and 1")
+    val confidenceThreshold: Double? = null,
+    @field:Size(max = 32, message = "autoDownloadPolicy must be at most 32 characters")
+    val autoDownloadPolicy: String? = null,
+)
+
+/** GET /settings llm 节：token 永不回传，只报是否已配置（apiKeySet）。 */
+data class LlmSettings(
+    val enabled: Boolean = false,
+    @field:Size(max = 255, message = "baseUrl must be at most 255 characters")
+    val baseUrl: String = "",
+    @field:Size(max = 128, message = "model must be at most 128 characters")
+    val model: String = "",
+    val apiKeySet: Boolean = false,
+    @field:Size(max = 4000, message = "systemPrompt must be at most 4000 characters")
+    val systemPrompt: String = "",
+    @field:Min(1, message = "dailyCallBudget must be at least 1")
+    @field:Max(100000, message = "dailyCallBudget must be at most 100000")
+    val dailyCallBudget: Int = 200,
+    @field:Min(0, message = "confidenceThreshold must be between 0 and 1")
+    @field:Max(1, message = "confidenceThreshold must be between 0 and 1")
+    val confidenceThreshold: Double = 0.9,
+    /** "suggest" | "auto_high_confidence" | "always_auto"。 */
+    @field:Size(max = 32, message = "autoDownloadPolicy must be at most 32 characters")
+    val autoDownloadPolicy: String = "suggest",
 )
 
 data class ProxySettingsUpdate(

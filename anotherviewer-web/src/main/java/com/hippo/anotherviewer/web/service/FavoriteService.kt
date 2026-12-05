@@ -5,8 +5,11 @@ import com.hippo.anotherviewer.web.dto.FavoriteListResponse
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.config.PrivacyMaskFilter
 import com.hippo.anotherviewer.web.entity.LocalFavoriteInfoEntity
+import com.hippo.anotherviewer.web.feedback.FeedbackService
+import com.hippo.anotherviewer.web.feedback.UserActionEvent
 import com.hippo.anotherviewer.web.repository.LocalFavoriteInfoRepository
 import org.slf4j.LoggerFactory
+import org.springframework.context.ApplicationEventPublisher
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 
@@ -20,6 +23,9 @@ class FavoriteService(
     // v4（WP2）：WebUI 直写路径与 sync 合并共用服务器打戳时钟。可空缺省仅为既有
     // 直构测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
+    // 功能③（反馈闭环）：收藏是最强正向信号，写成功时发一行事件给采集器。
+    // 可空缺省理由同 syncClock——既有直构测试不改。
+    private val eventPublisher: ApplicationEventPublisher? = null,
 ) {
     private val logger = LoggerFactory.getLogger(FavoriteService::class.java)
 
@@ -180,6 +186,8 @@ class FavoriteService(
             else -> return false
         }
         favoriteRepository.save(entity)
+        // 功能③（反馈闭环）：收藏落地即最强正向信号（§4.1），上行一行事件。
+        eventPublisher?.publishEvent(UserActionEvent(gid, FeedbackService.ACTION_FAVORITED))
         // 任务 D：回写来源历史行的 favoriteSlot（与收藏行一致，取夹紧后的值）。
         // 详情读取链（GalleryService 历史分支）优先历史行，不回写则重进详情
         // favoriteSlot 恒 -2——收藏按钮「只加不减」的根因。无历史行不新建

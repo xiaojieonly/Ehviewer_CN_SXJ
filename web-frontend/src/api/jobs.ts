@@ -8,8 +8,20 @@ import client from './client'
  * `getJob` / `getActiveJob` 恢复。
  */
 
-/** Job 业务类型（A1）。 */
-export type JobType = 'IMPORT' | 'EXPORT' | 'RESTORE' | 'CACHE_CLEAR'
+/**
+ * Job 业务类型（A1）。autoharvest 扩展（plan-2026-11-29 §5）：
+ *   REVERIFY           — 整本复验（文件完整性 Wave 3，后端已有）
+ *   SUBSCRIPTION_REFRESH — 订阅规则刷新（功能①）
+ *   LLM_TRIAGE         — LLM 内容甄别（功能②）
+ */
+export type JobType =
+  | 'IMPORT'
+  | 'EXPORT'
+  | 'RESTORE'
+  | 'CACHE_CLEAR'
+  | 'REVERIFY'
+  | 'SUBSCRIPTION_REFRESH'
+  | 'LLM_TRIAGE'
 
 /** Job 生命周期状态（A1）。 */
 export type JobState = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'

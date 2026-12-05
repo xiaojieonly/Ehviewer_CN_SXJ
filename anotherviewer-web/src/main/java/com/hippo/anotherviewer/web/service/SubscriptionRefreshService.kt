@@ -1,0 +1,364 @@
+package com.hippo.anotherviewer.web.service
+
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.module.kotlin.readValue
+import com.hippo.anotherviewer.client.SiteConfig
+import com.hippo.anotherviewer.client.SiteEngine
+import com.hippo.anotherviewer.client.SiteUtils
+import com.hippo.anotherviewer.client.data.GalleryInfo
+import com.hippo.anotherviewer.client.data.ListUrlBuilder
+import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
+import com.hippo.anotherviewer.web.dto.DownloadAddRequest
+import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
+import com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity
+import com.hippo.anotherviewer.web.entity.SubscriptionRuleKind
+import com.hippo.anotherviewer.web.entity.SubscriptionSeenEntity
+import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
+import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionSeenRepository
+import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
+import org.slf4j.LoggerFactory
+import org.springframework.stereotype.Service
+
+/**
+ * 订阅刷新编排器（docs/plan-2026-11-29-autoharvest-llm-triage.md §2.3）。
+ *
+ * 一轮刷新的完整链路（单线程串行，由 [com.hippo.anotherviewer.web.subscription.SubscriptionScheduler] 提交）：
+ * 1. 拉存活且启用的规则（[SubscriptionRuleRepository]）。
+ * 2. 每条规则经共享 core [ListUrlBuilder] 构造上游 URL（MODE_SUBSCRIPTION /
+ *    MODE_NORMAL+keyword，与 GalleryService.buildSearchUrl/buildFeedUrl 同形），
+ *    经 [SiteEngine.getGalleryList] 取列表（每轮 1–2 页，预算由
+ *    [SubscriptionBudgetService] 把关）。
+ * 3. 对 subscription_seen 判重，只处理新 gid。
+ * 4. 新 gid 过 [SubscriptionRuleEngine]：ACCEPT 且预算允许 → addDownload +
+ *    startDownload（gid 幂等，startDownload 自带会话+熔断检查）；REJECT →
+ *    记 REJECTED 行（不再评估）；AMBIGUOUS → 记 PENDING 行留给功能② LLM 甄别。
+ * 5. 落 subscription_seen 水位行 + triage_decision 行，打戳 lastModified。
+ *
+ * 熔断纪律（计划 §7.2）：EH DOWN 时整轮沉默跳过（调度器已 gate），这里再
+ * gate 一次防手动触发穿透；绝不触发探测。上游 509/限流 → budget.noteRateLimited()。
+ * 不修改 DownloadService/SiteEngine/ListUrlBuilder 行为，只调用。
+ */
+@Service
+class SubscriptionRefreshService(
+    private val ruleRepository: SubscriptionRuleRepository,
+    private val seenRepository: SubscriptionSeenRepository,
+    private val triageRepository: TriageDecisionRepository,
+    private val downloadInfoRepository: DownloadInfoRepository,
+    private val downloadService: DownloadService,
+    private val sessionManager: SiteSessionManager,
+    private val availability: EhAvailabilityService,
+    private val serverConfig: ServerConfigService,
+    private val budget: SubscriptionBudgetService,
+    private val syncClock: SyncClock,
+    private val usernameProvider: CurrentUsernameProvider,
+    private val ruleEngine: SubscriptionRuleEngine,
+) {
+
+    private val logger = LoggerFactory.getLogger(SubscriptionRefreshService::class.java)
+
+    /** params JSON 编解码（与 DownloadService 的 filter-slots 同款 jacksonObjectMapper）。 */
+    private val mapper = jacksonObjectMapper()
+
+    companion object {
+        /** 每轮拉取页数上限（计划 §7：保守 1–2 页）。 */
+        private const val MAX_PAGES_PER_ROUND = 2
+
+        /** 每轮单规则候选处理上限（防单轮雪崩，剩余下轮）。 */
+        private const val MAX_CANDIDATES_PER_RULE = 25
+    }
+
+    /** 一轮刷新的汇总（供调度器日志/手动触发响应）。 */
+    data class RefreshSummary(
+        val rulesRun: Int = 0,
+        val newCandidates: Int = 0,
+        val accepted: Int = 0,
+        val rejected: Int = 0,
+        val ambiguous: Int = 0,
+        val downloadsStarted: Int = 0,
+        val skippedReason: String? = null,
+    )
+
+    /**
+     * 跑一轮刷新。调用方（调度器/手动触发）保证单线程串行。
+     *
+     * @param ruleIdFilter 仅刷新指定规则（手动触发单条）；null = 全部启用规则。
+     */
+    fun refresh(ruleIdFilter: Long? = null): RefreshSummary {
+        // 熔断 gate：EH DOWN 沉默跳过本轮，绝不触发探测（计划 §7.2）。
+        if (availability.isBlocked()) {
+            logger.info("订阅刷新跳过：EH 不可达（熔断 DOWN）")
+            return RefreshSummary(skippedReason = "EH_UNAVAILABLE")
+        }
+        // 会话健康检查：登录过期直接跳过（startDownload 内部也会查，这里提前短路）。
+        runCatching { sessionManager.requireValidSession() }.onFailure {
+            logger.info("订阅刷新跳过：会话不可用（{}）", it.message)
+            return RefreshSummary(skippedReason = "SESSION_INVALID")
+        }
+
+        // 指定单条 = 手动触发，跳过到期判断（用户显式意图）；全量扫描则按
+        // 每规则各自的到期窗口过滤（intervalOverride 覆盖全局间隔，最小 15 分钟）。
+        val rules = ruleIdFilter?.let { id ->
+            ruleRepository.findById(id).orElse(null)?.let { listOf(it) }
+        } ?: ruleRepository.findByEnabledTrueAndDeletedFalseOrderByIdAsc()
+
+        if (rules.isEmpty()) return RefreshSummary(skippedReason = "NO_ENABLED_RULES")
+        val due = if (ruleIdFilter != null) rules else rules.filter { isDue(it) }
+        if (due.isEmpty()) return RefreshSummary(skippedReason = "NOT_DUE")
+
+        var summary = RefreshSummary()
+        for (rule in due) {
+            summary = summary + refreshRule(rule)
+        }
+        return summary
+    }
+
+    private operator fun RefreshSummary.plus(other: RefreshSummary) = RefreshSummary(
+        rulesRun = rulesRun + other.rulesRun,
+        newCandidates = newCandidates + other.newCandidates,
+        accepted = accepted + other.accepted,
+        rejected = rejected + other.rejected,
+        ambiguous = ambiguous + other.ambiguous,
+        downloadsStarted = downloadsStarted + other.downloadsStarted,
+        skippedReason = other.skippedReason ?: skippedReason,
+    )
+
+    /**
+     * 单规则是否到期：lastRunAt + 生效间隔 ≤ now。
+     *
+     * 生效间隔 = max(规则 intervalOverride, 全局 subscription.refresh_interval_minutes，
+     * 均下限 15 分钟)。取 max 而非覆盖：调度心跳本身是全局节奏，单规则无法
+     * 低于全局实际触发频率，所以 intervalOverride 只能**拉长**某条的间隔；
+     * 全局间隔仍由 [com.hippo.anotherviewer.web.subscription.SubscriptionScheduler]
+     * 的到期判断把关。无 intervalOverride 的规则恒为到期（由调度器统一节流）。
+     */
+    private fun isDue(rule: SubscriptionRuleEntity): Boolean {
+        if (rule.lastRunAt <= 0L) return true
+        val override = rule.intervalOverride?.toLong()?.coerceAtLeast(15L) ?: return true
+        val global = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_REFRESH_INTERVAL, 60L)
+            .coerceAtLeast(15L)
+        return System.currentTimeMillis() - rule.lastRunAt >= maxOf(override, global) * 60_000L
+    }
+
+    /** 单规则一轮：拉页 → 判重 → 规则引擎 → 落地/记账。 */
+    private fun refreshRule(rule: SubscriptionRuleEntity): RefreshSummary {
+        if (!budget.canFetch()) {
+            logger.info("规则 {} 跳过：小时请求预算耗尽", rule.id)
+            return RefreshSummary(skippedReason = "BUDGET_FETCH")
+        }
+
+        val params = parseParams(rule)
+        val seenGids = seenRepository.findBySubscriptionId(rule.id).map { it.gid }.toSet()
+        var newCandidates = 0
+        var accepted = 0
+        var rejected = 0
+        var ambiguous = 0
+        var downloadsStarted = 0
+
+        var page = 0
+        while (page < MAX_PAGES_PER_ROUND) {
+            if (!budget.canFetch()) break
+            val url = buildRuleUrl(rule, params, page)
+            val result = runCatching {
+                SiteEngine.getGalleryList(null, sessionManager.okHttpClient, url, ruleMode(rule))
+            }.getOrElse { t ->
+                if (isRateLimited(t)) budget.noteRateLimited()
+                logger.warn("规则 {} 第 {} 页拉取失败：{}", rule.id, page, t.message)
+                break
+            }
+            budget.recordFetch()
+
+            val items = result.galleryInfoList ?: emptyList()
+            if (items.isEmpty()) break // 无更多结果
+            var processedThisPage = 0
+            for (info in items) {
+                if (seenGids.contains(info.gid)) continue // 已见 gid 跳过
+                if (processedThisPage >= MAX_CANDIDATES_PER_RULE) break // 单轮上限
+                processedThisPage++
+                newCandidates++
+                val verdict = ruleEngine.evaluate(info, params)
+                when (verdict.verdict) {
+                    SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
+                        accepted++
+                        val rowId = tryAutoDownload(rule, info)
+                        if (rowId != null) downloadsStarted++
+                        recordDecision(rule, info, verdict, "ACCEPT", 1.0f, actedOn = rowId)
+                    }
+                    SubscriptionRuleEngine.RuleVerdict.REJECT -> {
+                        rejected++
+                        recordDecision(rule, info, verdict, "REJECT", 1.0f, actedOn = null)
+                    }
+                    SubscriptionRuleEngine.RuleVerdict.AMBIGUOUS -> {
+                        ambiguous++
+                        recordDecision(rule, info, verdict, "PENDING", 0.0f, actedOn = null)
+                    }
+                }
+                markSeen(rule.id, info.gid)
+            }
+            page++
+            if (result.pages <= page) break // 已到末页
+        }
+
+        // 规则水位：lastRunAt + cursor（last seen gid）+ lastResult。
+        rule.lastRunAt = System.currentTimeMillis()
+        rule.lastResult = "new=$newCandidates accept=$accepted reject=$rejected ambiguous=$ambiguous"
+            .take(1024)
+        rule.lastModified = stamp()
+        ruleRepository.save(rule)
+
+        return RefreshSummary(
+            rulesRun = 1,
+            newCandidates = newCandidates,
+            accepted = accepted,
+            rejected = rejected,
+            ambiguous = ambiguous,
+            downloadsStarted = downloadsStarted,
+        )
+    }
+
+    /**
+     * ACCEPT 候选触发自动下载：预算允许时 addDownload（gid 幂等）+ startDownload
+     * （自带会话+熔断检查）。返回落地下载行 id；未落地/预算耗尽返回 null。
+     */
+    private fun tryAutoDownload(rule: SubscriptionRuleEntity, info: GalleryInfo): Long? {
+        if (!budget.canAutoDownload()) {
+            logger.info("规则 {} gid={} 预算耗尽：只记 ACCEPT 行不触发下载", rule.id, info.gid)
+            return null
+        }
+        val existing = downloadInfoRepository.findAllByGid(info.gid).firstOrNull()
+        val request = DownloadAddRequest(
+            gid = info.gid,
+            token = info.token ?: "",
+            title = info.title,
+            thumb = info.thumb,
+            label = rule.label,
+        )
+        val added = downloadService.addDownload(request)
+        // addDownload 对活行返回 false（gid 幂等）：行已存在则直接取其 id。
+        val rowId = if (added) {
+            downloadInfoRepository.findByGid(info.gid)?.id
+        } else {
+            existing?.id
+        } ?: return null
+        runCatching { downloadService.startDownload(rowId) }.onFailure {
+            logger.warn("自动下载启动失败 gid={}：{}", info.gid, it.message)
+        }
+        budget.recordAutoDownload()
+        return rowId
+    }
+
+    /** 落 triage_decision 行（gid 级缓存命中则不重记）。 */
+    private fun recordDecision(
+        rule: SubscriptionRuleEntity,
+        info: GalleryInfo,
+        verdict: SubscriptionRuleEngine.Verdict,
+        verdictName: String,
+        confidence: Float,
+        actedOn: Long?,
+    ) {
+        val existing = triageRepository.findByGid(info.gid)
+        if (existing != null) return // gid 已有判定行：不重记（缓存命中语义）
+        val now = System.currentTimeMillis()
+        val entity = TriageDecisionEntity().apply {
+            gid = info.gid
+            token = info.token
+            title = info.title?.take(512)
+            titleJpn = info.titleJpn?.take(512)
+            simpleTags = info.simpleTags?.joinToString(",")
+            category = info.category
+            rating = info.rating
+            pages = info.pages
+            source = "rule"
+            this.verdict = verdictName
+            this.confidence = confidence
+            rationale = verdict.reason.take(512)
+            model = null
+            costTokens = 0
+            createdAt = now
+            this.actedOn = actedOn
+            subscriptionId = rule.id
+            username = usernameProvider.currentUsername()
+            lastModified = stamp()
+        }
+        triageRepository.save(entity)
+    }
+
+    /** 落 subscription_seen 水位行。 */
+    private fun markSeen(ruleId: Long, gid: Long) {
+        if (seenRepository.existsBySubscriptionIdAndGid(ruleId, gid)) return
+        seenRepository.save(
+            SubscriptionSeenEntity().apply {
+                subscriptionId = ruleId
+                this.gid = gid
+                firstSeenAt = System.currentTimeMillis()
+                username = usernameProvider.currentUsername()
+            },
+        )
+    }
+
+    /**
+     * 规则 → 上游 mode：TOPLIST 用 MODE_TOP_LIST；有 keyword 用 MODE_NORMAL
+     * （搜索形态，与 GalleryService.buildSearchUrl 同）；否则 MODE_SUBSCRIPTION
+     * （/watched 订阅标签流，与 buildFeedUrl("subscription") 同）。
+     */
+    private fun ruleMode(rule: SubscriptionRuleEntity): Int = when {
+        rule.kind == SubscriptionRuleKind.TOPLIST.value -> ListUrlBuilder.MODE_TOP_LIST
+        rule.keywordNotBlank() -> ListUrlBuilder.MODE_NORMAL
+        else -> ListUrlBuilder.MODE_SUBSCRIPTION
+    }
+
+    /** 规则 params 的 keyword 是否非空（mode 选择用；损坏 JSON 回落 false）。 */
+    private fun SubscriptionRuleEntity.keywordNotBlank(): Boolean =
+        parseParams(this).keyword?.isNotBlank() == true
+
+    /**
+     * 经共享 core [ListUrlBuilder] 构造上游 URL，形状与
+     * GalleryService.buildSearchUrl/buildFeedUrl 完全一致（同一参数语义）。
+     */
+    private fun buildRuleUrl(rule: SubscriptionRuleEntity, params: SubscriptionRuleParams, page: Int): String {
+        val builder = ListUrlBuilder()
+        builder.mode = ruleMode(rule)
+        builder.pageIndex = page
+        // TOPLIST 流走 getTopListUrl()?follow=...：mFollow 必须显式给（缺省 null
+        // 会拼出 "null"）；非 toplist 模式不读 mFollow，设了无副作用。
+        builder.setFollow("time")
+        // category：前端排除位掩码 → 反转发 f_cats（与 buildSearchUrl 同形）。
+        builder.category = if (params.category != 0) {
+            params.category.inv() and SiteConfig.ALL_CATEGORY
+        } else {
+            SiteUtils.NONE
+        }
+        params.keyword?.takeIf { it.isNotBlank() }?.let { builder.keyword = it.trim() }
+        builder.order = params.sort
+        // 高级位：advanceSearch 默认 -1（不发 advsearch）；0 = 发 advsearch=1 无 scope 位。
+        if (params.advanceSearch > 0) builder.advanceSearch = params.advanceSearch
+        if (params.minRating > 0) builder.minRating = params.minRating
+        if (params.pageFrom > 0) builder.pageFrom = params.pageFrom
+        if (params.pageTo > 0) builder.pageTo = params.pageTo
+        return builder.build()
+    }
+
+    /** 解析规则 params JSON（损坏时回落空参数 = 纯拉取流，不炸整轮）。 */
+    private fun parseParams(rule: SubscriptionRuleEntity): SubscriptionRuleParams {
+        val parsed = rule.params?.let { p ->
+            runCatching { mapper.readValue<SubscriptionRuleParams>(p) }.getOrElse {
+                logger.warn("规则 {} params JSON 损坏，回落空参数：{}", rule.id, it.message)
+                null
+            }
+        }
+        return parsed ?: SubscriptionRuleParams()
+    }
+
+    /** 序列化规则 params（保存规则时由控制器/服务调用，落 subscription_rule.params）。 */
+    fun serializeParams(params: SubscriptionRuleParams): String = mapper.writeValueAsString(params)
+
+    private fun stamp(): Long = syncClock.next()
+
+    /** 上游限流信号识别（509 / 429 / 自定义错误串）。 */
+    private fun isRateLimited(t: Throwable): Boolean {
+        val msg = t.message.orEmpty()
+        return msg.contains("509") || msg.contains("429") || msg.contains("rate", ignoreCase = true) ||
+            msg.contains("limit", ignoreCase = true)
+    }
+}

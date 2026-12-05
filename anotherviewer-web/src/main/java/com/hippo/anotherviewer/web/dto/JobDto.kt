@@ -9,7 +9,12 @@ import com.hippo.anotherviewer.web.service.Job
  * [JobSubmitResponse] 是所有异步提交端点的 202 响应体。
  */
 enum class JobType {
-    IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY
+    IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY,
+    // 自动订阅（docs/plan-2026-11-29-autoharvest-llm-triage.md §2/§3）：
+    // SUBSCRIPTION_REFRESH = 定时/手动拉取 EH 列表并按规则引擎分流的候选入库；
+    // LLM_TRIAGE = 对候选跑 OpenAI 兼容模型判定（accept/reject）。两者都走
+    // JobService 单活 + STOMP /topic/jobs 进度，不新增 WS topic。
+    SUBSCRIPTION_REFRESH, LLM_TRIAGE
 }
 // REVERIFY：文件完整性 W0 契约（contracts/openapi.yaml JobType 枚举）已声明、
 // Wave 3 落地的整本复验任务——POST /api/v1/integrity/reverify/{gid} 提交

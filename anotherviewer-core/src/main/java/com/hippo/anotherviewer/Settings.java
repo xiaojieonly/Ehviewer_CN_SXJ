@@ -27,5 +27,20 @@ public class Settings {
     public static boolean getShowTagTranslations() { return false; }
     public static boolean getSaveParseErrorBody() { return false; }
     public static boolean getShowGalleryPages() { return true; }
-    public static boolean isLogin() { return false; }
+
+    /**
+     * Runtime login flag consumed by the core SiteEngine call sites that need an
+     * authenticated EH account (watched-tag list / add / delete).
+     *
+     * <p>This class is a stub in the core module (the Android app has its own
+     * full Settings), so the flag is deliberately mutable: the host process
+     * (anotherviewer-web) pushes its real session state into it via
+     * {@link #setLoginState(boolean)} and every reader stays unchanged.
+     */
+    private static volatile boolean sLogin = false;
+
+    public static boolean isLogin() { return sLogin; }
+
+    /** Mirror the host session state into the core login flag. */
+    public static void setLoginState(boolean value) { sLogin = value; }
 }
