@@ -200,7 +200,7 @@ public class WebUiGalleryProviderFallbackTest {
 
     @Test
     public void testRemoteFailureCreatesStartedFallbackWithReaderWiring() {
-        GalleryProvider.Listener listener = new RecordingListener();
+        RecordingListener listener = new RecordingListener();
         GLRoot glRoot = stubGLRoot();
         provider.setListener(listener);
         provider.setGLRoot(glRoot);
@@ -211,7 +211,12 @@ public class WebUiGalleryProviderFallbackTest {
         assertTrue("must be degraded after a server failure", provider.isDegraded());
         assertSame("the direct-EH fallback must take over", fake, provider.mFallback);
         assertTrue("fallback must be started", fake.started);
-        assertSame("reader notifications must reach the fallback", listener, fake.listener);
+        // degrade 期 listener 经过缩窗包装层（ADR-0007 D7），按行为断言：
+        // 包装层必须把通知原样转发给 reader。
+        assertNotNull("fallback must receive a listener", fake.listener);
+        fake.listener.onDataChanged();
+        assertTrue("reader notifications must reach the reader through the wrapper",
+                listener.dataChangedCalls > 0);
         assertSame("fallback renders through the same GL root", glRoot, fake.glRoot);
     }
 
@@ -232,9 +237,44 @@ public class WebUiGalleryProviderFallbackTest {
         provider.enterFallbackMode();
         ShadowLooper.idleMainLooper();
 
-        GalleryProvider.Listener listener = new RecordingListener();
+        RecordingListener listener = new RecordingListener();
         provider.setListener(listener);
-        assertSame("late listener must still reach the fallback", listener, fake.listener);
+        assertNotNull("late listener must still reach the fallback", fake.listener);
+        fake.listener.onDataChanged();
+        assertTrue("晚设置的 listener 也必须收到转发",
+                listener.dataChangedCalls > 0);
+    }
+
+    @Test
+    public void testDirectPageFailureShrinksDegradeWindow() {
+        provider.setListener(new RecordingListener());
+        provider.enterFallbackMode();
+        ShadowLooper.idleMainLooper();
+        GalleryProvider.Listener fallbackListener = fake.listener;
+        assertNotNull("fallback 应已接上缩窗包装层", fallbackListener);
+
+        long armed = degradedUntil();
+        assertTrue(armed > System.currentTimeMillis());
+
+        // 直连读页失败（包装层收到 onPageFailed）→ 直连并不比服务器好用 →
+        // 窗口缩到最短，下一个页面请求尽快回到服务器（ADR-0007 D7）。
+        fallbackListener.onPageFailed(0, "direct failed");
+
+        long shrunk = degradedUntil();
+        assertTrue("窗口被缩短", shrunk < armed);
+        assertTrue("缩到最短重试（≤3s）",
+                shrunk - System.currentTimeMillis() <= 3_000L);
+    }
+
+    /** Reads the degrade window's deadline (ms since epoch; 0 = not degraded). */
+    private long degradedUntil() {
+        try {
+            Field field = WebUiGalleryProvider.class.getDeclaredField("mDegradedUntil");
+            field.setAccessible(true);
+            return ((java.util.concurrent.atomic.AtomicLong) field.get(provider)).get();
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -375,10 +415,13 @@ public class WebUiGalleryProviderFallbackTest {
         assertTrue(fake.stopped);
     }
 
-    /** Minimal no-op listener for wiring assertions. */
+    /** Minimal no-op listener recording onDataChanged calls (转发断言用). */
     private static final class RecordingListener implements GalleryProvider.Listener {
+        int dataChangedCalls;
+
         @Override
         public void onDataChanged() {
+            dataChangedCalls++;
         }
 
         @Override
