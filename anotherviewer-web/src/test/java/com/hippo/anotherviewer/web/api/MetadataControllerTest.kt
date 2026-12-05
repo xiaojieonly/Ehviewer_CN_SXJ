@@ -1,4 +1,4 @@
-﻿package com.hippo.anotherviewer.web.api
+package com.hippo.anotherviewer.web.api
 
 import com.hippo.anotherviewer.web.config.GlobalExceptionHandler
 import com.hippo.anotherviewer.web.dto.JobSubmitResponse
@@ -50,6 +50,8 @@ class MetadataControllerTest {
         `when`(serverConfig.getBoolean(ServerConfigService.KEY_METADATA_ENABLED, false)).thenReturn(true)
         `when`(serverConfig.get(ServerConfigService.KEY_METADATA_LAST_RESULT)).thenReturn("查 12 条，补 3 条")
         `when`(scheduler.effectiveIntervalMinutes()).thenReturn(10080L)
+        `when`(scheduler.effectiveCommentRefreshDays()).thenReturn(7L)
+        `when`(scheduler.commentOverview(MetadataRepairService.Scope.ALL)).thenReturn(mapOf("refreshDays" to 7L, "due" to 3L))
         `when`(repairService.countCandidates(com.hippo.anotherviewer.web.eq(MetadataRepairService.Scope.DOWNLOADS), anyLong())).thenReturn(12L)
         `when`(repairService.countCandidates(com.hippo.anotherviewer.web.eq(MetadataRepairService.Scope.HISTORY), anyLong())).thenReturn(4L)
 
@@ -63,12 +65,17 @@ class MetadataControllerTest {
             .andExpect(jsonPath("$.running").value(false))
             .andExpect(jsonPath("$.downloadCandidates").value(12))
             .andExpect(jsonPath("$.historyCandidates").value(4))
+            // 评论没有独立开关，只有自己的重抓窗口与到期量。
+            .andExpect(jsonPath("$.commentRefreshDays").value(7))
+            .andExpect(jsonPath("$.commentCandidates").value(3))
     }
 
     @Test
     fun `status clamps an out-of-range lookback and omits an unset watermark`() {
         `when`(serverConfig.getLong(ServerConfigService.KEY_METADATA_LOOKBACK_DAYS, 7L)).thenReturn(9999L)
         `when`(serverConfig.get(ServerConfigService.KEY_METADATA_LAST_RESULT)).thenReturn("")
+        `when`(scheduler.effectiveCommentRefreshDays()).thenReturn(7L)
+        `when`(scheduler.commentOverview(MetadataRepairService.Scope.ALL)).thenReturn(mapOf("refreshDays" to 7L, "due" to 0L))
 
         mockMvc.perform(get("/api/v1/metadata/status"))
             .andExpect(status().isOk)

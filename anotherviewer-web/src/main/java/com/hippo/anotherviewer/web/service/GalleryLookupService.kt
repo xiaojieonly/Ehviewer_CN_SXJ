@@ -121,7 +121,7 @@ class GalleryLookupService(
     }
 
     /**
-     * P1: 详情页富化专用的缓存直读（WebUI 详情补强路径）。
+     * 详情页富化专用的缓存直读（WebUI 详情补强路径）。
      *
      * gid 键查询 [detailCache]（10min TTL 沿用）→ 命中零上游；miss 时经共享
      * client 拉 `SiteEngine.getGalleryDetail` 并回填缓存。上游失败返回 null
@@ -133,6 +133,28 @@ class GalleryLookupService(
         if (token.isNullOrBlank()) return null
         return try {
             val detail = SiteEngine.getGalleryDetail(null, client, SiteUrl.getGalleryDetailUrl(gid, token))
+            detailCache.put(gid, detail)
+            detail
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 强制上游直取（用户主动打开下载条目时用）：**不读** [detailCache]，
+     * 一定打一次详情页，拿到最新字段与**全部评论**（`?hc=1`），并回填缓存。
+     *
+     * 为什么不走 [getDetailCached]：那里读的是 10 分钟 TTL 的缓存，用户点开
+     * 条目就是想看最新的评论和字段，命中旧缓存等于没同步。写回缓存是为了让
+     * 紧随其后的页数/预览图解析复用同一次抓取，不再多打一次。
+     *
+     * 上游失败返回 null（调用方回落本地 DTO，与补强路径语义一致）。
+     */
+    fun fetchDetailFresh(gid: Long, token: String?, allComments: Boolean = true): GalleryDetail? {
+        if (token.isNullOrBlank()) return null
+        return try {
+            val url = SiteUrl.getGalleryDetailUrl(gid, token, 0, allComments)
+            val detail = SiteEngine.getGalleryDetail(null, client, url)
             detailCache.put(gid, detail)
             detail
         } catch (e: Exception) {

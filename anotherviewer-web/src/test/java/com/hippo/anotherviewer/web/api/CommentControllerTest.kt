@@ -3,11 +3,8 @@ package com.hippo.anotherviewer.web.api
 import com.hippo.anotherviewer.web.any
 import com.hippo.anotherviewer.web.config.GlobalExceptionHandler
 import com.hippo.anotherviewer.web.dto.CommentItem
-import com.hippo.anotherviewer.web.dto.JobState
-import com.hippo.anotherviewer.web.dto.JobSubmitResponse
-import com.hippo.anotherviewer.web.service.CommentCaptureService
-import com.hippo.anotherviewer.web.service.CommentFetchService
 import com.hippo.anotherviewer.web.service.CommentService
+import com.hippo.anotherviewer.web.service.GalleryCommentService
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.*
@@ -25,17 +22,15 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders
 class CommentControllerTest {
 
     private lateinit var commentService: CommentService
-    private lateinit var fetchService: CommentFetchService
-    private lateinit var captureService: CommentCaptureService
+    private lateinit var galleryCommentService: GalleryCommentService
     private lateinit var mockMvc: MockMvc
 
     @BeforeEach
     fun setUp() {
         commentService = mock(CommentService::class.java)
-        fetchService = mock(CommentFetchService::class.java)
-        captureService = mock(CommentCaptureService::class.java)
+        galleryCommentService = mock(GalleryCommentService::class.java)
         mockMvc = MockMvcBuilders
-            .standaloneSetup(CommentController(commentService, fetchService, captureService))
+            .standaloneSetup(CommentController(commentService, galleryCommentService))
             .setControllerAdvice(GlobalExceptionHandler())
             .build()
     }
@@ -73,7 +68,7 @@ class CommentControllerTest {
                 .content("""{"gid":123,"comment":"nice"}""")
         ).andExpect(status().isOk)
 
-        verify(fetchService).appendLocal(123L, "alice", "nice")
+        verify(galleryCommentService).appendLocal(123L, "alice", "nice")
     }
 
     @Test
@@ -87,7 +82,7 @@ class CommentControllerTest {
                 .content("""{"gid":123,"comment":"nice"}""")
         ).andExpect(status().isOk)
 
-        verify(fetchService, never()).appendLocal(anyLong(), any(), any())
+        verify(galleryCommentService, never()).appendLocal(anyLong(), any(), any())
     }
 
     @Test
@@ -144,7 +139,7 @@ class CommentControllerTest {
 
     @Test
     fun `vote prefers the stored row over the in-memory board`() {
-        `when`(fetchService.vote(123L, 5L, 1)).thenReturn(true)
+        `when`(galleryCommentService.vote(123L, 5L, 1)).thenReturn(true)
 
         mockMvc.perform(
             post("/api/v1/comment/vote")
@@ -154,13 +149,13 @@ class CommentControllerTest {
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.success").value(true))
 
-        verify(fetchService).vote(123L, 5L, 1)
+        verify(galleryCommentService).vote(123L, 5L, 1)
         verify(commentService, never()).voteComment(anyLong(), anyLong(), anyInt())
     }
 
     @Test
     fun `vote falls back to the in-memory board when the row is gone`() {
-        `when`(fetchService.vote(123L, 5L, 1)).thenReturn(false)
+        `when`(galleryCommentService.vote(123L, 5L, 1)).thenReturn(false)
         `when`(commentService.voteComment(123L, 5L, 1)).thenReturn(true)
 
         mockMvc.perform(
@@ -173,8 +168,8 @@ class CommentControllerTest {
     }
 
     @Test
-    fun `list serves the stored comments`() {
-        `when`(fetchService.list(123L)).thenReturn(
+    fun `list serves the stored comments without touching the network`() {
+        `when`(galleryCommentService.list(123L)).thenReturn(
             listOf(CommentItem(id = 7L, uploader = "bob", comment = "nice", time = "2026-12-01", score = 3))
         )
 
@@ -182,42 +177,15 @@ class CommentControllerTest {
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.comments[0].uploader").value("bob"))
             .andExpect(jsonPath("$.comments[0].comment").value("nice"))
-
-        // 有货就不必再抓。
-        verify(captureService, never()).captureByGid(anyLong(), any())
     }
 
     @Test
-    fun `list triggers a background capture when the store is empty`() {
-        `when`(fetchService.list(123L)).thenReturn(emptyList())
-        `when`(fetchService.tokenOf(123L)).thenReturn("tok")
+    fun `list answers empty when the store has nothing yet`() {
+        `when`(galleryCommentService.list(123L)).thenReturn(emptyList())
 
+        // 抓取已经并入元数据巡检，列表不再自己触发网络请求，空就回空。
         mockMvc.perform(get("/api/v1/comment/list/123"))
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.comments").isEmpty)
-
-        // 仍然立刻回空（不阻塞），抓取丢给后台。
-        verify(captureService).captureByGid(123L, "tok")
-    }
-
-    @Test
-    fun `refresh submits a job and answers 202`() {
-        `when`(captureService.runNow()).thenReturn(JobSubmitResponse("job-1", JobState.PENDING))
-
-        mockMvc.perform(post("/api/v1/comment/refresh"))
-            .andExpect(status().isAccepted)
-            .andExpect(jsonPath("$.jobId").value("job-1"))
-    }
-
-    @Test
-    fun `status exposes the scheduler overview`() {
-        `when`(captureService.overview()).thenReturn(
-            mapOf<String, Any>("enabled" to true, "refreshDays" to 7, "lastScan" to 0L, "lastResult" to "", "due" to 42)
-        )
-
-        mockMvc.perform(get("/api/v1/comment/status"))
-            .andExpect(status().isOk)
-            .andExpect(jsonPath("$.enabled").value(true))
-            .andExpect(jsonPath("$.due").value(42))
     }
 }

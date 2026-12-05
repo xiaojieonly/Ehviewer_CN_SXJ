@@ -1,7 +1,7 @@
 # 存量条目元数据补全与定期巡检
 
-状态：**已实施**（P0/P1/P2 全部落地，后端 1575 例中除 39 例既有 Windows 路径用例失败外全绿，
-前端 vitest 与 vue-tsc 全绿）。日期：2026-12-06。分支 `BiLi_PC_Gamer`。
+状态：**已实施**（P0/P1/P2 全部落地；评论管线已于同日并入本方案，见 §3 与
+`docs/plan-2026-12-06-comment-capture.md`）。日期：2026-12-06。分支 `BiLi_PC_Gamer`。
 
 需求来源（用户原话摘意，m00003）：
 
@@ -9,6 +9,7 @@
 > 2. 是否有办法可以定期爬取/刷新现有记录
 
 用户在 m00684 选定「P0 + P1 + P2 全套落地」，巡检节奏自定「先做每七天一次吧」。
+m03630 追加：评论是元数据的一部分，不该单独一个逻辑；用户在下载页面点开条目要自动同步最新数据。
 
 ---
 
@@ -90,7 +91,7 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 
 ```
 设置页「元数据巡检」
-  ├─ GET  /api/v1/metadata/status     开关/节奏/水位/候选量
+  ├─ GET  /api/v1/metadata/status     开关/节奏/水位/候选量（含评论两项）
   ├─ GET  /api/v1/metadata/preview    同步 dry-run，最多 1000 条
   └─ POST /api/v1/metadata/repair     → JobService(METADATA_REPAIR) → 202 jobId
                                           ↓
@@ -98,10 +99,25 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
                                           ↓
                                     MetadataRepairService（25 条/批 + 断点 + dry-run）
                                           ↓
-                     SiteEngine.fetchGalleryMetadata（gdata）→ applyEntry（只补缺）
+                    ┌─────────────────────┴─────────────────────┐
+              缺字段但评论不过期                          有行缺评论
+                    ↓                                          ↓
+     SiteEngine.fetchGalleryMetadata（gdata，25 条/请求）   SiteEngine.getGalleryDetail（?hc=1，1 条/请求）
+                    ↓                                          ↓
+                applyEntry（只补缺）                  applyDetail（只补缺）+ replace（评论整组）
+                    └─────────────────────┬─────────────────────┘
                                           ↓
-                          download_info / history_info / gallery_tags
+                    download_info / history_info / gallery_tags / gallery_comment
 ```
+
+**评论并在这条管线里**（2026-12-06，见 `docs/plan-2026-12-06-comment-capture.md`）：评论是元数据
+的一种，同一次详情页就能拿全，因此不再有独立调度器、独立开关、独立端点。唯一保留的差异是
+候选窗口——评论按 `comment.refresh_days`（默认 7 天，下限 1 天）单独节流，靠行内另一列
+`commentsCheckedAt`，与字段的 `metadataCheckedAt` 互不影响。批内只要有一行评论到期，整批改走
+详情页（字段顺带补全）；全都只缺字段时才用便宜的 gdata。
+
+评论戳为什么不能复用字段戳：字段巡检 7 天、重试退避 14 天，评论要 1~7 天；共用一个戳等于让
+字段的慢节流把评论拖住。两张戳同构、语义相同（成功打、失败也打，防重试风暴），只是期限不同。
 
 ### 3.1 P0 写入路径（不改行为语义，只补全字段）
 
@@ -159,6 +175,9 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 | 熔断中 | 整轮不发请求，回 `blocked` |
 | dry-run | 只统计，不落库不写标签 |
 | 上游无 title_jpn / token 失效（补不到任何字段） | 打巡检戳，`metadata.repair_retry_days` 天内不再取 |
+| 评论到期但详情页取不到（5xx/验证码） | 不清库，照打评论戳，退回本地 DTO |
+| 上游返回零评论 | 清掉上游评论行，本地留言（负 id）保留 |
+| 同一 gid 同时在下载库与历史库 | 只发一次请求、评论只 `replace` 一次，两行各写各的字段与戳 |
 
 标签命名空间（`language:chinese`）必须保留冒号前缀，`simpleLanguage` 由 `language:` 项提取——
 `GalleryInfo.S_LANG_TAGS` 是精确等值匹配，丢了前缀语言就废了。
@@ -175,6 +194,10 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 | `metadata.last_scan` | — | 上次自动巡检水位 |
 | `metadata.last_result` | — | 上次自动巡检摘要 |
 | `metadata.repair_retry_days` | `14` | 补不上的行多久后才重新进候选（无 UI） |
+| `comment.refresh_days` | `7` | 评论戳多久后重新进候选（下限 1、上限 365，UI 在元数据页） |
+
+评论那条是**戳的期限**，不是排程间隔：评论没有独立排程器，跟着上面这条巡检一起跑，
+只是自己那一列 `commentsCheckedAt` 到期更慢或更快都不影响字段。
 
 开关与节奏走既有 `PUT /api/v1/settings` 的 `metadata` 段，不另开端点。
 
@@ -182,26 +205,34 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 
 ## 6. 验证
 
-- 后端：`MetadataRepairServiceTest`（17 例，MockWebServer 回放 gdata 真实形状）覆盖只补缺、
+- 后端：`MetadataRepairServiceTest`（22 例，MockWebServer 回放 gdata/详情页真实形状）覆盖只补缺、
   打码替换、去重/清空、完整行不动、上游无值/密钥失效打戳退出候选、dry-run 不落库、熔断零请求、
-  单条错误隔离、缺 token 跳过、25 条分批、范围隔离、取消、计数。
-  `MetadataControllerTest`（10 例）覆盖状态卡、默认参数、clamp、400 SCOPE_INVALID、409 单活、校验。
-- 前端：`ServerMetadataSettings.spec.ts` 7 例 + `SettingsLayout.spec.ts` 计数更新。
-- `:anotherviewer-core:compileJava`、`:anotherviewer-web:compileKotlin`、`compileTestKotlin`、
-  `vue-tsc --noEmit` 全绿。
+  单条错误隔离、缺 token 跳过、25 条分批、范围隔离、取消、计数；另有评论通道 4 例（评论到期
+  改走详情页并断言 `hc=1`、500 不清库但要打戳、戳新鲜时仍走 gdata、同 gid 两行只 replace 一次）。
+  `MetadataControllerTest`（10 例）覆盖状态卡（含评论两项）、默认参数、clamp、400 SCOPE_INVALID、
+  409 单活、校验。`MetadataGapQueryTest`（8 例，真实 SQLite）验 JPQL 候选条件含评论分支。
+- 前端：`ServerMetadataSettings.spec.ts`（9 例，含评论窗口落库与 clamp 两例）+ `SettingsLayout.spec.ts`
+  （侧栏计数 21），vitest 1376 例全绿。
+- `:anotherviewer-web:compileKotlin`、`compileTestKotlin`、`vue-tsc --noEmit` 全绿。
 
 ### 6.1 平台范围
 
-**只以 Linux 为目标。** 新增代码不含任何平台判断（无盘符、无 `File.separator`、无 `os.name`），
-唯一与平台有关的列类型写成 `bigint default 0`，SQLite / PostgreSQL 都接受。
-本机 Windows 全量跑出 1578 例 39 失败，全部落在既有的 `DownloadDirs` / `StorageProfile` /
+**服务器端只以 Linux 为目标，不再在 Windows 上跑服务器端测试**（m03630）。新增代码不含任何平台
+判断（无盘符、无 `File.separator`、无 `os.name`），唯一与平台有关的列类型写成 `bigint default 0`，
+SQLite / PostgreSQL 都接受。
+本机 Windows 上最后一次全量仍有 39 例失败，全部落在既有的 `DownloadDirs` / `StorageProfile` /
 目录快照 / `IntegrityController` 并发用例上（例：`expected: <C:\Users\PEGION~1\Temp\junit-...\downloads\1>
 but was: <\some\other\nas\share\1>`、`override='banana' ==> expected: <SSD> but was: <HDD>`），
-与本次改动无交集——这些用例在 Linux 上路径本身就是 POSIX 形态。新增与改动的用例 27 例全绿。
+与本次改动无交集——这些用例在 Linux 上路径本身就是 POSIX 形态。本次涉及的所有用例
+（`MetadataRepairServiceTest` 22、`MetadataControllerTest` 10、`MetadataGapQueryTest` 8、
+`CommentControllerTest` 11、`GalleryServiceTest` 52）**全部通过**。
 
 ## 7. 风险
 
 - **gdata 配额**：25 条/请求，巡检一次最多约 29 请求（712 条）。7 天一次远低于订阅预算的 12 次/小时。
+- **详情页配额**：评论要逐条打详情页（1 条/请求），比 gdata 贵一个数量级；这是它默认 7 天、
+  下限 1 天、且必须与字段共批（同 gid 只发一次）的原因。
 - **token 失效**：`keyRejected` 单独计数；靠巡检戳按 `repair_retry_days` 退避，不再每轮必打。
 - **title 罗马字**：已由"只补空位"规避；唯一风险是打码行被填成罗马字，可接受（打码本就无原文）。
 - **JobType 单活**：与订阅共用调度线程池语义，重复提交 409 而非排队。
+- **点开变慢**：`openDownloadDetail` 现在同步打一次详情页（绕开缓存），慢网下要等一个 RTT。

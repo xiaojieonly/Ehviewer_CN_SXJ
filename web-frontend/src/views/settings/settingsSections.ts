@@ -49,10 +49,9 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       { path: '/settings/server/watched', label: 'EH 订阅标签', icon: 'top-lists' },
       { path: '/settings/server/access', label: '访问', icon: 'sec-primary' },
       { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
-      // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader）。
+      // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader；
+      // 评论也是元数据，并在这页里，只有重抓窗口单独可调）。
       { path: '/settings/server/metadata', label: '元数据巡检', icon: 'magnify-dark' },
-      // plan-2026-12-06-comment-capture：评论抓取巡检（详情页 hc=1 抓评论落库）。
-      { path: '/settings/server/comment', label: '评论抓取', icon: 'comment-dark' },
       { path: '/settings/server/processing', label: '图像处理', icon: 'similar-primary' },
       { path: '/settings/server/advanced', label: '高级', icon: 'dots-vertical-secondary-dark' },
       { path: '/settings/server/about', label: '关于', icon: 'info-dark' },

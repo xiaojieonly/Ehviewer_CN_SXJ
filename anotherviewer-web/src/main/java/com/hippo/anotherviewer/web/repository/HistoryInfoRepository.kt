@@ -82,32 +82,38 @@ interface HistoryInfoRepository : JpaRepository<HistoryInfoEntity, Long> {
     /**
      * 元数据巡检候选（docs/plan-2026-12-06-metadata-repair.md）：与
      * [DownloadInfoRepository.findMetadataGapsAfter] 同口径——存活行里仍缺字段
-     * 的行，按 id 键集推进；墓碑行不修。`:retryBefore` 是重试节流水位，作用见
-     * 下载库同名查询。`metadataCheckedAt = 0`（巡检戳列为后加，存量行为 0）
-     * 无视窗口直接入选，否则「修存量」会被 `lastModified` 窗口筛掉；`:since = 0`
-     * 时窗口项整个关掉（理由见下载库同名查询）。
+     * **或仍缺评论**的行，按 id 键集推进；墓碑行不修。`:retryBefore` /
+     * `:commentsRetryBefore` 是两个独立重试节流水位（字段 / 评论），作用见下载库
+     * 同名查询。`metadataCheckedAt = 0`（巡检戳列为后加，存量行为 0）无视窗口
+     * 直接入选，否则「修存量」会被 `lastModified` 窗口筛掉；`:since = 0` 时窗口项
+     * 整个关掉（理由见下载库同名查询）。
      */
     @Query(
         """
         select h from HistoryInfoEntity h
         where h.deleted = false
-          and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
-               or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))
           and h.id > :afterId
-          and ( h.titleJpn is null or h.titleJpn = ''
-             or h.title is null or h.title = ''
-             or h.thumb is null or h.thumb = ''
-             or h.uploader is null or h.uploader = ''
-             or h.category = 0
-             or h.pages <= 0
-             or h.simpleTags is null or h.simpleTags = ''
-             or h.titleJpn = h.title )
+          and (
+            ( ( h.titleJpn is null or h.titleJpn = ''
+                or h.title is null or h.title = ''
+                or h.thumb is null or h.thumb = ''
+                or h.uploader is null or h.uploader = ''
+                or h.category = 0
+                or h.pages <= 0
+                or h.simpleTags is null or h.simpleTags = ''
+                or h.titleJpn = h.title )
+              and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
+                   or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))
+            )
+            or (h.commentsCheckedAt = 0 or h.commentsCheckedAt < :commentsRetryBefore)
+          )
         order by h.id
         """
     )
     fun findMetadataGapsAfter(
         @Param("since") since: Long,
         @Param("retryBefore") retryBefore: Long,
+        @Param("commentsRetryBefore") commentsRetryBefore: Long,
         @Param("afterId") afterId: Long,
         pageable: Pageable,
     ): Page<HistoryInfoEntity>
@@ -117,17 +123,35 @@ interface HistoryInfoRepository : JpaRepository<HistoryInfoEntity, Long> {
         """
         select count(h) from HistoryInfoEntity h
         where h.deleted = false
-          and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
-               or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))
-          and ( h.titleJpn is null or h.titleJpn = ''
-             or h.title is null or h.title = ''
-             or h.thumb is null or h.thumb = ''
-             or h.uploader is null or h.uploader = ''
-             or h.category = 0
-             or h.pages <= 0
-             or h.simpleTags is null or h.simpleTags = ''
-             or h.titleJpn = h.title )
+          and (
+            ( ( h.titleJpn is null or h.titleJpn = ''
+                or h.title is null or h.title = ''
+                or h.thumb is null or h.thumb = ''
+                or h.uploader is null or h.uploader = ''
+                or h.category = 0
+                or h.pages <= 0
+                or h.simpleTags is null or h.simpleTags = ''
+                or h.titleJpn = h.title )
+              and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
+                   or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))
+            )
+            or (h.commentsCheckedAt = 0 or h.commentsCheckedAt < :commentsRetryBefore)
+          )
         """
     )
-    fun countMetadataGaps(@Param("since") since: Long, @Param("retryBefore") retryBefore: Long): Long
+    fun countMetadataGaps(
+        @Param("since") since: Long,
+        @Param("retryBefore") retryBefore: Long,
+        @Param("commentsRetryBefore") commentsRetryBefore: Long,
+    ): Long
+
+    /** 待补评论的行数（状态卡展示：评论是请求成本的大头，单独给一个数）。 */
+    @Query(
+        """
+        select count(h) from HistoryInfoEntity h
+        where h.deleted = false and h.token <> ''
+          and (h.commentsCheckedAt = 0 or h.commentsCheckedAt < :commentsRetryBefore)
+        """
+    )
+    fun countCommentGaps(@Param("commentsRetryBefore") commentsRetryBefore: Long): Long
 }

@@ -42,7 +42,7 @@ function settingsWithMetadata(overrides: Partial<NonNullable<Settings['metadata'
       periodicIntervalMinutes: 60,
     },
     proxy: { enabled: false, type: 'http', host: '', port: 0, username: '', password: '' },
-    metadata: { enabled: false, intervalMinutes: 10080, lookbackDays: 7, ...overrides },
+    metadata: { enabled: false, intervalMinutes: 10080, lookbackDays: 7, commentRefreshDays: 7, ...overrides },
   }
 }
 
@@ -55,6 +55,8 @@ function statusFixture(overrides: Partial<MetadataStatus> = {}): MetadataStatus 
     lastResult: '',
     downloadCandidates: 0,
     historyCandidates: 0,
+    commentRefreshDays: 7,
+    commentCandidates: 0,
     ...overrides,
   }
 }
@@ -134,7 +136,9 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
       '定期巡检',
       '间隔',
       '回看窗口',
+      '评论重抓窗口',
       '待补条目',
+      '待重抓评论',
       '上一轮',
       '第一段：抽样预览',
     ])
@@ -160,7 +164,7 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
     await vi.advanceTimersByTimeAsync(700)
 
     expect(settingsApi.update).toHaveBeenCalledWith({
-      metadata: { enabled: true, intervalMinutes: 10080, lookbackDays: 7 },
+      metadata: { enabled: true, intervalMinutes: 10080, lookbackDays: 7, commentRefreshDays: 7 },
     })
   })
 
@@ -185,6 +189,31 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
       expect.objectContaining({ metadata: expect.objectContaining({ lookbackDays: 365 }) }),
     )
     expect(w.find<HTMLInputElement>('input[aria-label="回看窗口（天）"]').element.value).toBe('365')
+  })
+
+  it('persists a changed comment re-capture window', async () => {
+    const w = await mountView()
+
+    await w.find('input[aria-label="评论重抓窗口（天）"]').setValue('3')
+    await w.find('input[aria-label="评论重抓窗口（天）"]').trigger('change')
+    await vi.advanceTimersByTimeAsync(700)
+
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: expect.objectContaining({ commentRefreshDays: 3 }) }),
+    )
+  })
+
+  it('clamps the comment window to 1..365', async () => {
+    const w = await mountView()
+
+    await w.find('input[aria-label="评论重抓窗口（天）"]').setValue('9999')
+    await w.find('input[aria-label="评论重抓窗口（天）"]').trigger('change')
+    await vi.advanceTimersByTimeAsync(700)
+
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: expect.objectContaining({ commentRefreshDays: 365 }) }),
+    )
+    expect(w.find<HTMLInputElement>('input[aria-label="评论重抓窗口（天）"]').element.value).toBe('365')
   })
 
   it('previews dry-run first, then submits and polls the real repair job', async () => {

@@ -217,12 +217,11 @@ class ServerConfigService(
         // 隔这么久才重新进候选，否则每轮都会白打同一个必然失败的请求。
         const val KEY_METADATA_RETRY_DAYS = "metadata.repair_retry_days"
 
-        // 评论抓取巡检（docs/plan-2026-12-06-comment-capture.md）：评论打详情页
-        // `?hc=1`，成本比 gdata 高一个数量级，节奏因此独立可调、默认也关。
-        const val KEY_COMMENT_ENABLED = "comment.refresh_enabled"
+        // 评论（docs/plan-2026-12-06-comment-capture.md）：评论是元数据的一部分，
+        // 已并进上面这条巡检——没有独立开关（跟着 KEY_METADATA_ENABLED 走），
+        // 也没有独立水位（跟着 KEY_METADATA_LAST_SCAN 走）。只留下它自己的窗口：
+        // 详情页 `?hc=1` 比 gdata 贵一个数量级，得能单独调慢。
         const val KEY_COMMENT_REFRESH_DAYS = "comment.refresh_days"
-        const val KEY_COMMENT_LAST_SCAN = "comment.last_scan"
-        const val KEY_COMMENT_LAST_RESULT = "comment.last_result"
 
         val defaults = mapOf(
             // LAN personal deployment: auth is off by default; the operator
@@ -263,10 +262,8 @@ class ServerConfigService(
             KEY_METADATA_LOOKBACK_DAYS to "7",
             KEY_METADATA_LAST_RESULT to "",
             KEY_METADATA_RETRY_DAYS to (2 * 7).toString(),
-            // 评论抓取：默认关，7 天一轮（详情页请求，比 gdata 贵）。
-            KEY_COMMENT_ENABLED to "false",
+            // 评论重抓窗口：默认 7 天（详情页请求，比 gdata 贵）。
             KEY_COMMENT_REFRESH_DAYS to "7",
-            KEY_COMMENT_LAST_RESULT to "",
         )
 
         /** 落盘需加密的键（静态加密 enc:v1:，get 时透明解密）。 */

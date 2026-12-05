@@ -73,10 +73,8 @@ class SettingsService(
                     .toInt().coerceIn(360, 525600),
                 lookbackDays = serverConfig.getLong(ServerConfigService.KEY_METADATA_LOOKBACK_DAYS, 7)
                     .toInt().coerceIn(0, 365),
-            ),
-            comment = CommentSettings(
-                enabled = serverConfig.getBoolean(ServerConfigService.KEY_COMMENT_ENABLED, false),
-                refreshDays = serverConfig.getLong(ServerConfigService.KEY_COMMENT_REFRESH_DAYS, 7)
+                // 评论没有独立开关，只有节奏（评论是元数据的一部分）。
+                commentRefreshDays = serverConfig.getLong(ServerConfigService.KEY_COMMENT_REFRESH_DAYS, 7)
                     .toInt().coerceIn(1, 365),
             ),
         )
@@ -172,10 +170,7 @@ class SettingsService(
             meta.enabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_METADATA_ENABLED, it) }
             meta.intervalMinutes?.let { serverConfig.set(ServerConfigService.KEY_METADATA_INTERVAL_MINUTES, it.toString()) }
             meta.lookbackDays?.let { serverConfig.set(ServerConfigService.KEY_METADATA_LOOKBACK_DAYS, it.toString()) }
-        }
-        request.comment?.let { c ->
-            c.enabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_COMMENT_ENABLED, it) }
-            c.refreshDays?.let { serverConfig.set(ServerConfigService.KEY_COMMENT_REFRESH_DAYS, it.toString()) }
+            meta.commentRefreshDays?.let { serverConfig.set(ServerConfigService.KEY_COMMENT_REFRESH_DAYS, it.toString()) }
         }
         return true
     }

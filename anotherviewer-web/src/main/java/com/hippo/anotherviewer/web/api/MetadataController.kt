@@ -51,6 +51,9 @@ class MetadataController(
                 running = false,
                 downloadCandidates = repairService.countCandidates(MetadataRepairService.Scope.DOWNLOADS, since),
                 historyCandidates = repairService.countCandidates(MetadataRepairService.Scope.HISTORY, since),
+                // 评论没有独立开关，只有窗口与到期量；窗口按自身天数算，与回看无关。
+                commentRefreshDays = scheduler.effectiveCommentRefreshDays(),
+                commentCandidates = scheduler.commentOverview(MetadataRepairService.Scope.ALL)["due"] as? Long ?: 0L,
             ),
         )
     }
