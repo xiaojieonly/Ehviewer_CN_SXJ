@@ -14,6 +14,7 @@ data class SettingsResponse(
     val proxy: ProxySettings,
     val llm: LlmSettings = LlmSettings(),
     val metadata: MetadataSettings = MetadataSettings(),
+    val comment: CommentSettings = CommentSettings(),
 )
 
 data class DownloadSettings(
@@ -54,6 +55,22 @@ data class SettingsUpdateRequest(
     @field:Valid val proxy: ProxySettingsUpdate? = null,
     @field:Valid val llm: LlmSettingsUpdate? = null,
     @field:Valid val metadata: MetadataSettingsUpdate? = null,
+    @field:Valid val comment: CommentSettingsUpdate? = null,
+)
+
+/** PUT /settings comment section — 评论抓取开关与节奏。 */
+data class CommentSettingsUpdate(
+    val enabled: Boolean? = null,
+    // 下限 1 天：评论要逐条打详情页（hc=1），比 gdata 贵一个数量级。
+    @field:Min(1, message = "refreshDays must be at least 1")
+    @field:Max(365, message = "refreshDays must be at most 365")
+    val refreshDays: Int? = null,
+)
+
+/** GET /settings comment section（评论抓取开关与节奏）。 */
+data class CommentSettings(
+    val enabled: Boolean = false,
+    val refreshDays: Int = 7,
 )
 
 /** PUT /settings metadata section — nullable fields are applied only when present. */

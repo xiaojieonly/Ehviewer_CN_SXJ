@@ -14,6 +14,7 @@ import client from './client'
  *   SUBSCRIPTION_REFRESH — 订阅规则刷新（功能①）
  *   LLM_TRIAGE         — LLM 内容甄别（功能②）
  *   METADATA_REPAIR    — 存量元数据巡检（plan-2026-12-06）
+ *   COMMENT_REFRESH    — 评论抓取巡检（plan-2026-12-06-comment-capture）
  */
 export type JobType =
   | 'IMPORT'
@@ -24,6 +25,7 @@ export type JobType =
   | 'SUBSCRIPTION_REFRESH'
   | 'LLM_TRIAGE'
   | 'METADATA_REPAIR'
+  | 'COMMENT_REFRESH'
 
 /** Job 生命周期状态（A1）。 */
 export type JobState = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'

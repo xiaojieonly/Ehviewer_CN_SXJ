@@ -1436,7 +1436,17 @@ paths:
     get:
       tags: [Comment]
       operationId: listComments
-      summary: List comments for a gallery
+      summary: List stored site comments for a gallery
+      description: |
+        Reads the comments captured from the upstream detail page (`?hc=1`) out of
+        the local `gallery_comment` table, so the list survives the upstream being
+        blocked or slow. When nothing is stored yet the call still answers 200 with
+        an empty list and kicks off a background capture — the caller is never made
+        to wait on the network. That capture is throttled by the per-gallery
+        watermark (`comment.repair_retry_days`), so repeated opens do not re-fetch.
+
+        Local comments posted through POST /post live in the same table but carry a
+        negative `commentId`; a full upstream replace never deletes them.
       parameters:
         - name: gid
           in: path
@@ -1446,17 +1456,25 @@ paths:
             format: int64
       responses:
         '200':
-          description: Comment list
+          description: Comment list (possibly empty)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CommentListResponse'
+        '401':
+          description: Invalid or missing API token
 
   /api/v1/comment/post:
     post:
       tags: [Comment]
       operationId: postComment
-      summary: Post a comment on a gallery
+      summary: Post a local comment on a gallery
+      description: |
+        Writes to both the legacy in-memory board and the `gallery_comment` table,
+        so the comment survives a restart and shows up in GET /list/{gid}. The
+        author is taken from the authenticated principal, falling back to
+        `anonymous`. Sending to the upstream site itself needs an API key and is
+        out of scope here.
       requestBody:
         required: true
         content:
@@ -1476,6 +1494,11 @@ paths:
       tags: [Comment]
       operationId: voteComment
       summary: Vote on a comment (upvote or downvote)
+      description: |
+        `commentId` is the `gallery_comment` row id as returned by GET
+        /list/{gid} — the score is adjusted in place. When no such row exists
+        (older clients, or a purely in-memory entry) the call falls back to the
+        legacy in-memory board.
       requestBody:
         required: true
         content:
@@ -1489,6 +1512,55 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+
+  /api/v1/comment/refresh:
+    post:
+      tags: [Comment]
+      operationId: refreshComments
+      summary: Submit a full comment refresh job (202, or 409 while one is running)
+      description: |
+        Enqueues a COMMENT_REFRESH job that walks every due gallery (downloads
+        first, then history) and re-reads its comment page. The manual run ignores
+        the refresh interval watermark — use it after importing a library. It does
+        respect the automation switch and the EH availability breaker.
+
+        COMMENT_REFRESH is single-flight: a second submit while one runs is
+        rejected with 409.
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobSubmitResponse'
+        '401':
+          description: Invalid or missing API token
+        '409':
+          description: 'A comment refresh job is already running (code=COMMENT_REFRESH_RUNNING)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/comment/status:
+    get:
+      tags: [Comment]
+      operationId: getCommentStatus
+      summary: Comment patrol state and due candidate count
+      description: |
+        Read-only snapshot backing the "comment capture" settings card: the
+        automation switch, the refresh interval, the last scan watermark/result and
+        how many galleries are currently due. `lastScan`/`lastResult` stay empty
+        until the first run.
+      responses:
+        '200':
+          description: Current patrol state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommentStatus'
+        '401':
+          description: Invalid or missing API token
 
   # ============================================================
   # Settings
@@ -4994,6 +5066,10 @@ components:
 
     CommentItem:
       type: object
+      description: |
+        A stored comment. `id` is the `gallery_comment` row id and is what
+        POST /comment/vote expects. Upstream comments and local ones share the
+        shape; local ones are recognizable by a negative `id`.
       properties:
         id:
           type: integer
@@ -5006,6 +5082,29 @@ components:
           type: string
         score:
           type: integer
+
+    CommentStatus:
+      type: object
+      description: GET /api/v1/comment/status (patrol card snapshot)
+      required: [enabled, refreshDays, due]
+      properties:
+        enabled:
+          type: boolean
+          description: Automated refresh switch (comment.refresh_enabled), default false
+        refreshDays:
+          type: integer
+          description: Effective refresh interval in days, floored at 1 (comment.refresh_days, default 7)
+        lastScan:
+          type: integer
+          nullable: true
+          description: Epoch millis of the last automated run; omitted before the first one
+        lastResult:
+          type: string
+          nullable: true
+          description: 'One-line summary of the last run (candidates/fetched/failed/stored/…); omitted before the first one'
+        due:
+          type: integer
+          description: Galleries currently past the refresh interval; a successful fetch moves them out
 
     CommentPostRequest:
       type: object
@@ -5049,6 +5148,21 @@ components:
           $ref: '#/components/schemas/ProcessingSettings'
         proxy:
           $ref: '#/components/schemas/ProxySettings'
+        comment:
+          $ref: '#/components/schemas/CommentSettings'
+
+    CommentSettings:
+      type: object
+      description: Comment capture automation (docs/plan-2026-12-06-comment-capture.md)
+      properties:
+        enabled:
+          type: boolean
+          description: Automated refresh switch (comment.refresh_enabled), default false
+        refreshDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+          description: Refresh interval in days (comment.refresh_days), default 7
 
     DownloadSettings:
       type: object
@@ -5095,6 +5209,20 @@ components:
           $ref: '#/components/schemas/ProcessingSettings'
         proxy:
           $ref: '#/components/schemas/ProxySettings'
+        comment:
+          $ref: '#/components/schemas/CommentSettingsUpdate'
+
+    CommentSettingsUpdate:
+      type: object
+      description: PUT /settings comment section — nullable fields are applied only when present
+      properties:
+        enabled:
+          type: boolean
+        refreshDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+          description: Floored at 1 day — comments hit a detail page each, an order of magnitude dearer than gdata
 
     SecuritySettings:
       type: object
@@ -5573,8 +5701,11 @@ components:
     # ----------------------------------------------------------
     JobType:
       type: string
-      enum: [IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY]
-      description: Background job type (A2); REVERIFY added by the download file integrity feature (C1)
+      enum: [IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY, SUBSCRIPTION_REFRESH, LLM_TRIAGE, METADATA_REPAIR, COMMENT_REFRESH]
+      description: |
+        Background job type (A2); REVERIFY added by the download file integrity
+        feature (C1), SUBSCRIPTION_REFRESH/LLM_TRIAGE by autoharvest,
+        METADATA_REPAIR by the metadata patrol, COMMENT_REFRESH by comment capture.
 
     JobState:
       type: string

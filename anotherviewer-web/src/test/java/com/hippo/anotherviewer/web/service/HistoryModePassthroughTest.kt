@@ -48,6 +48,8 @@ class HistoryModePassthroughTest {
             usernameProvider,
             HistoryService(historyRepository, usernameProvider),
             GalleryTagService(mock(GalleryTagsRepository::class.java)),
+            mock(CommentFetchService::class.java),
+            mock(CommentCaptureService::class.java),
         )
         historyService = HistoryService(historyRepository, usernameProvider)
     }

@@ -40,6 +40,9 @@ class GalleryService(
     private val historyService: HistoryService,
     // 元数据补全（2026-12-06）：详情回写时同步 gallery_tags。
     private val galleryTagService: GalleryTagService,
+    // 评论落库（2026-12-06）：详情路径改读库，上游详情到手时顺手捕获一次。
+    private val commentFetchService: CommentFetchService,
+    private val commentCaptureService: CommentCaptureService,
     // v4（WP2）：快搜直写路径与 sync 合并共用服务器打戳时钟。可空缺省仅为既有直构
     // 测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
@@ -446,7 +449,9 @@ class GalleryService(
                 return null
             }
             addToHistory(gid, token, detail.title, 0)
-            return detail.toDetailDto()
+            // 评论顺手落库；toDetailDto 的评论改读库（见 siteCommentsOf）。
+            commentCaptureService.captureFromDetail(gid, token, detail.comments?.comments?.toList())
+            return detail.toDetailDto(gid)
         }
 
         // 4. 收藏行：无历史/下载的收藏条目在 EH DOWN 时仍可打开详情（本地 token/标题/缩略图）。
@@ -488,7 +493,8 @@ class GalleryService(
             favoriteName = favorite.favoriteName,
             tags = emptyList(),
             imageUrl = favorite.thumb,
-            readProgress = readProgressOf(favorite.gid)
+            readProgress = readProgressOf(favorite.gid),
+            comments = commentFetchService.list(favorite.gid),
         )
     }
 
@@ -520,7 +526,9 @@ class GalleryService(
             favoriteName = download.favoriteName,
             tags = tagGroupsOf(download.gid),
             imageUrl = download.thumb,
-            readProgress = readProgressOf(download.gid)
+            readProgress = readProgressOf(download.gid),
+            // 下载行此前完全不带评论（详情只从本地行拼），改为读库里抓到的评论。
+            comments = commentFetchService.list(download.gid),
         )
     }
 
@@ -579,7 +587,10 @@ class GalleryService(
             favoriteName = history.favoriteName,
             tags = tags.map { TagDto(it.tagNamespace, it.tag) },
             imageUrl = history.thumb,
-            readProgress = history.page
+            readProgress = history.page,
+            // 评论改读库：上游不可达时也有（此前这里是空的，只有下面的在线
+            // 补强分支才可能带评论，DOWN 时整段消失）。
+            comments = commentFetchService.list(history.gid),
         )
         if (availability.isBlocked()) {
             logger.debug("Site detail enrichment skipped for gid={}: EH unavailable", gid)
@@ -599,7 +610,7 @@ class GalleryService(
                 simpleTags = dto.simpleTags.ifEmpty { detail.simpleTags?.toList() ?: emptyList() },
                 pages = if (dto.pages > 0) dto.pages else detail.pages,
                 imageUrl = dto.imageUrl ?: detail.thumb,
-                comments = detail.comments?.comments?.toList().orEmpty().map { it.toCommentItem() }
+                comments = siteCommentsOf(history.gid, history.token, detail, dto.comments),
             )
             // 元数据补全（2026-12-06）：补强此前只作用于本次响应（内存 dto），
             // 库里照旧缺，下次打开再从零拉一遍。这里把**真正补到的缺口**写回去，
@@ -609,6 +620,27 @@ class GalleryService(
         } catch (e: Exception) {
             logger.warn("Site detail fallback failed for gid={}: {}", gid, e.message)
             dto
+        }
+    }
+
+    /**
+     * 评论合并：上游详情带回的评论顺手落库（主动捕获），响应仍以**库**为准。
+     *
+     * 为什么不直接用 detail.comments：那一屏是分页的第一屏（`hc=1` 才拿全），
+     * 而且下一次请求就没了；库里才是可持续的。落库后重读一次库，保证响应与
+     * 后续打开一致（同样的顺序、同样的全量）。
+     */
+    private fun siteCommentsOf(
+        gid: Long,
+        token: String?,
+        detail: GalleryDetail,
+        fallback: List<CommentItem>,
+    ): List<CommentItem> {
+        commentCaptureService.captureFromDetail(gid, token, detail.comments?.comments?.toList())
+        // 库里没有就用本次响应里的评论兜底，再没有才用调用方给的旧值——
+        // 落库是尽力而为，展示不能因为落库没成而变空。
+        return commentFetchService.list(gid).ifEmpty {
+            fallback.ifEmpty { detail.comments?.comments?.toList().orEmpty().map { it.toCommentItem() } }
         }
     }
 
@@ -853,8 +885,8 @@ class GalleryService(
         favoriteName = favoriteName
     )
 
-    /** core GalleryDetail（站点直取）→ 详情 DTO。tags 按 GalleryTagGroup 展平；评论映射站点真实数据。 */
-    private fun GalleryDetail.toDetailDto() = GalleryDetailDto(
+    /** core GalleryDetail（站点直取）→ 详情 DTO。tags 按 GalleryTagGroup 展平；评论读库。 */
+    private fun GalleryDetail.toDetailDto(gid: Long) = GalleryDetailDto(
         gid = gid,
         token = token,
         galleryUrl = SiteUrl.getGalleryDetailUrl(gid, token),
@@ -877,7 +909,9 @@ class GalleryService(
             (0 until group.size()).map { i -> TagDto(group.groupName, group.getTagAt(i)) }
         },
         imageUrl = thumb,
-        comments = comments?.comments?.toList().orEmpty().map { it.toCommentItem() }
+        // 评论读库（调用方已在前面 captureFromDetail 落过）；库仍空才用本屏兜底。
+        comments = commentFetchService.list(gid)
+            .ifEmpty { comments?.comments?.toList().orEmpty().map { it.toCommentItem() } }
     )
 
     /** 站点 GalleryComment → wire CommentItem（uploader=user，time 转可读字符串）。 */

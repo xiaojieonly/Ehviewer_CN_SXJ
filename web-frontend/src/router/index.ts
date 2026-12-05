@@ -87,6 +87,8 @@ export const routes: RouteRecordRaw[] = [
         { path: 'server/watched', name: 'SettingsServerWatched', component: () => import('@/views/settings/ServerWatchedTags.vue') },
         // plan-2026-12-06：存量元数据巡检（gdata 批量补 titleJpn/tags/uploader）。
         { path: 'server/metadata', name: 'SettingsServerMetadata', component: () => import('@/views/settings/ServerMetadataSettings.vue') },
+        // plan-2026-12-06-comment-capture：评论抓取巡检（详情页 hc=1 整组抓评论落库）。
+        { path: 'server/comment', name: 'SettingsServerComment', component: () => import('@/views/settings/ServerCommentSettings.vue') },
         { path: 'server/processing', name: 'SettingsServerProcessing', component: () => import('@/views/admin/AdminProcessing.vue') },
         { path: 'server/advanced', name: 'SettingsServerAdvanced', component: () => import('@/views/admin/AdminAdvanced.vue') },
         { path: 'server/about', name: 'SettingsServerAbout', component: () => import('@/views/admin/AdminAbout.vue') },
