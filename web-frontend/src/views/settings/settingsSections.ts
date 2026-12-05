@@ -49,6 +49,8 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       { path: '/settings/server/watched', label: 'EH 订阅标签', icon: 'top-lists' },
       { path: '/settings/server/access', label: '访问', icon: 'sec-primary' },
       { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
+      // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader）。
+      { path: '/settings/server/metadata', label: '元数据巡检', icon: 'magnify-dark' },
       { path: '/settings/server/processing', label: '图像处理', icon: 'similar-primary' },
       { path: '/settings/server/advanced', label: '高级', icon: 'dots-vertical-secondary-dark' },
       { path: '/settings/server/about', label: '关于', icon: 'info-dark' },

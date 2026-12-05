@@ -11,6 +11,7 @@ import com.hippo.anotherviewer.client.data.GalleryDetail
 import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.hippo.anotherviewer.client.data.ListUrlBuilder
 import com.hippo.anotherviewer.client.data.topList.TopListItem
+import com.hippo.anotherviewer.web.config.PrivacyMaskFilter
 import com.hippo.anotherviewer.web.dto.*
 import com.hippo.anotherviewer.web.entity.GalleryInfoBase
 import com.hippo.anotherviewer.web.entity.HistoryInfoEntity
@@ -37,6 +38,8 @@ class GalleryService(
     private val serverConfig: ServerConfigService,
     private val usernameProvider: com.hippo.anotherviewer.web.config.CurrentUsernameProvider,
     private val historyService: HistoryService,
+    // 元数据补全（2026-12-06）：详情回写时同步 gallery_tags。
+    private val galleryTagService: GalleryTagService,
     // v4（WP2）：快搜直写路径与 sync 合并共用服务器打戳时钟。可空缺省仅为既有直构
     // 测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
@@ -497,8 +500,7 @@ class GalleryService(
      */
     private fun downloadDetailDto(download: com.hippo.anotherviewer.web.entity.DownloadInfoEntity): GalleryDetailDto {
         val pages = resolveDownloadPages(download)
-        return GalleryDetailDto(
-            gid = download.gid,
+        return GalleryDetailDto(            gid = download.gid,
             token = download.token,
             galleryUrl = SiteUrl.getGalleryDetailUrl(download.gid, download.token),
             title = download.title,
@@ -516,7 +518,7 @@ class GalleryService(
             pages = pages,
             favoriteSlot = download.favoriteSlot,
             favoriteName = download.favoriteName,
-            tags = emptyList(),
+            tags = tagGroupsOf(download.gid),
             imageUrl = download.thumb,
             readProgress = readProgressOf(download.gid)
         )
@@ -558,8 +560,7 @@ class GalleryService(
     private fun enrichHistoryDetail(gid: Long, history: HistoryInfoEntity): GalleryDetailDto {
         val tags = galleryTagsRepository.findByGid(gid)
         val dto = GalleryDetailDto(
-            gid = history.gid,
-            token = history.token,
+            gid = history.gid,            token = history.token,
             galleryUrl = SiteUrl.getGalleryDetailUrl(history.gid, history.token),
             title = history.title,
             titleJpn = history.titleJpn,
@@ -587,7 +588,7 @@ class GalleryService(
         return try {
             val detail = galleryLookupService.getDetailCached(history.gid, history.token)
                 ?: return dto
-            dto.copy(
+            val enriched = dto.copy(
                 title = dto.title ?: detail.title,
                 titleJpn = dto.titleJpn ?: detail.titleJpn,
                 thumb = dto.thumb ?: detail.thumb,
@@ -600,9 +601,78 @@ class GalleryService(
                 imageUrl = dto.imageUrl ?: detail.thumb,
                 comments = detail.comments?.comments?.toList().orEmpty().map { it.toCommentItem() }
             )
+            // 元数据补全（2026-12-06）：补强此前只作用于本次响应（内存 dto），
+            // 库里照旧缺，下次打开再从零拉一遍。这里把**真正补到的缺口**写回去，
+            // 只填空位、不覆盖已有值，也不动 page/time（与阅读进度无关）。
+            persistHistoryEnrichment(history, enriched, detail)
+            enriched
         } catch (e: Exception) {
             logger.warn("Site detail fallback failed for gid={}: {}", gid, e.message)
             dto
+        }
+    }
+
+    /**
+     * 把详情补强结果写回历史行（元数据补全）。只写本行仍是空/0 的字段，
+     * 并同步 `gallery_tags`。行是托管实体，save 前 bump lastModified——
+     * 它是 App 增量 pull 看到元数据变更的唯一信号。
+     */
+    private fun persistHistoryEnrichment(
+        history: HistoryInfoEntity,
+        enriched: GalleryDetailDto,
+        detail: com.hippo.anotherviewer.client.data.GalleryDetail,
+    ) {
+        var changed = false
+        if (history.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(history.title)) {
+            val real = enriched.title?.takeIf { !PrivacyMaskFilter.isMaskedTitle(it) }
+            if (real != null && real != history.title) {
+                history.title = real
+                changed = true
+            }
+        }
+        if (history.titleJpn.isNullOrBlank() && !enriched.titleJpn.isNullOrBlank()) {
+            history.titleJpn = enriched.titleJpn
+            changed = true
+        }
+        if (history.thumb.isNullOrBlank() && !enriched.thumb.isNullOrBlank()) {
+            history.thumb = enriched.thumb
+            changed = true
+        }
+        if (history.posted.isNullOrBlank() && !enriched.posted.isNullOrBlank()) {
+            history.posted = enriched.posted
+            changed = true
+        }
+        if (history.uploader.isNullOrBlank() && !enriched.uploader.isNullOrBlank()) {
+            history.uploader = enriched.uploader
+            changed = true
+        }
+        if (history.category == 0 && enriched.category != 0) {
+            history.category = enriched.category
+            changed = true
+        }
+        if (history.rating == 0f && enriched.rating != 0f) {
+            history.rating = enriched.rating
+            changed = true
+        }
+        if (history.pages <= 0 && enriched.pages > 0) {
+            history.pages = enriched.pages
+            changed = true
+        }
+        val tagList = detail.simpleTags?.toList().orEmpty()
+        if (history.simpleTags.isNullOrBlank()) {
+            if (tagList.isNotEmpty()) history.simpleTags = tagList.joinToString(",")
+            if (history.simpleLanguage.isNullOrBlank()) history.simpleLanguage = detail.simpleLanguage
+            changed = true
+        }
+        if (changed) {
+            history.lastModified = stamp()
+            historyRepository.save(history)
+            logger.debug("history metadata enriched gid={}", history.gid)
+        }
+        // 标签表与行内简单标签同源：即便行内已有值（旧版本写坏的串）也重写一遍，
+        // 保证结构化标签与 gdata 对齐。
+        if (tagList.isNotEmpty()) {
+            galleryTagService.replaceTags(history.gid, tagList)
         }
     }
 
@@ -610,6 +680,10 @@ class GalleryService(
         A7-3（P1-1）：查找 List 化；读路径不按属主过滤（本地可见性语义保持）。 */
     private fun readProgressOf(gid: Long): Int =
         historyRepository.findAllByGid(gid).firstOrNull()?.takeUnless { it.deleted }?.page ?: 0
+
+    /** gallery_tags 行 → 详情 DTO 的分组标签（下载行与历史行共用同一投影）。 */
+    private fun tagGroupsOf(gid: Long): List<TagDto> = galleryTagsRepository.findByGid(gid)
+        .map { TagDto(it.tagNamespace, it.tag) }
 
     fun addToHistory(gid: Long, token: String, title: String?, mode: Int, page: Int? = null) {
         // A7-1：委托 HistoryService.addHistory——stamping（username/lastModified）、

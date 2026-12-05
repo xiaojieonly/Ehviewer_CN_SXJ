@@ -139,6 +139,18 @@ class HistoryService(
             // A7-1 stamping：更新不覆盖属主（行上 NULL 才落当前用户）；lastModified
             // 必须 bump——它是 App 增量 pull 看到 Web 侧阅读进度/模式变更的唯一信号。
             if (existing.username == null) existing.username = user
+            // 元数据补全（2026-12-06）：旧行只更新 time/mode/page，元数据一旦缺就
+            // 永远缺（历史列表读的就是这些列）。补全策略与详情回写一致——**只填
+            // 空位，绝不覆盖已有值**；打码序列号标题可被真标题替换。
+            if (title != null && !PrivacyMaskFilter.isMaskedTitle(title) &&
+                (existing.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(existing.title))
+            ) {
+                existing.title = title
+            }
+            if (existing.titleJpn.isNullOrBlank()) existing.titleJpn = titleJpn
+            if (existing.thumb.isNullOrBlank()) existing.thumb = thumb
+            if (existing.category == 0) existing.category = category
+            if (existing.rating == 0f) existing.rating = rating
             existing.lastModified = stamp()
             historyRepository.save(existing)
         } else {

@@ -73,6 +73,11 @@ tags:
     description: >
       Read-only conversion statistics per rule, projected from client behaviour
       signals (the L1 feedback loop of plan 2026-11-29 §4.2).
+  - name: Metadata
+    description: >
+      Upstream metadata patrol (plan 2026-12-06): fills missing
+      titleJpn/uploader/posted/rating/category/pages/tags for existing rows via
+      the batched gdata API, dry-run first, plus the 7-day automation switch.
 
 paths:
   # ============================================================
@@ -1517,6 +1522,127 @@ paths:
             application/json:
               schema:
                 type: boolean
+
+  /api/v1/metadata/status:
+    get:
+      tags: [Metadata]
+      operationId: getMetadataStatus
+      summary: Metadata patrol state, watermark and current candidate counts
+      description: |
+        Read-only snapshot backing the "metadata patrol" settings card: the
+        automation switch and interval, the look-back window, the last run
+        watermark/result and how many rows currently still miss metadata
+        (downloads and history counted separately, using the same predicate
+        the repair itself uses).
+
+        `lastScan`/`lastResult` are omitted until the first run. `running` is
+        reported as false here — the UI derives "a job is live" from its own
+        job poll, because the single-flight guard lives in JobService.
+      responses:
+        '200':
+          description: Current patrol state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataStatus'
+        '401':
+          description: Invalid or missing API token
+
+  /api/v1/metadata/preview:
+    get:
+      tags: [Metadata]
+      operationId: previewMetadataRepair
+      summary: Synchronous dry-run sample of the metadata repair
+      description: |
+        Runs the repair over a bounded sample (default 100 rows, hard cap 1000)
+        and returns the diff WITHOUT writing rows, gallery_tags or the
+        watermark. This is the first half of the two-step UI flow: the operator
+        reads the magnitude, then confirms via POST /api/v1/metadata/repair.
+
+        Rows are examined oldest-gap-first; the sample is therefore a stable
+        prefix rather than a random draw.
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, downloads, history]
+            default: all
+        - name: sinceDays
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 3650
+          description: Only rows modified within the last N days (0 = no window)
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 100
+          description: Sample size, clamped into 1..1000
+      responses:
+        '200':
+          description: Dry-run statistics (dryRun is always true)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataRepairStats'
+        '400':
+          description: 'Unknown scope (code=SCOPE_INVALID)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: Invalid or missing API token
+
+  /api/v1/metadata/repair:
+    post:
+      tags: [Metadata]
+      operationId: startMetadataRepair
+      summary: Submit a metadata repair job (202, or 409 while one is running)
+      description: |
+        Enqueues a METADATA_REPAIR job and returns a jobId for the shared job
+        poll. The job fills missing upstream metadata (titleJpn/uploader/
+        posted/rating/category/pages/simpleTags/simpleLanguage) plus the
+        gallery_tags table, 25 galleries per gdata request.
+
+        Only gaps are filled: a present local title is never replaced by the
+        romanized upstream one; masked titles (#gid) and a titleJpn that merely
+        repeats the title are the exceptions. With dryRun=true the full run
+        reports without writing anything. METADATA_REPAIR is single-flight, so
+        a second submit while one runs is rejected with 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MetadataRepairRequest'
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobSubmitResponse'
+        '400':
+          description: 'Unknown scope or out-of-range field (code=SCOPE_INVALID/VALIDATION_ERROR)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: Invalid or missing API token
+        '409':
+          description: 'A metadata repair job is already running (code=METADATA_REPAIR_RUNNING)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
 
   /api/v1/proxy/test:
     post:
@@ -7476,6 +7602,98 @@ components:
             Legacy state=WAIT rows with total=0 completed from the disk page
             count (state=3, total=done=disk count); dryRun reports would-update
             counts
+        dryRun:
+          type: boolean
+          description: Echo of the request
+
+    MetadataStatus:
+      type: object
+      description: GET /api/v1/metadata/status (patrol card snapshot)
+      required: [enabled, intervalMinutes, lookbackDays, running, downloadCandidates, historyCandidates]
+      properties:
+        enabled:
+          type: boolean
+          description: Automated patrol switch (metadata.repair_enabled)
+        intervalMinutes:
+          type: integer
+          description: Effective patrol interval, floored at 360 (metadata.repair_interval_minutes)
+        lookbackDays:
+          type: integer
+          description: Window applied to candidate counting (metadata.repair_lookback_days)
+        lastScan:
+          type: integer
+          nullable: true
+          description: Epoch millis of the last automated run; omitted before the first one
+        lastResult:
+          type: string
+          nullable: true
+          description: One-line summary of the last automated run; omitted when empty
+        running:
+          type: boolean
+          description: Reserved — derive liveness from the active job poll
+        downloadCandidates:
+          type: integer
+          description: Live download rows still missing at least one metadata field
+        historyCandidates:
+          type: integer
+          description: Live history rows still missing at least one metadata field
+
+    MetadataRepairRequest:
+      type: object
+      description: POST /api/v1/metadata/repair body
+      properties:
+        scope:
+          type: string
+          enum: [all, downloads, history]
+          default: all
+        sinceDays:
+          type: integer
+          minimum: 0
+          maximum: 3650
+          default: 0
+          description: Only rows modified within the last N days (0 = whole library)
+        dryRun:
+          type: boolean
+          default: false
+          description: Report only, write nothing (full-run preview)
+        limit:
+          type: integer
+          minimum: 0
+          maximum: 100000
+          default: 0
+          description: Stop after N examined rows (0 = no cap)
+
+    MetadataRepairStats:
+      type: object
+      description: Repair run statistics, returned by the job result and by the dry-run preview
+      required: [rowsExamined, rowsChanged, missingToken, notFound, keyRejected, requests, blocked, dryRun]
+      properties:
+        rowsExamined:
+          type: integer
+          description: Candidate rows pulled from the database
+        rowsChanged:
+          type: integer
+          description: Rows that gained at least one field
+        fields:
+          type: object
+          additionalProperties:
+            type: integer
+          description: Per-field change counts (title/titleJpn/titleJpnDedup/uploader/...)
+        missingToken:
+          type: integer
+          description: Rows skipped because no upstream token was stored
+        notFound:
+          type: integer
+          description: Entries answered with "Gallery not found"
+        keyRejected:
+          type: integer
+          description: Entries answered with a rejected stale token
+        requests:
+          type: integer
+          description: gdata requests issued (25 galleries each)
+        blocked:
+          type: boolean
+          description: Upstream circuit was open, so the run stopped before any request
         dryRun:
           type: boolean
           description: Echo of the request

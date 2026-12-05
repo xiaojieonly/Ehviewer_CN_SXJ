@@ -13,6 +13,7 @@ data class SettingsResponse(
     val processing: ProcessingSettings,
     val proxy: ProxySettings,
     val llm: LlmSettings = LlmSettings(),
+    val metadata: MetadataSettings = MetadataSettings(),
 )
 
 data class DownloadSettings(
@@ -52,6 +53,26 @@ data class SettingsUpdateRequest(
     @field:Valid val processing: ProcessingSettingsUpdate? = null,
     @field:Valid val proxy: ProxySettingsUpdate? = null,
     @field:Valid val llm: LlmSettingsUpdate? = null,
+    @field:Valid val metadata: MetadataSettingsUpdate? = null,
+)
+
+/** PUT /settings metadata section — nullable fields are applied only when present. */
+data class MetadataSettingsUpdate(
+    val enabled: Boolean? = null,
+    // 下限 6h：巡检本质是全库补抓，太密只是白打上游；上限 365 天。
+    @field:Min(360, message = "intervalMinutes must be at least 360")
+    @field:Max(525600, message = "intervalMinutes must be at most 525600")
+    val intervalMinutes: Int? = null,
+    @field:Min(0, message = "lookbackDays must be non-negative")
+    @field:Max(365, message = "lookbackDays must be at most 365")
+    val lookbackDays: Int? = null,
+)
+
+/** GET /settings metadata section（巡检开关与节奏）。 */
+data class MetadataSettings(
+    val enabled: Boolean = false,
+    val intervalMinutes: Int = 10080,
+    val lookbackDays: Int = 7,
 )
 
 /** PUT /settings download section — nullable fields are applied only when present. */

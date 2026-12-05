@@ -520,8 +520,8 @@ class DownloadServiceTest {
 
     @Test
     fun `download pipeline never overwrites an existing real title`() {
-        // 已有真标题的行（App 推送/正常添加）是权威：管线不得触碰，也不发起
-        // 详情请求——防止回填逻辑越界改写标题。
+        // 已有真标题的行（App 推送/正常添加）是权威：补全逻辑只填空位，绝不改写
+        // 已有标题/副标题——即便详情返回了另一个（罗马字）标题。
         val dir = java.io.File(java.io.File(tempDir, "downloads"), "42")
         dir.mkdirs()
         java.io.File(dir, "00000001.webp").writeBytes(ByteArray(8) { 1 })
@@ -533,11 +533,46 @@ class DownloadServiceTest {
         `when`(availability.isBlocked()).thenReturn(false)
         `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
         `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        `when`(galleryLookup.bestEffortDetail(42L, "tok")).thenReturn(
+            com.hippo.anotherviewer.client.data.GalleryDetail().apply {
+                title = "Api Romanized Title"
+                titleJpn = "API のサブタイトル"
+                uploader = "api-uploader"
+                category = 2
+                pages = 1
+            }
+        )
 
         assertTrue(service.startDownload(1L))
         awaitUntil { row.state == 3 }
 
         assertEquals("Real Existing Title", row.title)
+        assertEquals("既存", row.titleJpn)
+        // 空位照常补（上传者是空的），证明回填逻辑仍在跑、只是不覆盖标题。
+        assertEquals("api-uploader", row.uploader)
+        assertEquals(2, row.category)
+    }
+
+    @Test
+    fun `download pipeline skips the detail request when every metadata field is present`() {
+        // 元数据齐全的行不发详情请求：管线不因补全逻辑给每次下载加一次上游往返。
+        val dir = java.io.File(java.io.File(tempDir, "downloads"), "42")
+        dir.mkdirs()
+        java.io.File(dir, "00000001.webp").writeBytes(ByteArray(8) { 1 })
+        val row = DownloadInfoEntity().apply {
+            id = 1L; gid = 42L; token = "tok"; title = "Full Title"; titleJpn = "副題"
+            uploader = "up"; simpleTags = "tag:a,b"; simpleLanguage = "language:chinese"
+            category = 2; pages = 1; rating = 4.5f; posted = "2023-01-01 00:00"
+            state = 0; total = 1
+            downloadDir = dir.absolutePath
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+
+        assertTrue(service.startDownload(1L))
+        awaitUntil { row.state == 3 }
+
         verify(galleryLookup, never()).bestEffortDetail(42L, "tok")
     }
 

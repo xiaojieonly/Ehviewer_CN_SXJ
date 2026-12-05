@@ -14,7 +14,10 @@ enum class JobType {
     // SUBSCRIPTION_REFRESH = 定时/手动拉取 EH 列表并按规则引擎分流的候选入库；
     // LLM_TRIAGE = 对候选跑 OpenAI 兼容模型判定（accept/reject）。两者都走
     // JobService 单活 + STOMP /topic/jobs 进度，不新增 WS topic。
-    SUBSCRIPTION_REFRESH, LLM_TRIAGE
+    SUBSCRIPTION_REFRESH, LLM_TRIAGE,
+    // 元数据巡检（docs/plan-2026-12-05-metadata-repair.md §3）：按 gdata 批量
+    // 补 titleJpn/tags/uploader 等残缺字段，dry-run 与落库同一 worker 实现。
+    METADATA_REPAIR
 }
 // REVERIFY：文件完整性 W0 契约（contracts/openapi.yaml JobType 枚举）已声明、
 // Wave 3 落地的整本复验任务——POST /api/v1/integrity/reverify/{gid} 提交
