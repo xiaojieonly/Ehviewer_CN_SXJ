@@ -21,8 +21,10 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.mockStatic
@@ -48,6 +50,7 @@ class GalleryServiceTest {
         val favorites: LocalFavoriteInfoRepository,
         val galleryLookup: GalleryLookupService,
         val quickSearches: QuickSearchRepository,
+        val comments: GalleryCommentService,
     )
 
     private fun harness(realLookup: Boolean = false): Harness {
@@ -67,6 +70,7 @@ class GalleryServiceTest {
         } else {
             mock(GalleryLookupService::class.java)
         }
+        val comments = mock(GalleryCommentService::class.java)
         val service = GalleryService(
             history,
             quickSearches,
@@ -82,10 +86,11 @@ class GalleryServiceTest {
             stubProvider("test-user"),
             HistoryService(history, stubProvider("test-user")),
             GalleryTagService(historyTags),
-            mock(CommentFetchService::class.java),
-            mock(CommentCaptureService::class.java),
+            comments,
+            )
+        return Harness(
+            service, availability, downloads, history, historyTags, favorites, galleryLookup, quickSearches, comments,
         )
-        return Harness(service, availability, downloads, history, historyTags, favorites, galleryLookup, quickSearches)
     }
 
     /** A7-1: 纯 Mockito 单测不碰 SecurityContext——注入固定用户的 Provider stub。 */
@@ -120,6 +125,42 @@ class GalleryServiceTest {
         `when`(h.downloads.findAllByGid(GID)).thenReturn(emptyList())
         `when`(h.history.findAllByGid(GID)).thenReturn(emptyList())
         `when`(h.favorites.findAllByGid(GID)).thenReturn(emptyList())
+    }
+
+    /** 详情缓存里的旧快照（10min TTL 内的那一份）。 */
+    private fun staleDetail(): GalleryDetail = GalleryDetail().apply {
+        token = TOKEN
+        title = "Stale title"
+        uploader = "stale uploader"
+    }
+
+    /** 直取上游拿到的**新**详情页：字段更全，且带一整屏评论。 */
+    private fun freshDetail(): GalleryDetail = GalleryDetail().apply {
+        token = TOKEN
+        title = "Site title"
+        titleJpn = "Site title Jpn"
+        uploader = "uploader"
+        category = 3
+        rating = 4.5f
+        posted = "2026-12-06 04:00"
+        pages = 39
+        simpleTags = arrayOf("artist:gggg", "language:chinese")
+        comments = com.hippo.anotherviewer.client.data.GalleryCommentList(
+            arrayOf(
+                com.hippo.anotherviewer.client.data.GalleryComment().apply {
+                    id = -1
+                    user = "Local user"
+                    comment = "local note"
+                },
+                com.hippo.anotherviewer.client.data.GalleryComment().apply {
+                    id = 900
+                    user = "site user"
+                    comment = "site comment"
+                    score = 3
+                },
+            ),
+            false,
+        )
     }
 
     // ── getGalleryDetail source order (P-C) ────────────────────
@@ -944,6 +985,124 @@ class GalleryServiceTest {
     }
 
     // ── P1: 详情直开走 detailCache（getDetailCached）────────────
+
+    @Test
+    fun `download detail open bypasses the cache and takes the fresh detail page`() {
+        // 2026-12-06：用户在下载页点开条目 = 要最新数据，必须绕开 10min
+        // detailCache 直取详情页（?hc=1 拿全量评论）；命中旧缓存等于没同步。
+        val h = harness()
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(downloadRow()))
+        `when`(h.downloads.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        `when`(h.galleryLookup.getDetailCached(GID, TOKEN)).thenReturn(staleDetail())
+        `when`(h.galleryLookup.fetchDetailFresh(GID, TOKEN, true)).thenReturn(freshDetail())
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        assertNotNull(detail)
+        // 打的是直取那条，缓存读一次都不该发生。
+        verify(h.galleryLookup).fetchDetailFresh(eq(GID), eq(TOKEN), eq(true))
+        verify(h.galleryLookup, never()).getDetailCached(anyLong(), anyString())
+    }
+
+    @Test
+    fun `download detail open writes the fresh fields and comments back to the row`() {
+        val h = harness()
+        // replace 的实参留档：断言落库内容就是上游那一屏。
+        val pushed = java.util.concurrent.atomic.AtomicReference(
+            emptyList<com.hippo.anotherviewer.client.data.GalleryComment>(),
+        )
+        `when`(h.comments.replace(anyLong(), org.mockito.ArgumentMatchers.anyList<com.hippo.anotherviewer.client.data.GalleryComment>()))
+            .thenAnswer {
+                pushed.set(it.getArgument(1))
+                1
+            }
+        val row = downloadRow().apply {
+            title = null
+            titleJpn = null
+            uploader = null
+            category = 0
+            commentsCheckedAt = 0
+        }
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(row))
+        `when`(h.downloads.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        `when`(h.galleryLookup.fetchDetailFresh(GID, TOKEN, true)).thenReturn(freshDetail())
+        // 库侧读回（replace 之后的重读）：响应评论取自这里。
+        `when`(h.comments.list(GID)).thenReturn(
+            listOf(com.hippo.anotherviewer.web.dto.CommentItem(1, "site user", "site comment", "2026-12-06", 3)),
+        )
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        // 空位被填、响应直接反映新值（免一次刷新）。
+        assertEquals("Site title", detail!!.title)
+        assertEquals("Site title Jpn", row.titleJpn)
+        assertEquals("uploader", row.uploader)
+        assertEquals(3, row.category)
+        assertEquals(4.5f, row.rating)
+        assertTrue(detail.comments.isNotEmpty())
+        // 评论整组落库：上游那一屏原样交给 replace（含正值 id 的站点评论）。
+        assertTrue(pushed.get().any { c -> c.id == 900L && c.comment == "site comment" })
+        verify(h.comments).list(GID)
+        // 两个戳都打上，巡检不再把它当缺口。
+        assertTrue(row.metadataCheckedAt > 0)
+        assertTrue(row.commentsCheckedAt > 0)
+        assertTrue(row.lastModified > 0)
+    }
+
+    @Test
+    fun `download detail open keeps existing values and only fills the gaps`() {
+        val h = harness()
+        val row = downloadRow().apply { title = "Local title"; uploader = "local uploader" }
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(row))
+        `when`(h.downloads.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        `when`(h.galleryLookup.fetchDetailFresh(GID, TOKEN, true)).thenReturn(freshDetail())
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        assertEquals("Local title", detail!!.title)
+        assertEquals("local uploader", row.uploader)
+        assertEquals("Site title Jpn", row.titleJpn) // 空白位仍然补
+    }
+
+    @Test
+    fun `download detail open falls back to the local dto when the fresh fetch fails`() {
+        val h = harness()
+        val row = downloadRow().apply { title = "Local title"; commentsCheckedAt = 0 }
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(row))
+        `when`(h.galleryLookup.fetchDetailFresh(GID, TOKEN, true)).thenReturn(null)
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        assertNotNull(detail)
+        assertEquals("Local title", detail!!.title)
+        // 没抓到就没抓到：戳不打、行不给改（否则巡检要等一个周期才回来）。
+        assertEquals(0, row.commentsCheckedAt)
+        verify(h.downloads, never()).save(any(DownloadInfoEntity::class.java))
+    }
+
+    @Test
+    fun `download detail open skips the fresh fetch while EH is blocked`() {
+        val h = harness()
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(downloadRow().apply { title = "Local title" }))
+        h.availability.recordFailure("connect timed out")
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        assertNotNull(detail)
+        assertEquals("Local title", detail!!.title)
+        verify(h.galleryLookup, never()).fetchDetailFresh(anyLong(), anyString(), anyBoolean())
+    }
+
+    @Test
+    fun `download detail open with a blank row token never reaches the site`() {
+        val h = harness()
+        `when`(h.downloads.findAllByGid(GID)).thenReturn(listOf(downloadRow().apply { token = "  " }))
+
+        val detail = h.service.getGalleryDetail(GID, TOKEN)
+
+        assertNotNull(detail)
+        verify(h.galleryLookup, never()).fetchDetailFresh(anyLong(), anyString(), anyBoolean())
+    }
 
     @Test
     fun `direct detail open hits upstream once across two calls`() {

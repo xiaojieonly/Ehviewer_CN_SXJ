@@ -467,36 +467,55 @@ internal class FakeDownloadInfoRepository : DownloadInfoRepository {
     override fun countSearchDownloads(label: Int?, q: String?): Long =
         searchDownloads(label, q, Pageable.unpaged()).totalElements
 
-    override fun countMetadataGaps(since: Long, retryBefore: Long): Long =
-        store.snapshot().count { isMetadataGap(it, since, retryBefore) }.toLong()
+    override fun countMetadataGaps(since: Long, retryBefore: Long, commentsRetryBefore: Long): Long =
+        store.snapshot().count { isCandidate(it, since, retryBefore, commentsRetryBefore) }.toLong()
+
+    override fun countCommentGaps(commentsRetryBefore: Long): Long =
+        store.snapshot().count { it.isCommentGap(commentsRetryBefore) }.toLong()
 
     override fun findMetadataGapsAfter(
         since: Long,
         retryBefore: Long,
+        commentsRetryBefore: Long,
         afterId: Long,
         pageable: Pageable,
     ): Page<DownloadInfoEntity> {
-        val rows = store.snapshot().filter { isMetadataGap(it, since, retryBefore) && it.id > afterId }.sortedBy { it.id }
+        val rows = store.snapshot()
+            .filter { isCandidate(it, since, retryBefore, commentsRetryBefore) && it.id > afterId }
+            .sortedBy { it.id }
         return PageImpl(rows, pageable, rows.size.toLong())
     }
 
-    /** [DownloadInfoRepository.findMetadataGapsAfter] 的同口径谓词：存活 + 未查过/过重试期/（有窗口时）新鲜 + 任一字段残缺。 */
-    private fun isMetadataGap(row: DownloadInfoEntity, since: Long, retryBefore: Long): Boolean =
+    /**
+     * [DownloadInfoRepository.findMetadataGapsAfter] 的同口径谓词：存活 + 评论到期，
+     * 或（未查过 / 过重试期 / 有窗口时新鲜）且任一字段残缺。评论是元数据的一部分，
+     * 所以它在**外层**或里——即使字段都在，评论到期也要入选。
+     */
+    private fun isCandidate(row: DownloadInfoEntity, since: Long, retryBefore: Long, commentsRetryBefore: Long): Boolean =
         !row.deleted &&
             (
-                row.metadataCheckedAt == 0L ||
-                    row.metadataCheckedAt < retryBefore ||
-                    (since > 0L && row.lastModified > since)
-                ) &&
-            (
-                row.titleJpn.isNullOrEmpty() ||
-                    row.title.isNullOrEmpty() ||
-                    row.uploader.isNullOrEmpty() ||
-                    row.category == 0 ||
-                    row.pages <= 0 ||
-                    row.simpleTags.isNullOrEmpty() ||
-                    row.titleJpn == row.title
-                )
+                row.isCommentGap(commentsRetryBefore) ||
+                    (
+                        (
+                            row.metadataCheckedAt == 0L ||
+                                row.metadataCheckedAt < retryBefore ||
+                                (since > 0L && row.lastModified > since)
+                            ) &&
+                            row.hasFieldGap()
+                        )
+                    )
+
+    private fun DownloadInfoEntity.isCommentGap(commentsRetryBefore: Long): Boolean =
+        !deleted && token.isNotEmpty() && (commentsCheckedAt == 0L || commentsCheckedAt < commentsRetryBefore)
+
+    private fun DownloadInfoEntity.hasFieldGap(): Boolean =
+        titleJpn.isNullOrEmpty() ||
+            title.isNullOrEmpty() ||
+            uploader.isNullOrEmpty() ||
+            category == 0 ||
+            pages <= 0 ||
+            simpleTags.isNullOrEmpty() ||
+            titleJpn == title
 
     override fun findAllIdsBy(label: Int?, q: String?, pageable: Pageable): Page<Long> =
         PageImpl(searchDownloads(label, q, pageable).content.map { it.id }, pageable, 0)

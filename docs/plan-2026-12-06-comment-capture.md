@@ -1,12 +1,15 @@
 # 站点评论抓取与落库
 
-状态：**已实施**（管线闭环：抓取/解析/存储/巡检/手动全量刷新/前端设置面全部落地；后端新增
-31 例与改动用例全绿，前端 vitest 1374 例与 `vue-tsc --noEmit` 全绿）。
+状态：**已实施并已并入元数据巡检**（第二版，2026-12-06）。评论不再有独立的排程器、独立的
+设置页和独立的端点，它就是元数据的一种；候选窗口与重抓节流留在行内的 `commentsCheckedAt`。
 日期：2026-12-06。分支 `BiLi_PC_Gamer`。
 
-需求来源（用户原话摘意，m02627）：
+需求来源（用户原话摘意）：
 
-> 我们不需要现在完整跑通，确保管线可用就行。评论的抓取和存储呢
+> m02627：我们不需要现在完整跑通，确保管线可用就行。评论的抓取和存储呢
+
+> m03630：理论上评论应当被视为元数据的一部分，不应该单独出一个逻辑。同时，如果用户在下载
+> 页面里点开具体的条目，则应该自动触发同步，从 EH 服务器下载最新的数据并更新
 
 ---
 
@@ -17,22 +20,20 @@
 
 | 断点 | 位置 | 后果 |
 | --- | --- | --- |
-| `CommentService` 是内存留言板 | `CommentService.kt`（81 行，`ConcurrentHashMap`，`MAX_COMMENTS=500`，LRU 驱逐） | 重启即空，与站点评论无关 |
+| `CommentService` 是内存留言板 | `CommentService.kt`（`ConcurrentHashMap`，`MAX_COMMENTS=500`，LRU 驱逐） | 重启即空，与站点评论无关 |
 | 站点评论只过一遍 DTO | `GalleryService.toDetailDto` 里 `comments = comments?.comments?.toList().orEmpty()…` | 不落库，响应结束即丢 |
 | 下载/收藏 DTO 结构上就不带评论 | `GalleryService.downloadDetailDto`、`favoriteDetailDto` | 本地条目永远「No comments」 |
-
-而 `GET /api/v1/comment/list/{gid}` 只读那个内存表，所以详情页看到的评论**既不是真的、也不持久**。
 
 上游能力其实齐备：`SiteUrl.getGalleryDetailUrl(gid, token, 0, allComment=true)` 追加 `?hc=1`，
 `GalleryDetailParser.parseComments` 解析 `#cdiv .c1`，`SiteEngine.getGalleryDetail` 已自动调用。
 
-修复做成**抓取 → 解析 → 落库 → 巡检**的闭环，评论成为和元数据一样可修复、可巡检的本地数据。
+第一版把评论做成了与元数据平行的第二套管线（独立表 `gallery_comment_fetch`、独立调度器
+`CommentRefreshScheduler`、独立开关、独立端点、独立设置页）。第二版按上面第二句需求把它
+**收进元数据管线**，只保留「重抓节奏更快」这一个差异，具体见 §4 与 §6。
 
 ---
 
 ## 1. 数据模型
-
-两张新表（`docs` 里其余表名风格一致，全小写下划线）：
 
 ### 1.1 `gallery_comment`（`GalleryCommentEntity`）
 
@@ -52,25 +53,30 @@
 `keyOf(owner, id)` 把所有者映成 `"owner"`、其余映成 id 字符串，二者不再相撞；同一画像里的两条
 0 号评论仍然只留先到的一条（唯一索引决定的硬约束，不是 bug）。
 
-### 1.2 `gallery_comment_fetch`（`GalleryCommentFetchEntity`）
+### 1.2 水位列 `gallery_info_base.comments_checked_at`
 
-主键 `gid`，`fetched_at` / `failed_at` 两道水位。零评论的画廊没有评论行，只能靠这张表的成功戳
-退出巡检候选——所以它必须独立存在，不能靠 `count(gallery_comment)` 推断。
+第一版为「零评论也要能退出候选」专门建了 `gallery_comment_fetch` 表（gid 主键 + 成功/失败双戳）。
+第二版删掉它：`GalleryInfoBase` 上已有的 `metadata_checked_at` 就是同一形状的东西，评论再挂一张
+平行表等于把「哪些行查过」拆成两处维护。
+
+于是加 `comments_checked_at`（`bigint default 0`，与 `metadata_checked_at` 完全同构）。
+**两个戳分开的理由只有一个：评论和字段的刷新节奏不同**（见 §6），共用一戳会让 7 天节的字段
+巡检被 1 天节的评论拖着跑。除节奏外的所有语义都与字段戳一致——成功打、失败也打（防重试风暴）。
 
 ---
 
 ## 2. 抓取
 
-`CommentFetchService.fetchAndStore(gid, token, allComments = true)`：
+`replace(gid, comments)` 由 `MetadataRepairService.fetchDetailPage` 调用：
 
-1. 空 token / 熔断中直接返回 `null`（零请求）；
+1. 熔断中直接跳过（零请求）；空 token 的行在候选阶段就按 `missingToken` 剔除；
 2. `SiteUrl.getGalleryDetailUrl(gid, token, 0, true)` → `?hc=1`；
 3. `SiteEngine.getGalleryDetail` 内部已调 `GalleryDetailParser.parseComments`；
-4. `replace(gid, comments)` 落库，成功打 `touchSuccess`，异常打 `touchFailure`。
+4. 字段与评论**同一趟**应用（`applyDetail` + `replace`），随后打两个戳。
 
 **详情页取不到（5xx/验证码 → `detail == null`）必须算失败，不能当零评论。** 这是实施中真被测试
-抓出来的：最初写成 `?: emptyList()`，一次 500 就会把已存的整组评论删干净。现在抛异常走
-`touchFailure`，库里的评论原样留着。
+抓出来的：最初写成 `?: emptyList()`，一次 500 就会把已存的整组评论删干净。现在 `detail == null`
+时**不清库**，只打戳后退回本地 DTO。
 
 ### 2.1 `replace` 的 upsert 语义
 
@@ -86,37 +92,60 @@
 
 | 入口 | 触发 | 请求成本 | 备注 |
 | --- | --- | --- | --- |
-| 详情页顺带捕获 | `GalleryService.siteCommentsOf` / gid 直取分支 → `captureFromDetail` | **0**（详情已在手） | 受 `isDue` 节流 |
-| 下载完成 | `DownloadService.runDownload` 成功收尾 → `captureByGid` | 1 次详情页 | 独立单线程 `comment-capture`，吞异常，不拖慢下载 |
-| 巡检 / 手动全量 | `CommentRefreshScheduler` → `refreshBatch` | 1 次/画廊 | 见 §4 |
+| 用户点开下载条目 | `GalleryService.openDownloadDetail` → `GalleryLookupService.fetchDetailFresh` → `syncDownloadFromDetail` | 1 次详情页 | **绕开 10 分钟缓存**，见 §3.1 |
+| 详情页顺带捕获 | `GalleryService.siteCommentsOf`（历史富化 / 站点详情） | **0**（详情已在手） | 只 `replace`，不额外请求 |
+| 下载完成 | `DownloadService.scheduleCommentCapture` | 1 次详情页 | 独立单线程 `comment-capture`，吞异常，不拖慢下载 |
+| 巡检 / 手动全量 | `MetadataRepairScheduler` → `MetadataRepairService` | 1 次/画廊 | 见 §4 |
 
-`captureFromDetail` 只在 `isDue` 为真时落库，避免每次翻页都写一遍。
+### 3.1 点开即同步
+
+用户的明确要求是「点开具体条目就该拿到最新数据」。此前 `getGalleryDetail` 走
+`GalleryLookupService.getDetailCached`，10 分钟内命中缓存就原样返回旧值——点开等于没点。
+
+`openDownloadDetail` 因此改走新的 `fetchDetailFresh(gid, token, allComments = true)`：不读缓存、
+强制打详情页（带 `hc=1` 一次拿全量评论），成功后再 `detailCache.put` 回填供翻页/预览复用。
+熔断或 token 为空时**不打网络**，直接返回本地 DTO（用户仍能看到条目）。
+
+`syncDownloadFromDetail` 的写回是「只补空位」：本地已有的非空字段不被覆盖，空位才填；
+评论是整组替换（上游就是全量）；`changed` 时才 `bump lastModified`，避免每次点开都把整库的
+同步水位推一遍。
 
 ---
 
 ## 4. 巡检
 
-`CommentRefreshScheduler` 照抄元数据巡检的门控形状：开关 → 到期 → 熔断沉默跳过（不推水位）→
-**先写水位再执行**；单线程 executor，批间 `comment.batch-delay-ms`（默认 800ms）串行。
+**没有独立调度器。** `MetadataRepairScheduler` 一条通道同时负责字段与评论，候选查询在一句
+JPQL 里用 `or` 合成：
 
-`refreshBatch` 按 DOWNLOADS 优先、其次 HISTORY 取候选，去重后逐条抓；熔断后立刻整批停下并回
-`cancelled = true`。`runNow` 走 `JobService.submit`（`COMMENT_REFRESH` 单活，重复提交 409），
-用 `retryBefore = Long.MAX_VALUE` —— 手动是全量，不看节流。
+```sql
+( (缺字段) and (metadataCheckedAt 到期 / 窗口命中) )
+or ( commentsCheckedAt = 0 or commentsCheckedAt < :commentsRetryBefore )
+```
+
+批内按「这一批有没有行还缺评论」二选一：有就走详情页（一趟既补字段又补评论），全都只缺字段时
+才用便宜的 gdata 批量（25 条/请求）。一个 gid 的多行（下载库 + 历史库各一行）只发一次请求、
+只 `replace` 一次评论，但每行各写自己的字段与戳。
+
+`commentsRetryBefore = now - commentRefreshDays * 86_400_000`，`commentRefreshDays` 取
+`comment.refresh_days`（默认 7，下限 1，上限 365）。字段侧另有自己的 `retryBefore`（14 天）与
+窗口，两者互不节流——**这是两个戳必须分开的全部原因**。
 
 ---
 
 ## 5. 读写接口
 
-- `GET /comment/list/{gid}`：读库直出；库空先回空列表（前端照常渲染「No comments」）并在后台
-  补抓一次。列表路径不阻塞在网络上。
-- `POST /comment/post`：内存表 + 落库双写（`appendLocal` 取同作者最小负序号递减）；作者取
-  principal，缺省 `anonymous`。
-- `POST /comment/vote`：先按库行改分，行不存在（老客户端/纯内存）再回落内存表。
-- `POST /comment/refresh`（202 + jobId）、`GET /comment/status`（状态卡快照）。
+- `GET /comment/list/{gid}`：读库直出。列表路径不阻塞在网络上，也不再自己触发后台补抓——
+  补抓统一交给巡检。
+- `POST /comment/post`：只落库（`appendLocal` 取同作者最小负序号递减）；作者取 principal，缺省
+  `anonymous`。
+- `POST /comment/vote`：按库行改分；行不存在时回落内存表（兼容老客户端）。
 
-`GalleryService` 侧：download/favorite/history 三种 DTO 全部带 `comments = commentFetchService.list(gid)`，
-`enrichHistoryDetail` 的富化分支走 `siteCommentsOf`（先捕获再重读库，库空用本次响应兜底，再空才用
-调用方旧值）。`toDetailDto` 改签名收 `gid`，评论读库。
+评论不再有 `POST /comment/refresh` 与 `GET /comment/status`：前者由 `POST /metadata/repair`
+取代，后者并入 `GET /metadata/status` 的 `commentRefreshDays` / `commentCandidates` 两个字段。
+
+`GalleryService` 侧：download/favorite/history 三种 DTO 全部带 `comments = galleryCommentService.list(gid)`，
+`enrichHistoryDetail` 的富化分支走 `siteCommentsOf`（先落库再重读，库空用本次响应兜底，再空才用
+调用方旧值）。`toDetailDto` 收 `gid`，评论读库。
 
 ---
 
@@ -124,15 +153,15 @@
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
-| `comment.refresh_enabled` | `false` | 巡检开关（默认关——比 gdata 贵一个数量级） |
-| `comment.refresh_days` | `7` | 间隔，下限 1 天 |
-| `comment.last_scan` | — | 上次自动巡检水位 |
-| `comment.last_result` | — | 上次自动巡检摘要 |
-| `comment.scan-interval-ms` | `60000` | 心跳周期（配置项，非 KV） |
-| `comment.batch-delay-ms` | `800` | 批间间隔（配置项，非 KV） |
+| `comment.refresh_days` | `7` | 评论重抓间隔，下限 1 天、上限 365 |
 
-开关与节奏走既有 `PUT /api/v1/settings` 的 `comment` 段，不另开端点。前端
-`ServerCommentSettings.vue`（开关 / 间隔 1/3/7/30 天 / 到期数 / 上一轮 / 立即刷新），600ms 防抖 PUT。
+第一版的 `comment.refresh_enabled` / `comment.last_scan` / `comment.last_result` 三个键**删除**：
+开关、巡检水位、上一轮摘要都由元数据那一组（`metadata.enabled` / `metadata.last_scan` /
+`metadata.last_result`）承担，评论跟着总开关走。
+
+节奏走既有 `PUT /api/v1/settings` 的 `metadata` 段（`metadata.commentRefreshDays`），不另开端点。
+前端没有独立评论页了：`ServerMetadataSettings.vue` 里多一行「评论重抓窗口」（数字框，1–365 天，
+失焦即 clamp 落库），外加一行「待重抓评论」只读状态。
 
 ---
 
@@ -140,40 +169,46 @@
 
 | 情形 | 处理 |
 | --- | --- |
-| 详情页取不到（5xx/验证码） | 记失败，**不清库** |
+| 详情页取不到（5xx/验证码） | 记失败，**不清库**，照打评论戳 |
 | 上游返回零评论 | 清掉上游评论（真删了），本地留言保留 |
 | 空 uploader 行 | 丢弃（隐藏评论残留） |
 | 重复 comment_id | 只留先到的一条 |
 | 本地留言 | 负序号，整组替换不删 |
 | 无 token / 熔断 | 跳过计数，零请求 |
-| 手动刷新 | 忽略间隔水位，仍受开关与熔断约束 |
+| 手动刷新 | 忽略间隔水位，仍受熔断约束 |
 
 ---
 
 ## 8. 验证
 
-- 后端 `CommentFetchServiceTest`（26 例，MockWebServer 回放 `?hc=1` 真实页面形状）：插入/就地更新
-  （行 id 稳定）/上游消失删除/重复 id 去重/空上游清空/所有者与 0 号不撞键/空 uploader 丢弃、
-  本地留言负序号且存活过整组替换、投票与跨 gid 拒绝、水位进出候选、hc=1 抓取解析、失败留库不动 +
-  失败戳、blocked/空 token 零请求、`refreshBatch` 的 skipped/cancel/熔断提前停、`tokenOf` 三级回落。
-- `CommentControllerTest`（13 例）：post 转发/落库/内存拒绝不落库/匿名回落/空白与超长 400 信封、
-  vote 优先库行与回落、list 有货直出与空库触发后台抓、refresh 202、status 概览。
-- `GalleryServiceTest` 补 `history enrichment uses the cached detail with comments` 等断言。
-- 前端 `vue-tsc --noEmit` 与 vitest 1374 例全绿（`SettingsLayout.spec.ts` 计数 21→22）。
+- `GalleryServiceTest` 补 6 例（点开必走 `fetchDetailFresh` 且从不读缓存、字段与评论回写、
+  只补空位、上游 null 回落本地 DTO 且不写库、熔断与空 token 零请求）。
+- `MetadataRepairServiceTest` 的评论通道 4 例（评论到期改走详情页并断言 `hc=1`、500 不清库但
+  要打戳、戳新鲜时仍走 gdata、同 gid 两行只 `replace` 一次）。
+- `MetadataGapQueryTest` 两例（字段齐但评论戳过期仍入选、无 token 行不计入评论缺口），
+  走真实 SQLite 验 JPQL 条件本身。
+- `CommentControllerTest` 重写为 11 例，`refresh`/`status` 两例删除。
+- 前端 `vue-tsc --noEmit` 与 vitest 1376 例全绿（`SettingsLayout.spec.ts` 侧栏计数 22→21，
+  `ServerMetadataSettings.spec.ts` 补评论窗口落库与 clamp 两例）。
+- 后端全量：本次涉及的所有用例通过（`GalleryServiceTest` 52、`MetadataRepairServiceTest` 22、
+  `CommentControllerTest` 11、`MetadataControllerTest` 10、`MetadataGapQueryTest` 8）。
+  全量里剩下的失败项见 §8.1。
 
 ### 8.1 平台范围
 
-**只以 Linux 为目标。** 新增代码无平台判断，与平台有关的只有 `bigint default 0` 列类型。
-本机 Windows 全量 1618 例中 39 例失败，全部落在既有的 `DownloadDirs` / `StorageProfile` /
-目录快照 / `IntegrityController` 并发用例（与 2026-12-06 元数据那轮同源、同因），与本次改动无交集。
+**服务器端只以 Linux 为目标，不再在 Windows 上跑服务器端测试**（m03630）。新增代码无平台判断，
+与平台有关的只有 `bigint default 0` 列类型。本机 Windows 上最后一次全量仍有 39 例失败，全部落在
+既有的 `DownloadDirs` / `StorageProfile` / 目录快照 / `IntegrityController` 并发用例，与本次改动
+无交集。
 
 ---
 
 ## 9. 风险与已知边界
 
-- **请求成本**：评论要逐条打详情页，比 gdata（25 条/请求）贵一个数量级，因此默认关闭、下限 1 天。
+- **请求成本**：评论要逐条打详情页，比 gdata（25 条/请求）贵一个数量级——这是它默认 7 天、
+  下限 1 天的原因，也是它必须跟字段巡检共批（同 gid 只发一次）的原因。
+- **点开会变慢**：`fetchDetailFresh` 是同步打上游，慢网下详情页要等一个 RTT；换来的是数据新鲜。
 - **拿不到全部历史评论**：`?hc=1` 只展开当页已显示的评论；上游另有分页，本轮不翻。
-- **`/list` 首次为空**：先回空再后台补，第二次打开才有内容（有意为之，换列表路径不阻塞）。
 - **不发评论到上游**：`POST /post` 只落本地，向站点发帖需要 API key，本轮不做。
 - **投票是本地分**：改的是库里的 `score`，上游不认。
 - **本地留言与上游评论同表**：靠负 id 区分；若将来要区分来源，需要再加一列 `origin`。

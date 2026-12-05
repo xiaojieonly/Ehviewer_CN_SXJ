@@ -40,9 +40,8 @@ class GalleryService(
     private val historyService: HistoryService,
     // 元数据补全（2026-12-06）：详情回写时同步 gallery_tags。
     private val galleryTagService: GalleryTagService,
-    // 评论落库（2026-12-06）：详情路径改读库，上游详情到手时顺手捕获一次。
-    private val commentFetchService: CommentFetchService,
-    private val commentCaptureService: CommentCaptureService,
+    // 评论落库（2026-12-06）：详情路径改读库。
+    private val galleryCommentService: GalleryCommentService,
     // v4（WP2）：快搜直写路径与 sync 合并共用服务器打戳时钟。可空缺省仅为既有直构
     // 测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
@@ -411,7 +410,11 @@ class GalleryService(
 
     /**
      * Gallery detail, resolved in order:
-     *  1. local download row (complete local source incl. pages — zero upstream),
+     *  1. local download row (complete local source incl. pages — the response
+     *     never waits on the network, and the row is **synchronised back from the
+     *     site in the same call** when EH is reachable: metadata gaps are filled,
+     *     site comments are replaced. Both are 「只补缺」, so a repeat open is a
+     *     no-op),
      *  2. local history row (local DTO built immediately; site-detail enrichment
      *     is attempted only while EH is reachable, otherwise skipped entirely),
      *  3. on-site fetch when the gid is not local and a [token] is supplied
@@ -429,7 +432,7 @@ class GalleryService(
         //    firstOrNull 与原 findByGid 等价）——下同，history/favorite 分支。
         val download = downloadRepository.findAllByGid(gid).firstOrNull()?.takeUnless { it.deleted }
         if (download != null) {
-            return downloadDetailDto(download)
+            return openDownloadDetail(gid, download)
         }
 
         // 2. 历史行：本地 dto 立即构造；仅站点可达时尝试上游补强（评论等真实字段）。
@@ -449,8 +452,6 @@ class GalleryService(
                 return null
             }
             addToHistory(gid, token, detail.title, 0)
-            // 评论顺手落库；toDetailDto 的评论改读库（见 siteCommentsOf）。
-            commentCaptureService.captureFromDetail(gid, token, detail.comments?.comments?.toList())
             return detail.toDetailDto(gid)
         }
 
@@ -494,8 +495,106 @@ class GalleryService(
             tags = emptyList(),
             imageUrl = favorite.thumb,
             readProgress = readProgressOf(favorite.gid),
-            comments = commentFetchService.list(favorite.gid),
+            comments = galleryCommentService.list(favorite.gid),
         )
+    }
+
+    /**
+     * 打开下载条目详情：**先给本地 DTO，再在同一调用里向站点同步**（2026-12-06
+     * 用户裁决：点开具体条目就当触发一次同步）。
+     *
+     * 同步内容 = 元数据缺口 + 该 gid 的站点评论，走同一个详情页（`?hc=1`）。
+     * 先返回本地内容是为了让阅读器/详情不必等网络：EH 熔断、token 失效、解析
+     * 失败都只是「这轮没同步到」，本地 DTO 照常可开。同步结果当场重投影到返回
+     * 的 DTO 上，用户第一次打开就能看到补全后的字段与评论，不用刷新。
+     *
+     * 只补缺：已有值不覆盖（标题尤其——本地常是原文日文/中文，站点给的是罗马字）。
+     */
+    private fun openDownloadDetail(
+        gid: Long,
+        download: com.hippo.anotherviewer.web.entity.DownloadInfoEntity,
+    ): GalleryDetailDto {
+        if (availability.isBlocked() || download.token.isBlank()) return downloadDetailDto(download)
+        return try {
+            // 用户点开条目就是要最新的：绕开 10 分钟缓存直取详情页（拿全量评论）。
+            val detail = galleryLookupService.fetchDetailFresh(gid, download.token)
+                ?: return downloadDetailDto(download)
+            val (entity, changed) = syncDownloadFromDetail(download, detail)
+            // 重投影：库已更新，返回的 DTO 直接反映新值（免一次刷新）。
+            downloadDetailDto(if (changed) entity else download)
+        } catch (e: Exception) {
+            logger.warn("Download detail sync failed for gid={}: {}", gid, e.message)
+            downloadDetailDto(download)
+        }
+    }
+
+    /**
+     * 把详情页结果回写到下载行：字段只补空位、评论整组替换、两个节流戳都打上。
+     *
+     * 为什么不复用 MetadataRepairService：那条通道是批量巡检（键集游标、批间
+     * sleep、dry-run），单条打开时它是杀鸡用牛刀；规则本身很短，这里就地写。
+     */
+    @Suppress("LongMethod")
+    private fun syncDownloadFromDetail(
+        download: com.hippo.anotherviewer.web.entity.DownloadInfoEntity,
+        detail: GalleryDetail,
+    ): Pair<com.hippo.anotherviewer.web.entity.DownloadInfoEntity, Boolean> {
+        var changed = false
+        val tags = detail.simpleTags?.toList().orEmpty()
+        val realTitle = detail.title?.takeIf { !PrivacyMaskFilter.isMaskedTitle(it) }
+        if ((download.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(download.title)) &&
+            realTitle != null && realTitle != download.title
+        ) {
+            download.title = realTitle
+            changed = true
+        }
+        if (download.titleJpn.isNullOrBlank() && !detail.titleJpn.isNullOrBlank()) {
+            download.titleJpn = detail.titleJpn
+            changed = true
+        }
+        if (download.thumb.isNullOrBlank() && !detail.thumb.isNullOrBlank()) {
+            download.thumb = detail.thumb
+            changed = true
+        }
+        if (download.posted.isNullOrBlank() && !detail.posted.isNullOrBlank()) {
+            download.posted = detail.posted
+            changed = true
+        }
+        if (download.uploader.isNullOrBlank() && !detail.uploader.isNullOrBlank()) {
+            download.uploader = detail.uploader
+            changed = true
+        }
+        if (download.rating == 0f && detail.rating != 0f) {
+            download.rating = detail.rating
+            changed = true
+        }
+        if (download.category == 0 && detail.category != 0) {
+            download.category = detail.category
+            changed = true
+        }
+        if (download.pages <= 0 && detail.pages > 0) {
+            download.pages = detail.pages
+            changed = true
+        }
+        if (download.simpleTags.isNullOrBlank() && tags.isNotEmpty()) {
+            download.simpleTags = tags.joinToString(",")
+            download.simpleLanguage?.let { } ?: run {
+                tags.firstOrNull { it.startsWith("language:", true) }
+                    ?.substringAfter(':')?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { download.simpleLanguage = it }
+            }
+            changed = true
+        }
+        // 评论是元数据的一部分：抓到就整组替换（detail.comments 为 null 表示页面
+        // 没有评论区，此时不动库）。
+        detail.comments?.comments?.toList()?.let { galleryCommentService.replace(download.gid, it) }
+        if (tags.isNotEmpty()) galleryTagService.replaceTags(download.gid, tags)
+
+        val now = stamp()
+        download.metadataCheckedAt = now
+        download.commentsCheckedAt = now
+        if (changed) download.lastModified = now
+        return downloadRepository.save(download) to changed
     }
 
     /**
@@ -528,7 +627,7 @@ class GalleryService(
             imageUrl = download.thumb,
             readProgress = readProgressOf(download.gid),
             // 下载行此前完全不带评论（详情只从本地行拼），改为读库里抓到的评论。
-            comments = commentFetchService.list(download.gid),
+            comments = galleryCommentService.list(download.gid),
         )
     }
 
@@ -590,7 +689,7 @@ class GalleryService(
             readProgress = history.page,
             // 评论改读库：上游不可达时也有（此前这里是空的，只有下面的在线
             // 补强分支才可能带评论，DOWN 时整段消失）。
-            comments = commentFetchService.list(history.gid),
+            comments = galleryCommentService.list(history.gid),
         )
         if (availability.isBlocked()) {
             logger.debug("Site detail enrichment skipped for gid={}: EH unavailable", gid)
@@ -610,7 +709,7 @@ class GalleryService(
                 simpleTags = dto.simpleTags.ifEmpty { detail.simpleTags?.toList() ?: emptyList() },
                 pages = if (dto.pages > 0) dto.pages else detail.pages,
                 imageUrl = dto.imageUrl ?: detail.thumb,
-                comments = siteCommentsOf(history.gid, history.token, detail, dto.comments),
+                comments = siteCommentsOf(history.gid, detail, dto.comments),
             )
             // 元数据补全（2026-12-06）：补强此前只作用于本次响应（内存 dto），
             // 库里照旧缺，下次打开再从零拉一遍。这里把**真正补到的缺口**写回去，
@@ -624,22 +723,20 @@ class GalleryService(
     }
 
     /**
-     * 评论合并：上游详情带回的评论顺手落库（主动捕获），响应仍以**库**为准。
+     * 评论合并：上游详情带回的评论就地落库，响应仍以**库**为准。
      *
-     * 为什么不直接用 detail.comments：那一屏是分页的第一屏（`hc=1` 才拿全），
-     * 而且下一次请求就没了；库里才是可持续的。落库后重读一次库，保证响应与
-     * 后续打开一致（同样的顺序、同样的全量）。
+     * 为什么不直接用 detail.comments：那一屏只是本次响应；库里才是可持续的
+     * （下次打开、EH 断线都还有）。落库后重读一次库，保证本次响应与后续打开一致。
      */
     private fun siteCommentsOf(
         gid: Long,
-        token: String?,
         detail: GalleryDetail,
         fallback: List<CommentItem>,
     ): List<CommentItem> {
-        commentCaptureService.captureFromDetail(gid, token, detail.comments?.comments?.toList())
+        detail.comments?.comments?.toList()?.let { galleryCommentService.replace(gid, it) }
         // 库里没有就用本次响应里的评论兜底，再没有才用调用方给的旧值——
         // 落库是尽力而为，展示不能因为落库没成而变空。
-        return commentFetchService.list(gid).ifEmpty {
+        return galleryCommentService.list(gid).ifEmpty {
             fallback.ifEmpty { detail.comments?.comments?.toList().orEmpty().map { it.toCommentItem() } }
         }
     }
@@ -909,8 +1006,8 @@ class GalleryService(
             (0 until group.size()).map { i -> TagDto(group.groupName, group.getTagAt(i)) }
         },
         imageUrl = thumb,
-        // 评论读库（调用方已在前面 captureFromDetail 落过）；库仍空才用本屏兜底。
-        comments = commentFetchService.list(gid)
+        // 评论读库（调用方已在前面 replace 落过）；库仍空才用本屏兜底。
+        comments = galleryCommentService.list(gid)
             .ifEmpty { comments?.comments?.toList().orEmpty().map { it.toCommentItem() } }
     )
 

@@ -10,6 +10,9 @@
 
   dry-run 与真实巡检共用同一套 worker——预览看到的就是「跑全量会改多少」的
   同口径量级，不是另写一套估算逻辑。
+
+  **评论并在这页**（2026-12-06）：评论是元数据的一部分，同一次详情页就能拿全，
+  不走第二套排程。页面里只有它的重抓窗口（commentRefreshDays）与到期量。
 -->
 <template>
   <div class="metadata-settings">
@@ -63,6 +66,22 @@
               @change="commitLookback"
             />
           </PrefRow>
+          <PrefRow
+            icon="comment-dark"
+            title="评论重抓窗口"
+            summary="评论也是元数据，搭这趟巡检一起抓；它要逐条打详情页，所以间隔单独更稀"
+          >
+            <input
+              v-model.number="commentDraft"
+              type="number"
+              min="1"
+              max="365"
+              step="1"
+              class="metadata-settings__number"
+              aria-label="评论重抓窗口（天）"
+              @change="commitCommentWindow"
+            />
+          </PrefRow>
         </PrefCard>
       </section>
 
@@ -73,6 +92,11 @@
           <PrefRow icon="magnify-dark" title="待补条目" summary="按回看窗口统计的候选行数（下载库 / 历史库）">
             <span class="metadata-settings__value" aria-label="待补条目">
               {{ status ? status.downloadCandidates : '—' }} / {{ status ? status.historyCandidates : '—' }}
+            </span>
+          </PrefRow>
+          <PrefRow icon="comment-dark" title="待重抓评论" summary="评论窗口到期的条目数——它们会改走详情页，是最贵的部分">
+            <span class="metadata-settings__value" aria-label="待重抓评论">
+              {{ status ? status.commentCandidates : '—' }}
             </span>
           </PrefRow>
           <PrefRow icon="magnify-dark" title="上一轮" summary="最近一次巡检的时间与结果">
@@ -137,6 +161,7 @@
       <p class="metadata-settings__note">
         巡检只补空位：译名为空、上传者为空、页数为 0、标签为空或被判断为与标题重复时才写入；
         打码标题（#gid）会被真实标题替换。缺 token 的行无法请求 API，计入 skipped。
+        评论按自己的窗口到期；到期行改走详情页（hc=1），一趟把字段和评论都拿全。
       </p>
     </div>
 
@@ -170,6 +195,10 @@ const INTERVAL_OPTIONS = [
   { value: String(30 * 24 * 60), label: '30 天' },
 ]
 
+/** 评论重抓窗口：以天为单位（下限 1），比字段巡检稀一档。 */
+const COMMENT_MIN_DAYS = 1
+const COMMENT_MAX_DAYS = 365
+
 const SCOPE: MetadataScope = 'all'
 
 /* --------------------------------- state --------------------------------- */
@@ -178,8 +207,10 @@ const settings = reactive<Required<MetadataSettingsUpdate>>({
   enabled: false,
   intervalMinutes: 7 * 24 * 60,
   lookbackDays: 7,
+  commentRefreshDays: 7,
 })
 const lookbackDraft = ref(7)
+const commentDraft = ref(7)
 const status = ref<Awaited<ReturnType<typeof metadataApi.getStatus>> | null>(null)
 
 const previewing = ref(false)
@@ -202,6 +233,7 @@ function persist(): void {
       enabled: settings.enabled,
       intervalMinutes: settings.intervalMinutes,
       lookbackDays: settings.lookbackDays,
+      commentRefreshDays: settings.commentRefreshDays,
     },
   }
   if (saveTimer) window.clearTimeout(saveTimer)
@@ -258,6 +290,16 @@ function commitLookback(): void {
   const parsed = Math.min(365, Math.max(0, Math.floor(lookbackDraft.value || 0)))
   lookbackDraft.value = parsed
   settings.lookbackDays = parsed
+  persist()
+}
+
+function commitCommentWindow(): void {
+  const parsed = Math.min(
+    COMMENT_MAX_DAYS,
+    Math.max(COMMENT_MIN_DAYS, Math.floor(commentDraft.value || COMMENT_MIN_DAYS)),
+  )
+  commentDraft.value = parsed
+  settings.commentRefreshDays = parsed
   persist()
 }
 
@@ -363,6 +405,8 @@ async function loadSettings(): Promise<void> {
       settings.intervalMinutes = loaded.metadata.intervalMinutes
       settings.lookbackDays = loaded.metadata.lookbackDays
       lookbackDraft.value = loaded.metadata.lookbackDays
+      settings.commentRefreshDays = loaded.metadata.commentRefreshDays
+      commentDraft.value = loaded.metadata.commentRefreshDays
     }
   } catch (error) {
     console.error('[ServerMetadataSettings] failed to load settings', error)

@@ -1440,10 +1440,11 @@ paths:
       description: |
         Reads the comments captured from the upstream detail page (`?hc=1`) out of
         the local `gallery_comment` table, so the list survives the upstream being
-        blocked or slow. When nothing is stored yet the call still answers 200 with
-        an empty list and kicks off a background capture — the caller is never made
-        to wait on the network. That capture is throttled by the per-gallery
-        watermark (`comment.repair_retry_days`), so repeated opens do not re-fetch.
+        blocked or slow. Purely a local read — the caller is never made to wait on
+        the network. Refreshing is the metadata patrol's job (see
+        POST /metadata/repair) and is throttled per row by `comments_checked_at`,
+        while opening a downloaded gallery through its detail endpoint re-reads the
+        page immediately.
 
         Local comments posted through POST /post live in the same table but carry a
         negative `commentId`; a full upstream replace never deletes them.
@@ -1470,11 +1471,11 @@ paths:
       operationId: postComment
       summary: Post a local comment on a gallery
       description: |
-        Writes to both the legacy in-memory board and the `gallery_comment` table,
-        so the comment survives a restart and shows up in GET /list/{gid}. The
-        author is taken from the authenticated principal, falling back to
-        `anonymous`. Sending to the upstream site itself needs an API key and is
-        out of scope here.
+        Writes the `gallery_comment` table (and the legacy in-memory board), so the
+        comment survives a restart and shows up in GET /list/{gid}. The author is
+        taken from the authenticated principal, falling back to `anonymous`.
+        Sending to the upstream site itself needs an API key and is out of scope
+        here.
       requestBody:
         required: true
         content:
@@ -1512,55 +1513,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
-
-  /api/v1/comment/refresh:
-    post:
-      tags: [Comment]
-      operationId: refreshComments
-      summary: Submit a full comment refresh job (202, or 409 while one is running)
-      description: |
-        Enqueues a COMMENT_REFRESH job that walks every due gallery (downloads
-        first, then history) and re-reads its comment page. The manual run ignores
-        the refresh interval watermark — use it after importing a library. It does
-        respect the automation switch and the EH availability breaker.
-
-        COMMENT_REFRESH is single-flight: a second submit while one runs is
-        rejected with 409.
-      responses:
-        '202':
-          description: Job accepted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JobSubmitResponse'
-        '401':
-          description: Invalid or missing API token
-        '409':
-          description: 'A comment refresh job is already running (code=COMMENT_REFRESH_RUNNING)'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiErrorEnvelope'
-
-  /api/v1/comment/status:
-    get:
-      tags: [Comment]
-      operationId: getCommentStatus
-      summary: Comment patrol state and due candidate count
-      description: |
-        Read-only snapshot backing the "comment capture" settings card: the
-        automation switch, the refresh interval, the last scan watermark/result and
-        how many galleries are currently due. `lastScan`/`lastResult` stay empty
-        until the first run.
-      responses:
-        '200':
-          description: Current patrol state
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CommentStatus'
-        '401':
-          description: Invalid or missing API token
 
   # ============================================================
   # Settings
@@ -5085,12 +5037,18 @@ components:
 
     CommentStatus:
       type: object
-      description: GET /api/v1/comment/status (patrol card snapshot)
+      deprecated: true
+      description: |
+        Shape of the removed GET /api/v1/comment/status. Comments have no patrol
+        of their own any more — the two counters moved into MetadataStatus as
+        `commentRefreshDays` / `commentCandidates`; `enabled`, `lastScan` and
+        `lastResult` are the metadata patrol's. Kept here so old clients can still
+        be read against it.
       required: [enabled, refreshDays, due]
       properties:
         enabled:
           type: boolean
-          description: Automated refresh switch (comment.refresh_enabled), default false
+          description: Automated refresh switch (metadata.enabled), default false
         refreshDays:
           type: integer
           description: Effective refresh interval in days, floored at 1 (comment.refresh_days, default 7)
@@ -5148,16 +5106,63 @@ components:
           $ref: '#/components/schemas/ProcessingSettings'
         proxy:
           $ref: '#/components/schemas/ProxySettings'
-        comment:
-          $ref: '#/components/schemas/CommentSettings'
+        metadata:
+          $ref: '#/components/schemas/MetadataSettings'
 
-    CommentSettings:
+    MetadataSettingsUpdate:
       type: object
-      description: Comment capture automation (docs/plan-2026-12-06-comment-capture.md)
+      description: |
+        PUT /settings metadata section — nullable fields are applied only when
+        present. Comments have no switch of their own (they ride `enabled`); only
+        their interval is separate, because each refresh costs a whole detail page
+        per gallery.
       properties:
         enabled:
           type: boolean
-          description: Automated refresh switch (comment.refresh_enabled), default false
+        intervalMinutes:
+          type: integer
+          minimum: 360
+          maximum: 525600
+        lookbackDays:
+          type: integer
+          minimum: 0
+          maximum: 365
+        commentRefreshDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+          description: Floored at 1 day — comments hit a detail page each, an order of magnitude dearer than gdata
+
+    MetadataSettings:
+      type: object
+      description: |
+        GET /settings metadata section (patrol switch and pacing). The comment
+        interval is the only comment-specific knob left.
+      properties:
+        enabled:
+          type: boolean
+          description: Automated patrol switch (metadata.repair_enabled), default false
+        intervalMinutes:
+          type: integer
+          description: Patrol interval, floored at 360 (metadata.repair_interval_minutes), default 10080
+        lookbackDays:
+          type: integer
+          description: Candidate window in days (metadata.repair_lookback_days), default 7
+        commentRefreshDays:
+          type: integer
+          description: Comment re-capture interval, floored at 1 (comment.refresh_days), default 7
+
+    CommentSettings:
+      type: object
+      deprecated: true
+      description: |
+        Kept only as the shape of the removed PUT/GET /settings `comment` section.
+        The comment interval now rides in the `metadata` section as
+        `commentRefreshDays`, and comments have no switch of their own.
+      properties:
+        enabled:
+          type: boolean
+          description: Was comment.refresh_enabled; now metadata.enabled
         refreshDays:
           type: integer
           minimum: 1
@@ -5209,12 +5214,16 @@ components:
           $ref: '#/components/schemas/ProcessingSettings'
         proxy:
           $ref: '#/components/schemas/ProxySettings'
-        comment:
-          $ref: '#/components/schemas/CommentSettingsUpdate'
+        metadata:
+          $ref: '#/components/schemas/MetadataSettingsUpdate'
 
     CommentSettingsUpdate:
       type: object
-      description: PUT /settings comment section — nullable fields are applied only when present
+      deprecated: true
+      description: |
+        Kept only as the shape of the removed PUT /settings `comment` section — the
+        interval is now `metadata.commentRefreshDays`, nullable fields are applied
+        only when present.
       properties:
         enabled:
           type: boolean
@@ -5701,11 +5710,12 @@ components:
     # ----------------------------------------------------------
     JobType:
       type: string
-      enum: [IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY, SUBSCRIPTION_REFRESH, LLM_TRIAGE, METADATA_REPAIR, COMMENT_REFRESH]
+      enum: [IMPORT, EXPORT, RESTORE, CACHE_CLEAR, REVERIFY, SUBSCRIPTION_REFRESH, LLM_TRIAGE, METADATA_REPAIR]
       description: |
         Background job type (A2); REVERIFY added by the download file integrity
-        feature (C1), SUBSCRIPTION_REFRESH/LLM_TRIAGE by autoharvest,
-        METADATA_REPAIR by the metadata patrol, COMMENT_REFRESH by comment capture.
+        feature (C1), SUBSCRIPTION_REFRESH/LLM_TRIAGE by autoharvest, METADATA_REPAIR
+        by the metadata patrol. Comments ride METADATA_REPAIR on their own
+        watermark — there is no COMMENT_REFRESH job type.
 
     JobState:
       type: string
@@ -7740,7 +7750,7 @@ components:
     MetadataStatus:
       type: object
       description: GET /api/v1/metadata/status (patrol card snapshot)
-      required: [enabled, intervalMinutes, lookbackDays, running, downloadCandidates, historyCandidates]
+      required: [enabled, intervalMinutes, lookbackDays, running, downloadCandidates, historyCandidates, commentRefreshDays, commentCandidates]
       properties:
         enabled:
           type: boolean
@@ -7768,6 +7778,18 @@ components:
         historyCandidates:
           type: integer
           description: Live history rows still missing at least one metadata field
+        commentRefreshDays:
+          type: integer
+          description: |
+            Effective comment re-capture interval, floored at 1
+            (comment.refresh_days, default 7). Comments are metadata and share this
+            patrol; only the interval is separate, because a comment refresh costs a
+            whole detail page per gallery.
+        commentCandidates:
+          type: integer
+          description: |
+            Live rows whose comment watermark is due (or never set) and that still
+            carry a token. Refreshing a row's comments also fills its own fields.
 
     MetadataRepairRequest:
       type: object

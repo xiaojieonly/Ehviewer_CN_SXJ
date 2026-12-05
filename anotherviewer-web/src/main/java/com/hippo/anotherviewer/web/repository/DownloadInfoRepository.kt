@@ -129,41 +129,64 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
         """
         select d from DownloadInfoEntity d
         where d.deleted = false
-          and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
-               or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
           and d.id > :afterId
-          and ( d.titleJpn is null or d.titleJpn = ''
-             or d.title is null or d.title = ''
-             or d.uploader is null or d.uploader = ''
-             or d.category = 0
-             or d.pages <= 0
-             or d.simpleTags is null or d.simpleTags = ''
-             or d.titleJpn = d.title )
+          and (
+            ( ( d.titleJpn is null or d.titleJpn = ''
+                or d.title is null or d.title = ''
+                or d.uploader is null or d.uploader = ''
+                or d.category = 0
+                or d.pages <= 0
+                or d.simpleTags is null or d.simpleTags = ''
+                or d.titleJpn = d.title )
+              and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
+                   or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
+            )
+            or (d.commentsCheckedAt = 0 or d.commentsCheckedAt < :commentsRetryBefore)
+          )
         order by d.id
         """
     )
     fun findMetadataGapsAfter(
         @Param("since") since: Long,
         @Param("retryBefore") retryBefore: Long,
+        @Param("commentsRetryBefore") commentsRetryBefore: Long,
         @Param("afterId") afterId: Long,
         pageable: Pageable,
     ): Page<DownloadInfoEntity>
+
+    /** 待补评论的行数（状态卡展示：评论是请求成本的大头，单独给一个数）。 */
+    @Query(
+        """
+        select count(d) from DownloadInfoEntity d
+        where d.deleted = false and d.token <> ''
+          and (d.commentsCheckedAt = 0 or d.commentsCheckedAt < :commentsRetryBefore)
+        """
+    )
+    fun countCommentGaps(@Param("commentsRetryBefore") commentsRetryBefore: Long): Long
 
     /** 候选量（状态卡展示；条件与 [findMetadataGapsAfter] 保持一致）。 */
     @Query(
         """
         select count(d) from DownloadInfoEntity d
         where d.deleted = false
-          and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
-               or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
-          and ( d.titleJpn is null or d.titleJpn = ''
-             or d.title is null or d.title = ''
-             or d.uploader is null or d.uploader = ''
-             or d.category = 0
-             or d.pages <= 0
-             or d.simpleTags is null or d.simpleTags = ''
-             or d.titleJpn = d.title )
+          and (
+            ( ( d.titleJpn is null or d.titleJpn = ''
+                or d.title is null or d.title = ''
+                or d.uploader is null or d.uploader = ''
+                or d.category = 0
+                or d.pages <= 0
+                or d.simpleTags is null or d.simpleTags = ''
+                or d.titleJpn = d.title )
+              and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
+                   or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
+            )
+            or (d.commentsCheckedAt = 0 or d.commentsCheckedAt < :commentsRetryBefore)
+          )
         """
     )
-    fun countMetadataGaps(@Param("since") since: Long, @Param("retryBefore") retryBefore: Long): Long
+    fun countMetadataGaps(
+        @Param("since") since: Long,
+        @Param("retryBefore") retryBefore: Long,
+        @Param("commentsRetryBefore") commentsRetryBefore: Long,
+    ): Long
 }

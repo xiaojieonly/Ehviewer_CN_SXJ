@@ -57,9 +57,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
-            mock(CommentFetchService::class.java),
-            mock(CommentCaptureService::class.java),
-        )
+            mock(GalleryCommentService::class.java),
+            )
     }
 
     /** All-default shortcut so each case only spells the param under test. */
@@ -349,9 +348,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
-            mock(CommentFetchService::class.java),
-            mock(CommentCaptureService::class.java),
-        )
+            mock(GalleryCommentService::class.java),
+            )
 
         mockStatic(SiteEngine::class.java).use { engine ->
             val response = service.searchGallery(null, null, 0, 20)
@@ -398,9 +396,8 @@ class GallerySearchUrlTest {
             mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
             mock(HistoryService::class.java),
             GalleryTagService(mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java)),
-            mock(CommentFetchService::class.java),
-            mock(CommentCaptureService::class.java),
-        )
+            mock(GalleryCommentService::class.java),
+            )
 
         mockStatic(SiteEngine::class.java).use { engine ->
             engine.`when`<GalleryListParser.Result> {

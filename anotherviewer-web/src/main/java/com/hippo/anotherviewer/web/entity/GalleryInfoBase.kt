@@ -79,4 +79,14 @@ abstract class GalleryInfoBase {
      */
     @Column(nullable = false, columnDefinition = "bigint default 0")
     var metadataCheckedAt: Long = 0
+
+    /**
+     * 评论最后抓取时间（毫秒）。0 = 从未抓过。
+     *
+     * 评论是元数据的一部分（同一趟详情页就能一起拿全），但刷新节奏比字段快
+     * （字段几乎不变，评论会来新的），所以单独一个水位而不是复用
+     * [metadataCheckedAt]：两者都在、互不节流对方。
+     */
+    @Column(nullable = false, columnDefinition = "bigint default 0")
+    var commentsCheckedAt: Long = 0
 }

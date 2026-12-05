@@ -1,5 +1,6 @@
 package com.hippo.anotherviewer.web.service
 
+import com.hippo.anotherviewer.client.SiteEngine
 import com.hippo.anotherviewer.client.SiteRequestBuilder
 import com.hippo.anotherviewer.client.SiteUrl
 import com.hippo.anotherviewer.web.config.PrivacyMaskFilter
@@ -90,8 +91,8 @@ class DownloadService(
     // 写入口）。默认 null 仅为既有直构测试的源兼容保留——null 时跳过标签落库，
     // 其余字段回填不受影响；Spring 装配按类型注入。
     private val galleryTagService: GalleryTagService? = null,
-    // 评论捕获（2026-12-06）：下载完成异步抓一次，可空以便既有测试构造。
-    private val commentCaptureService: CommentCaptureService? = null,
+    // 评论落库（2026-12-06）：下载完成异步抓一次，可空以便既有测试构造。
+    private val galleryCommentService: GalleryCommentService? = null,
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(DownloadService::class.java)
 
@@ -970,10 +971,11 @@ class DownloadService(
                 it.error = null
             }
             publishProgress(task, 3, completed, totalPages)
-            // 评论捕获（2026-12-06）：刚下载完的作品此前一条评论都不会有，详情页
-            // 永远空着。这里异步抓一次（独立线程，绝不拖慢收尾）。
-            metaRow?.let { commentCaptureService?.captureByGid(task.gid, it.token) }
-                ?: commentCaptureService?.captureByGid(task.gid, task.token)
+            // 评论随下载完成抓一次（2026-12-06）：刚下载完的作品此前一条评论都不会
+            // 有，详情页永远空着。评论是元数据的一部分，但下载路径手里没有详情页，
+            // 只能自己补一次——异步独立线程，绝不拖慢收尾。失败无害，巡检会再接住。
+            val token = metaRow?.token?.takeIf { it.isNotBlank() } ?: task.token
+            scheduleCommentCapture(task.gid, token)
         } else {
             progressPersister.flush(task.id)
             updateEntity(task.id) {
@@ -982,6 +984,34 @@ class DownloadService(
                 it.error = "Download incomplete: $completed of $totalPages pages completed"
             }
             publishProgress(task, 4, completed, totalPages)
+        }
+    }
+
+    /**
+     * 下载完成后补一次评论（后台线程，吞异常）。
+     *
+     * 为什么下载路径要单独补：巡检查的是「打开过/到期的行」，刚下载完的作品既没
+     * 被打开过、也不在旧水位里，只等巡检第一次打开详情会是空的。走 `?hc=1` 详情页
+     * （评论全量）与巡检详情通道同源。
+     */
+    private fun scheduleCommentCapture(gid: Long, token: String?) {
+        val svc = galleryCommentService ?: return
+        if (token.isNullOrBlank()) return
+        try {
+            COMMENT_EXECUTOR.execute {
+                try {
+                    val detail = SiteEngine.getGalleryDetail(
+                        null,
+                        okHttpClient,
+                        SiteUrl.getGalleryDetailUrl(gid, token, 0, true),
+                    )
+                    detail.comments?.comments?.toList()?.let { svc.replace(gid, it) }
+                } catch (e: Exception) {
+                    logger.debug("comment capture failed gid={}: {}", gid, e.message)
+                }
+            }
+        } catch (e: Exception) {
+            logger.debug("comment capture submit failed gid={}: {}", gid, e.message)
         }
     }
 
@@ -1559,6 +1589,11 @@ class DownloadService(
     private companion object {
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000
+
+        /** 评论补抓单线程：串行，不与下载/巡检抢连接。 */
+        private val COMMENT_EXECUTOR: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "download-comment-capture").apply { isDaemon = true }
+        }
 
         /** 页文件基线 origin：服务端自己下载（文件完整性 Wave 2 S3）。 */
         private const val ORIGIN_DOWNLOADER = "downloader"

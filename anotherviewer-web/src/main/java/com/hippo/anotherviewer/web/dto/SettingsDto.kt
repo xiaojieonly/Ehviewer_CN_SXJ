@@ -14,7 +14,6 @@ data class SettingsResponse(
     val proxy: ProxySettings,
     val llm: LlmSettings = LlmSettings(),
     val metadata: MetadataSettings = MetadataSettings(),
-    val comment: CommentSettings = CommentSettings(),
 )
 
 data class DownloadSettings(
@@ -55,23 +54,13 @@ data class SettingsUpdateRequest(
     @field:Valid val proxy: ProxySettingsUpdate? = null,
     @field:Valid val llm: LlmSettingsUpdate? = null,
     @field:Valid val metadata: MetadataSettingsUpdate? = null,
-    @field:Valid val comment: CommentSettingsUpdate? = null,
 )
 
-/** PUT /settings comment section — 评论抓取开关与节奏。 */
-data class CommentSettingsUpdate(
-    val enabled: Boolean? = null,
-    // 下限 1 天：评论要逐条打详情页（hc=1），比 gdata 贵一个数量级。
-    @field:Min(1, message = "refreshDays must be at least 1")
-    @field:Max(365, message = "refreshDays must be at most 365")
-    val refreshDays: Int? = null,
-)
+/** PUT /settings metadata section — deprecated alias，仅文档/老客户端兼容用。 */
+typealias CommentSettingsUpdate = MetadataSettingsUpdate
 
-/** GET /settings comment section（评论抓取开关与节奏）。 */
-data class CommentSettings(
-    val enabled: Boolean = false,
-    val refreshDays: Int = 7,
-)
+/** GET /settings metadata section — deprecated alias，仅文档/老客户端兼容用。 */
+typealias CommentSettings = MetadataSettings
 
 /** PUT /settings metadata section — nullable fields are applied only when present. */
 data class MetadataSettingsUpdate(
@@ -83,13 +72,24 @@ data class MetadataSettingsUpdate(
     @field:Min(0, message = "lookbackDays must be non-negative")
     @field:Max(365, message = "lookbackDays must be at most 365")
     val lookbackDays: Int? = null,
+    // 评论没有独立开关：它是元数据的一部分，跟着上面的 enabled 走。
+    // 只有节奏独立——评论得逐条打详情页，比 gdata 贵一个数量级，故窗口可以更宽。
+    @field:Min(1, message = "commentRefreshDays must be at least 1")
+    @field:Max(365, message = "commentRefreshDays must be at most 365")
+    val commentRefreshDays: Int? = null,
 )
 
-/** GET /settings metadata section（巡检开关与节奏）。 */
+/**
+ * GET /settings metadata section（巡检开关与节奏）。
+ *
+ * 评论并在这里（2026-12-06）：它是元数据的组成部分，不再有独立的 enabled，
+ * 也不再出现在请求体顶层——`commentRefreshDays` 就是它全部的配置面。
+ */
 data class MetadataSettings(
     val enabled: Boolean = false,
     val intervalMinutes: Int = 10080,
     val lookbackDays: Int = 7,
+    val commentRefreshDays: Int = 7,
 )
 
 /** PUT /settings download section — nullable fields are applied only when present. */

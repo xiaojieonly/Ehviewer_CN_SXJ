@@ -1,6 +1,7 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.client.SiteEngine
+import com.hippo.anotherviewer.client.data.GalleryComment
 import com.hippo.anotherviewer.web.config.PrivacyMaskFilter
 import com.hippo.anotherviewer.web.entity.DownloadInfoEntity
 import com.hippo.anotherviewer.web.entity.HistoryInfoEntity
@@ -19,6 +20,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.anyList
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.`when`
@@ -35,12 +37,14 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * [MetadataRepairService] 的行为锁（plan-2026-12-06-metadata-repair.md §4）。
  *
- * 上游 gdata 用 MockWebServer 忠实回放真实形状，覆盖四件最容易写错的事：
+ * 上游 gdata / 详情页用 MockWebServer 忠实回放真实形状，覆盖五件最容易写错的事：
  * 1. **只补缺**：本地日文原文 title 不被罗马字覆盖；打码标题（#gid）才替换；
  *    已有值一律不动。
  * 2. **续写**：补到的字段同时落 `gallery_tags`（namespace 原样保留）。
  * 3. **单条错误不毒化整批**：`Gallery not found` / token 错误分别计数，其余条照常。
  * 4. **dry-run 与熔断**：dry-run 只统计不落库；熔断时零请求、返回 blocked。
+ * 5. **评论是元数据**：评论水位到期的行走详情页（`?hc=1`）一趟把字段和评论都拿全，
+ *    详情页 500 时不清已存评论。
  */
 class MetadataRepairServiceTest {
 
@@ -51,6 +55,7 @@ class MetadataRepairServiceTest {
     private lateinit var downloads: DownloadInfoRepository
     private lateinit var history: HistoryInfoRepository
     private lateinit var tags: GalleryTagsRepository
+    private lateinit var comments: GalleryCommentService
     private lateinit var availability: EhAvailabilityService
     private lateinit var sessionManager: SiteSessionManager
     private lateinit var service: MetadataRepairService
@@ -62,11 +67,13 @@ class MetadataRepairServiceTest {
         downloads = mock(DownloadInfoRepository::class.java)
         history = mock(HistoryInfoRepository::class.java)
         tags = mock(GalleryTagsRepository::class.java)
+        comments = mock(GalleryCommentService::class.java)
+        `when`(comments.replace(anyLong(), anyList())).thenAnswer { it.getArgument<List<GalleryComment>>(1).size }
         availability = mock(EhAvailabilityService::class.java)
         sessionManager = mock(SiteSessionManager::class.java)
         `when`(availability.isBlocked()).thenReturn(false)
 
-        // Host 重写：gdata 的 URL 由 SiteUrl 拼死为 exhentai.org，测试里落到本地。
+        // Host 重写：gdata / 详情页的 URL 都由 SiteUrl 拼死为 exhentar…，测试里落到本地。
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val original = chain.request()
@@ -79,7 +86,7 @@ class MetadataRepairServiceTest {
             .build()
         `when`(sessionManager.okHttpClient).thenReturn(client)
 
-        service = MetadataRepairService(downloads, history, GalleryTagService(tags), sessionManager, availability)
+        service = MetadataRepairService(downloads, history, GalleryTagService(tags), comments, sessionManager, availability)
         service.batchDelayMs = 0
     }
 
@@ -90,6 +97,11 @@ class MetadataRepairServiceTest {
 
     // ── 夹具 ────────────────────────────────────────────────────────────────
 
+    /**
+     * 评论水位默认设成「刚查过」：绝大多数用例验的是 gdata 字段通道，评论一到期整批
+     * 就会改走详情页、把 gdata 的来回打断。要验评论通道的用例显式传
+     * `commentsCheckedAt = 0`。
+     */
     private fun downloadRow(
         id: Long = 1,
         gid: Long = 1001,
@@ -100,6 +112,7 @@ class MetadataRepairServiceTest {
         pages: Int = 0,
         simpleTags: String? = "",
         token: String = TOKEN,
+        commentsCheckedAt: Long = NOW,
     ): DownloadInfoEntity = DownloadInfoEntity().apply {
         this.id = id
         this.gid = gid
@@ -112,6 +125,7 @@ class MetadataRepairServiceTest {
         this.simpleTags = simpleTags
         this.deleted = false
         this.lastModified = 1L
+        this.commentsCheckedAt = commentsCheckedAt
     }
 
     private fun historyRow(
@@ -120,6 +134,7 @@ class MetadataRepairServiceTest {
         title: String? = "历史原文标题",
         titleJpn: String? = "",
         token: String = TOKEN,
+        commentsCheckedAt: Long = NOW,
     ): HistoryInfoEntity = HistoryInfoEntity().apply {
         this.id = id
         this.gid = gid
@@ -131,6 +146,7 @@ class MetadataRepairServiceTest {
         this.pages = 0
         this.deleted = false
         this.lastModified = 1L
+        this.commentsCheckedAt = commentsCheckedAt
     }
 
     /** 一条完整 gdata 条目（字段形状与真实响应一致）。 */
@@ -149,13 +165,48 @@ class MetadataRepairServiceTest {
          "posted":"1695264000","filecount":$pages,"rating":$rating,"tags":$tags,"expunged":false}
     """.trimIndent()
 
+    /**
+     * 详情页夹具：`var gid/token`、`#taglist`、`.gm`、`.ptt`、`Length:` 行与
+     * `PATTERN_PREVIEW_PAGES` 那一行缺一个 `GalleryDetailParser.parse` 就抛
+     * ParseException，整次抓取会被记成失败。
+     */
+    private fun detailPage(gid: Long = 1001, commentsHtml: String = ""): String = """
+        <html><body>
+          <script>var gid = $gid; var token = "$TOKEN"; var apiuid = -1; var apikey = "abcdef";</script>
+          <div id="taglist"><table><tbody><tr>
+            <td class="tc">artist:</td>
+            <td><div id="td_artist"><a href="#">bob</a></div></td>
+          </tr></tbody></table></div>
+          <div id="gnd"></div>
+          <div class="gm" id="gm"><div id="gd5">
+            <table><tbody><tr><td>Length:</td><td>39 pages</td></tr></tbody></table>
+          </div></div>
+          <div class="ptt"><div><span><a href="#">1</a><a href="#">2</a><a href="#">3</a></span></div></div>
+          <table><tbody><tr><td class="x"><a href="#">1</a></td><td class="y">&gt;</td></tr></tbody></table>
+          <div id="cdiv">
+            $commentsHtml
+            <div id="chd"></div>
+          </div>
+        </body></html>
+    """.trimIndent()
+
+    /** 忠实于上游形状：`<a name="cN">` 是评论节点的前一个兄弟，id 由它给出。 */
+    private fun commentHtml(id: Long, user: String, text: String): String = """
+        <a name="c$id"></a>
+        <div class="c1">
+          <div class="c3">Posted on 01 December 2026, 12:00 by: &nbsp; <a href="u">$user</a></div>
+          <div class="c5"><span>3</span></div>
+          <div class="c6">$text</div>
+        </div>
+    """.trimIndent()
+
     private fun enqueue(vararg entries: String) {
         server.enqueue(MockResponse().setBody("""{"gmetadata":[${entries.joinToString(",")}]}"""))
     }
 
     private fun stubDownloads(vararg pages: List<DownloadInfoEntity>) {
         val iterator = pages.iterator()
-        `when`(downloads.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), any<Pageable>()))
+        `when`(downloads.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
             .thenAnswer { PageImpl(iterator.next()) }
     }
 
@@ -377,9 +428,9 @@ class MetadataRepairServiceTest {
     fun `history scope leaves downloads alone`() {
         val row = historyRow()
         `when`(history.findById(2L)).thenReturn(Optional.of(row))
-        `when`(history.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), any<Pageable>()))
-            .thenReturn(org.springframework.data.domain.PageImpl(listOf(row)))
-            .thenReturn(org.springframework.data.domain.PageImpl(emptyList()))
+        `when`(history.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
+            .thenReturn(PageImpl(listOf(row)))
+            .thenReturn(PageImpl(emptyList()))
         enqueue(entry(2002))
 
         service.repair(scope = MetadataRepairService.Scope.HISTORY)
@@ -407,12 +458,22 @@ class MetadataRepairServiceTest {
 
     @Test
     fun `countCandidates sums only the requested scopes`() {
-        `when`(downloads.countMetadataGaps(eq(7L), anyLong())).thenReturn(5L)
-        `when`(history.countMetadataGaps(eq(7L), anyLong())).thenReturn(3L)
+        `when`(downloads.countMetadataGaps(eq(7L), anyLong(), anyLong())).thenReturn(5L)
+        `when`(history.countMetadataGaps(eq(7L), anyLong(), anyLong())).thenReturn(3L)
 
         assertEquals(8L, service.countCandidates(MetadataRepairService.Scope.ALL, 7L))
         assertEquals(5L, service.countCandidates(MetadataRepairService.Scope.DOWNLOADS, 7L))
         assertEquals(3L, service.countCandidates(MetadataRepairService.Scope.HISTORY, 7L))
+    }
+
+    @Test
+    fun `countCommentCandidates sums only the requested scopes`() {
+        `when`(downloads.countCommentGaps(anyLong())).thenReturn(4L)
+        `when`(history.countCommentGaps(anyLong())).thenReturn(1L)
+
+        assertEquals(5L, service.countCommentCandidates(MetadataRepairService.Scope.ALL, 0L))
+        assertEquals(4L, service.countCommentCandidates(MetadataRepairService.Scope.DOWNLOADS, 0L))
+        assertEquals(1L, service.countCommentCandidates(MetadataRepairService.Scope.HISTORY, 0L))
     }
 
     @Test
@@ -429,13 +490,13 @@ class MetadataRepairServiceTest {
         val hist = historyRow(id = 2, gid = 1001, titleJpn = "")
         `when`(downloads.findById(1L)).thenReturn(Optional.of(dl))
         `when`(history.findById(2L)).thenReturn(Optional.of(hist))
-        `when`(downloads.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), any<Pageable>()))
+        `when`(downloads.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
             .thenAnswer { PageImpl(listOf(dl)) }
             .thenAnswer { PageImpl(emptyList<DownloadInfoEntity>()) }
-        `when`(history.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), any<Pageable>()))
+        `when`(history.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
             .thenAnswer { PageImpl(listOf(hist)) }
             .thenAnswer { PageImpl(emptyList<HistoryInfoEntity>()) }
-        `when`(history.countMetadataGaps(anyLong(), anyLong())).thenReturn(1L)
+        `when`(history.countMetadataGaps(anyLong(), anyLong(), anyLong())).thenReturn(1L)
         enqueue(entry(1001, titleJpn = "日本語", uploader = "uploaderX"))
 
         val stats = service.repair(scope = MetadataRepairService.Scope.ALL)
@@ -447,5 +508,99 @@ class MetadataRepairServiceTest {
         assertEquals("uploaderX", dl.uploader)
         assertEquals("uploaderX", hist.uploader)
     }
-}
 
+    // ── 5. 评论是元数据 ─────────────────────────────────────────────────────
+
+    @Test
+    fun `a stale comment watermark routes the row through the detail page`() {
+        // 字段全都齐、只有评论到期：改走详情页，一趟把评论拿回来。
+        val row = downloadRow(title = "原文", titleJpn = "日本語", uploader = "u", category = 2, pages = 10, simpleTags = "x:y")
+            .apply { posted = "2023-09-21 13:22"; simpleLanguage = "chinese"; rating = 4.5f; commentsCheckedAt = 0L }
+        `when`(downloads.findById(1L)).thenReturn(Optional.of(row))
+        stubDownloads(listOf(row), emptyList())
+        server.enqueue(MockResponse().setBody(detailPage(commentsHtml = commentHtml(11, "alice", "hello"))))
+        captureReplacedComments()
+
+        val stats = service.repair(scope = MetadataRepairService.Scope.DOWNLOADS)
+
+        val request = server.takeRequest()
+        assertTrue(request.path!!.contains("hc=1"), "详情页必须带 hc=1：${request.path}")
+        assertTrue(row.commentsCheckedAt > 0, "抓过评论就要打评论戳")
+        assertEquals("hello", lastComments.single().comment)
+        assertEquals(1, stats.fieldsChanged["comments"])
+    }
+
+    @Test
+    fun `a failing detail page keeps the stored comments and stamps the watermark`() {
+        // 一次 500 不该把已存的评论清干净。
+        val row = downloadRow(commentsCheckedAt = 0L)
+        `when`(downloads.findById(1L)).thenReturn(Optional.of(row))
+        stubDownloads(listOf(row), emptyList())
+        server.enqueue(MockResponse().setResponseCode(500))
+
+        val stats = service.repair(scope = MetadataRepairService.Scope.DOWNLOADS)
+
+        verify(comments, never()).replace(anyLong(), anyList())
+        assertEquals(0, stats.rowsChanged)
+        assertTrue(row.commentsCheckedAt > 0, "失败也要打戳，否则每轮重打")
+    }
+
+    @Test
+    fun `a fresh comment watermark keeps the cheap gdata channel`() {
+        val row = downloadRow(titleJpn = "")
+        `when`(downloads.findById(1L)).thenReturn(Optional.of(row))
+        stubDownloads(listOf(row), emptyList())
+        enqueue(entry(1001))
+
+        service.repair(scope = MetadataRepairService.Scope.DOWNLOADS)
+
+        assertFalse(server.takeRequest().path!!.contains("hc=1"), "只缺字段时不该打详情页")
+        assertEquals("日本語のタイトル", row.titleJpn)
+    }
+
+    @Test
+    fun `comments are replaced once per gid even when two rows share it`() {
+        val dl = downloadRow(id = 1, gid = 1001, commentsCheckedAt = 0L)
+        val hist = historyRow(id = 2, gid = 1001, commentsCheckedAt = 0L)
+        `when`(downloads.findById(1L)).thenReturn(Optional.of(dl))
+        `when`(history.findById(2L)).thenReturn(Optional.of(hist))
+        `when`(downloads.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
+            .thenAnswer { PageImpl(listOf(dl)) }
+            .thenAnswer { PageImpl(emptyList<DownloadInfoEntity>()) }
+        `when`(history.findMetadataGapsAfter(anyLong(), anyLong(), anyLong(), anyLong(), any<Pageable>()))
+            .thenAnswer { PageImpl(listOf(hist)) }
+            .thenAnswer { PageImpl(emptyList<HistoryInfoEntity>()) }
+        server.enqueue(MockResponse().setBody(detailPage(commentsHtml = commentHtml(11, "alice", "hi"))))
+
+        service.repair(scope = MetadataRepairService.Scope.ALL)
+
+        // 评论是 gid 维度的：只写一次，两行只各打自己的戳。
+        verify(comments).replace(eq(1001L), anyList())
+        assertEquals(1, server.requestCount)
+        assertTrue(dl.commentsCheckedAt > 0)
+        assertTrue(hist.commentsCheckedAt > 0)
+    }
+
+    /**
+     * 每次 `replace` 把评论实参留档，供用例断言。
+     *
+     * 不用 `ArgumentCaptor<List<GalleryComment>>`：`forClass(List::class.java)` 拿到
+     * 的是 `List<*>`，Kotlin 侧强转能过编译但 `capture()` 抛
+     * `must not be null`；`argThat<List<GalleryComment>>` 一样踩类型擦除。
+     * `thenAnswer` 留档最稳。
+     */
+    private fun captureReplacedComments() {
+        `when`(comments.replace(anyLong(), anyList())).thenAnswer { invocation ->
+            @Suppress("UNCHECKED_CAST")
+            lastComments = invocation.getArgument(1) as List<GalleryComment>
+            lastComments.size
+        }
+    }
+
+    private var lastComments: List<GalleryComment> = emptyList()
+
+    private companion object {
+        /** 夹具里的「刚查过」：比任何重试窗口都新。 */
+        val NOW = System.currentTimeMillis()
+    }
+}

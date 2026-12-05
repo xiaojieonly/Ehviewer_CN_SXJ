@@ -51,4 +51,10 @@ data class MetadataStatusDto(
     val running: Boolean,
     val downloadCandidates: Long,
     val historyCandidates: Long,
+    /**
+     * 评论：没有独立开关（它是元数据的一部分），只有独立的刷新窗口与到期量。
+     * 到期量单列，因为评论撞在同一个巡检里、是最贵的那部分。
+     */
+    val commentRefreshDays: Long = 7,
+    val commentCandidates: Long = 0,
 )

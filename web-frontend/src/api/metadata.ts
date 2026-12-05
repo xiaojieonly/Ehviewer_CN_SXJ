@@ -7,6 +7,9 @@ import type { JobState } from './jobs'
  *   GET  /api/v1/metadata/preview?scope=&sinceDays=  → 同步 dry-run 抽样（默认 100 条）
  *   POST /api/v1/metadata/repair                     → 202 JobSubmitResponse（轮询 /jobs/{jobId}）
  *
+ * **评论并在这条通道里**：评论是元数据的一种，同一次详情页就能拿全，没有独立排程器。
+ * 差异只在候选窗口——`commentRefreshDays` 单独节流（见设置 metadata 段）。
+ *
  * 开关与节奏不在这里，走 PUT /api/v1/settings 的 metadata 段（与其余设置同一条管线）。
  * scope：downloads | history | all。
  */
@@ -32,6 +35,12 @@ export interface MetadataStatus {
   /** 当前候选量（下载库 / 历史库，按回看窗口）。 */
   downloadCandidates: number
   historyCandidates: number
+  /**
+   * 评论：是元数据的一部分，没有独立开关，只有自己的重抓窗口与到期量。
+   * 到期量单列，因为评论撞在同一个巡检里、是最贵的那部分。
+   */
+  commentRefreshDays: number
+  commentCandidates: number
 }
 
 /** 一次巡检统计（预览响应与 Job.result 同形）。 */
