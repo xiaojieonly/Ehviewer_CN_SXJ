@@ -226,5 +226,16 @@ STOMP: 新候选/自动下载 → 复用 syncInvalidation 思路或直接 /topic
 
 **已实现但本次不作为验收目标**：② `triage/`（LlmClient/LlmTriageService/TriageBudgetService/TriageScheduler + `llm.*` KV + `ServerAiSettings.vue`）、③ `feedback/`（RuleStat/FeedbackService/BehaviorEventListener）。两者默认关闭（`llm.enabled=false`、`feedback.enabled=false`），编译与测试均绿。
 
-**验收基线**：`:anotherviewer-web:compileKotlin`/`compileTestKotlin` 绿；①②③ 相关 111 例测试全绿；前端 `typecheck` 0 错、`build` 通过、1357 例全绿；模块全量测试 1544 例中 39 例失败，与改动前基线为**同一批**未触碰文件（storage/health/integrity，Windows 路径分隔符等既有问题）。
+**验收基线**：`:anotherviewer-web:compileKotlin`/`compileTestKotlin` 绿；①②③ 相关 121 例测试全绿；前端 `typecheck` 0 错、`build` 通过、1367 例全绿；模块全量测试 1544 例中 39 例失败，与改动前基线为**同一批**未触碰文件（storage/health/integrity，Windows 路径分隔符等既有问题）。
+
+## 11. 交付后修补（2026-12-05，commit 480a22a7）
+
+首轮提交（33437cf0）后复核发现四处前端/后端契约不一致与一处链路缺失，已全部修掉：
+
+1. **收件箱封面恒空白**（链路缺失）：`triage_decision` 无 thumb 列，候选 DTO 也不带图。补 `TriageDecisionEntity.thumb`（512），刷新与 LLM 判定两处落库，`CandidateDto` 与两个 `toDto()` 透出；前端本就按 `/image/proxy` 取图，补齐后自动生效。
+2. **`api/triage.ts` 与后端不同形**：`inbox()` 读裸数组/`{candidates}`，后端实发 `{success,data,total}`；`decide()` 返回 `boolean`，后端返回改判后的行；`state` 缺 `skip` 档。按 `TriageController` 实际行为重写。
+3. **`CandidateState` 缺 `skip`**：后端把 state 直接 uppercase 当 verdict 过滤，`skip`（模型输出不可用的服务端兜底档）本就可取，前端类型与状态过滤补齐该档。
+4. **规则表单漏字段**：后端 `SubscriptionRuleParams` 早已支持 `language`/`uploader`/`titleRegex`，表单未暴露。三者作为客户端侧后置过滤补入对话框与 payload。
+
+另补 `contracts/openapi.yaml` 的 Triage / Feedback 两个 tag、8 条路径与 12 个 schema（此前只写不清契约），并新增 `triage.spec.ts` / `feedback.spec.ts` 共 10 例 API 层测试。
 
