@@ -199,6 +199,24 @@ class ServerConfigService(
         const val KEY_SUBSCRIPTION_REFRESH_INTERVAL = "subscription.refresh_interval_minutes"
         const val KEY_SUBSCRIPTION_AUTOMATION_ENABLED = "subscription.automation_enabled"
 
+        // 存量元数据巡检（docs/plan-2026-12-06-metadata-repair.md）：对已入库的
+        // 下载/历史行按 gdata 批量补齐 titleJpn/uploader/pages/tags 等缺口。
+        // 开关默认关（首次值得手动跑一轮全量 dry-run 看量），间隔默认 7 天——
+        // gdata 每个画廊的元数据基本不变，更密的巡检只是白打上游。
+        const val KEY_METADATA_ENABLED = "metadata.repair_enabled"
+        const val KEY_METADATA_INTERVAL_MINUTES = "metadata.repair_interval_minutes"
+        // 巡检自记录的水位（epoch millis，无 UI）：只补抓「本轮最早一次巡检之后
+        // 还没被回填过」的行，避免每次都全表重扫。
+        const val KEY_METADATA_LAST_SCAN = "metadata.last_scan"
+        // 增量巡检候选窗口（epoch millis）：水位前推后仍回看这么久，接住写完
+        // 水位才落库的行（与 sync pull 的 overlap 同一思路）。
+        const val KEY_METADATA_LOOKBACK_DAYS = "metadata.repair_lookback_days"
+        // 上一轮巡检结果的摘要（人读，状态卡展示）。
+        const val KEY_METADATA_LAST_RESULT = "metadata.last_result"
+        // 重试间隔（天，无 UI）：补不上的行（上游本就没有 title_jpn、token 已失效）
+        // 隔这么久才重新进候选，否则每轮都会白打同一个必然失败的请求。
+        const val KEY_METADATA_RETRY_DAYS = "metadata.repair_retry_days"
+
         val defaults = mapOf(
             // LAN personal deployment: auth is off by default; the operator
             // opts in via ANOTHERVIEWER_REQUIRE_AUTH or a DB value.
@@ -232,6 +250,12 @@ class ServerConfigService(
             KEY_SUBSCRIPTION_LAST_SCAN to "0",
             KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",
             KEY_SUBSCRIPTION_AUTOMATION_ENABLED to "false",
+            // 元数据巡检：默认关，7 天一轮，回看 7 天。
+            KEY_METADATA_ENABLED to "false",
+            KEY_METADATA_INTERVAL_MINUTES to (7 * 24 * 60).toString(),
+            KEY_METADATA_LOOKBACK_DAYS to "7",
+            KEY_METADATA_LAST_RESULT to "",
+            KEY_METADATA_RETRY_DAYS to (2 * 7).toString(),
         )
 
         /** 落盘需加密的键（静态加密 enc:v1:，get 时透明解密）。 */

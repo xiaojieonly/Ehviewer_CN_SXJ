@@ -467,6 +467,37 @@ internal class FakeDownloadInfoRepository : DownloadInfoRepository {
     override fun countSearchDownloads(label: Int?, q: String?): Long =
         searchDownloads(label, q, Pageable.unpaged()).totalElements
 
+    override fun countMetadataGaps(since: Long, retryBefore: Long): Long =
+        store.snapshot().count { isMetadataGap(it, since, retryBefore) }.toLong()
+
+    override fun findMetadataGapsAfter(
+        since: Long,
+        retryBefore: Long,
+        afterId: Long,
+        pageable: Pageable,
+    ): Page<DownloadInfoEntity> {
+        val rows = store.snapshot().filter { isMetadataGap(it, since, retryBefore) && it.id > afterId }.sortedBy { it.id }
+        return PageImpl(rows, pageable, rows.size.toLong())
+    }
+
+    /** [DownloadInfoRepository.findMetadataGapsAfter] 的同口径谓词：存活 + 未查过/过重试期/（有窗口时）新鲜 + 任一字段残缺。 */
+    private fun isMetadataGap(row: DownloadInfoEntity, since: Long, retryBefore: Long): Boolean =
+        !row.deleted &&
+            (
+                row.metadataCheckedAt == 0L ||
+                    row.metadataCheckedAt < retryBefore ||
+                    (since > 0L && row.lastModified > since)
+                ) &&
+            (
+                row.titleJpn.isNullOrEmpty() ||
+                    row.title.isNullOrEmpty() ||
+                    row.uploader.isNullOrEmpty() ||
+                    row.category == 0 ||
+                    row.pages <= 0 ||
+                    row.simpleTags.isNullOrEmpty() ||
+                    row.titleJpn == row.title
+                )
+
     override fun findAllIdsBy(label: Int?, q: String?, pageable: Pageable): Page<Long> =
         PageImpl(searchDownloads(label, q, pageable).content.map { it.id }, pageable, 0)
 

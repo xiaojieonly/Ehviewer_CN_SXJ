@@ -104,4 +104,66 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
 
     @Query("SELECT d.id AS id, d.title AS title, d.titleJpn AS titleJpn, d.time AS time FROM DownloadInfoEntity d WHERE (:label IS NULL OR d.label = :label) AND d.deleted = false")
     fun findTitlesByLabel(@Param("label") label: Int?): List<TitleProjection>
+
+    /**
+     * 元数据巡检候选（docs/plan-2026-12-06-metadata-repair.md）：存活行里**仍缺
+     * 字段**的行，按 id 键集推进（不是 offset——回填后的行会脱离候选集，offset
+     * 会漏）。`titleJpn = title` 是早期写入把罗马字塞进副标题列的重复形态。
+     *
+     * 墓碑行不修：gid 侧元数据对复活没有意义，且会无谓放大巡检面。
+     *
+     * `:retryBefore` 是重试节流水位：上游没有 title_jpn 或 token 失效的行补不上
+     * 任何字段、永远满足上面的缺字段条件，靠 `metadataCheckedAt` 拦住，避免每轮
+     * 反复打必然失败的请求。
+     *
+     * `metadataCheckedAt = 0` 的行无视 `:since` 窗口直接入选：巡检戳是后加的列，
+     * 存量行一律为 0，而它们的 `lastModified` 可能是一年前——只按窗口筛就把
+     * 「修存量」这个主要目的筛掉了（真机 8161 条存活下载行里只有 400 条落在
+     * 默认 7 天窗口内）。查过之后由戳接管，窗口才只影响「新近变动过的行」。
+     *
+     * `:since = 0`（手动全量）时窗口项必须整个关掉：否则 `lastModified > 0` 恒真，
+     * 每一行都靠窗口入选，戳的节流等于失效——真机全量跑完仍有 628 行留在候选里，
+     * 下一轮会把它们再打一遍。`since > 0` 才启用窗口项。
+     */
+    @Query(
+        """
+        select d from DownloadInfoEntity d
+        where d.deleted = false
+          and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
+               or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
+          and d.id > :afterId
+          and ( d.titleJpn is null or d.titleJpn = ''
+             or d.title is null or d.title = ''
+             or d.uploader is null or d.uploader = ''
+             or d.category = 0
+             or d.pages <= 0
+             or d.simpleTags is null or d.simpleTags = ''
+             or d.titleJpn = d.title )
+        order by d.id
+        """
+    )
+    fun findMetadataGapsAfter(
+        @Param("since") since: Long,
+        @Param("retryBefore") retryBefore: Long,
+        @Param("afterId") afterId: Long,
+        pageable: Pageable,
+    ): Page<DownloadInfoEntity>
+
+    /** 候选量（状态卡展示；条件与 [findMetadataGapsAfter] 保持一致）。 */
+    @Query(
+        """
+        select count(d) from DownloadInfoEntity d
+        where d.deleted = false
+          and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
+               or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
+          and ( d.titleJpn is null or d.titleJpn = ''
+             or d.title is null or d.title = ''
+             or d.uploader is null or d.uploader = ''
+             or d.category = 0
+             or d.pages <= 0
+             or d.simpleTags is null or d.simpleTags = ''
+             or d.titleJpn = d.title )
+        """
+    )
+    fun countMetadataGaps(@Param("since") since: Long, @Param("retryBefore") retryBefore: Long): Long
 }

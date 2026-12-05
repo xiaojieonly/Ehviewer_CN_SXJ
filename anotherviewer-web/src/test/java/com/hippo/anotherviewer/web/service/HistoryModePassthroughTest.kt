@@ -47,6 +47,7 @@ class HistoryModePassthroughTest {
             mock(ServerConfigService::class.java),
             usernameProvider,
             HistoryService(historyRepository, usernameProvider),
+            GalleryTagService(mock(GalleryTagsRepository::class.java)),
         )
         historyService = HistoryService(historyRepository, usernameProvider)
     }

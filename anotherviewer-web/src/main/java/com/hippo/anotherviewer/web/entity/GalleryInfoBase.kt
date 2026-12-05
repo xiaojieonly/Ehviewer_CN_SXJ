@@ -64,4 +64,19 @@ abstract class GalleryInfoBase {
 
     @Column(nullable = false)
     var pages: Int = 0
+
+    /**
+     * 元数据巡检最后检查时间（毫秒）。0 = 从未检查。
+     *
+     * 与 [pages] 等业务列无关，只被 MetadataRepairService 用作节流水位：候选查询
+     * 取「从没查过（0）／已过重试期／本次窗口内又变动过」的行。上游本来就没有
+     * title_jpn、或 token 已失效的行补不上任何字段，若不做这个水位就会每轮都重新
+     * 变候选、反复打必然失败的请求。
+     *
+     * `columnDefinition` 里的 `default 0` 是给 SQLite 的：`ddl-auto=update` 下
+     * `alter table ... add column ... not null` 必须带默认值，否则建不出来（也就
+     * 没这个列），且已有行会被留成 NULL 而永远进不了候选。
+     */
+    @Column(nullable = false, columnDefinition = "bigint default 0")
+    var metadataCheckedAt: Long = 0
 }

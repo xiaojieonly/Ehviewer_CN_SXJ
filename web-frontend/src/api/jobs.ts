@@ -13,6 +13,7 @@ import client from './client'
  *   REVERIFY           — 整本复验（文件完整性 Wave 3，后端已有）
  *   SUBSCRIPTION_REFRESH — 订阅规则刷新（功能①）
  *   LLM_TRIAGE         — LLM 内容甄别（功能②）
+ *   METADATA_REPAIR    — 存量元数据巡检（plan-2026-12-06）
  */
 export type JobType =
   | 'IMPORT'
@@ -22,6 +23,7 @@ export type JobType =
   | 'REVERIFY'
   | 'SUBSCRIPTION_REFRESH'
   | 'LLM_TRIAGE'
+  | 'METADATA_REPAIR'
 
 /** Job 生命周期状态（A1）。 */
 export type JobState = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'

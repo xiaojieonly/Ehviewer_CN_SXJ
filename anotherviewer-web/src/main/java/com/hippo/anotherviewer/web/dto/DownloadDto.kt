@@ -59,7 +59,19 @@ data class DownloadAddRequest(
     @field:Size(max = 512, message = "thumb must be at most 512 characters")
     val thumb: String?,
     @field:Min(0, message = "label must be non-negative")
-    val label: Int = 0
+    val label: Int = 0,
+    // 元数据补全（2026-12-06）：App 推送/手动添加可一并带上这些字段，省掉一次
+    // 「先落空行再让下载管线回填」的中间态。全部可选，缺省即「未知」。
+    @field:Size(max = 512, message = "titleJpn must be at most 512 characters")
+    val titleJpn: String? = null,
+    @field:Min(0, message = "category must be non-negative")
+    val category: Int = 0,
+    @field:Size(max = 64, message = "posted must be at most 64 characters")
+    val posted: String? = null,
+    @field:Size(max = 256, message = "uploader must be at most 256 characters")
+    val uploader: String? = null,
+    @field:Min(0, message = "rating must be non-negative")
+    val rating: Float = 0f
 )
 
 data class DownloadLabelRequest(

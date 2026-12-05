@@ -314,6 +314,155 @@ public class SiteEngine {
         return galleryInfoList;
     }
 
+    /**
+     * gdata 请求的一条 `[gid, token]`。token 可为 null（服务端会按缺失处理，
+     * 该条以 `error: Key missing` 返回）。
+     */
+    public static final class GidToken {
+        public final long gid;
+        public final String token;
+
+        public GidToken(long gid, String token) {
+            this.gid = gid;
+            this.token = token;
+        }
+    }
+
+    /**
+     * gdata 的一条元数据（[fetchGalleryMetadata] 的返回单元）。
+     *
+     * 与 [GalleryInfo] 的区别：不经过 [GalleryApiParser] 的「就地填充」语义，
+     * 调用方自己决定哪些字段覆盖、哪些只补空。`error` 非 null 表示该条失败
+     * （`Gallery not found` / token 错误），其余字段无意义。
+     */
+    public static final class GalleryMetadata {
+        public final long gid;
+        public final String error;
+        public final String title;
+        public final String titleJpn;
+        public final String category;
+        public final String uploader;
+        public final long posted;
+        public final float rating;
+        public final int fileCount;
+        /** 原始标签串（`namespace:tag`，无 namespace 时无冒号）。 */
+        public final List<String> tags;
+        public final boolean expunged;
+
+        private GalleryMetadata(JSONObject g) {
+            this.gid = g.optLong("gid", -1L);
+            this.error = g.has("error") ? g.optString("error", null) : null;
+            this.title = g.optString("title", "");
+            this.titleJpn = g.optString("title_jpn", "");
+            this.category = g.optString("category", "");
+            this.uploader = g.optString("uploader", "");
+            long posted = 0L;
+            try {
+                posted = Long.parseLong(g.optString("posted", "0"));
+            } catch (NumberFormatException ignored) {
+            }
+            this.posted = posted;
+            float rating = 0f;
+            try {
+                rating = Float.parseFloat(g.optString("rating", "0"));
+            } catch (NumberFormatException ignored) {
+            }
+            this.rating = rating;
+            this.fileCount = g.optInt("filecount", 0);
+            this.expunged = g.optBoolean("expunged", false);
+            JSONArray tagArray = g.optJSONArray("tags");
+            List<String> tags = new ArrayList<>();
+            if (tagArray != null) {
+                for (int i = 0, n = tagArray.length(); i < n; i++) {
+                    String tag = tagArray.optString(i, "");
+                    if (!tag.isEmpty()) {
+                        tags.add(tag);
+                    }
+                }
+            }
+            this.tags = tags;
+        }
+    }
+
+    /**
+     * Fetch the gdata payload for [gidTokenList] and return the parsed entries
+     * instead of writing into GalleryInfo items.
+     *
+     * 存量元数据回填专用：调用方手里只有 gid + token（历史/下载行），没有
+     * GalleryInfo 实体，也不希望解析器把罗马字标题覆盖掉本地存着的原文标题
+     * （gdata 的 `title` 与本地 `title` 常不同源）。仍走同一分批上限（25）与同一
+     * 请求构造，故 cookie jar / referer / 指纹与列表补全完全一致。
+     *
+     * 单条 error 只让该条带 error 返回，不抛异常（一批 25 条里一条失效不应
+     * 拖垮其余 24 条）。整批传输失败才抛。
+     */
+    public static List<GalleryMetadata> fetchGalleryMetadata(SiteClient.Task task, OkHttpClient okHttpClient,
+                                                             List<GidToken> gidTokenList, String referer) throws Throwable {
+        final int MAX_REQUEST_SIZE = 25;
+        List<GalleryMetadata> result = new ArrayList<>(gidTokenList.size());
+        List<GidToken> requestItems = new ArrayList<>(MAX_REQUEST_SIZE);
+        for (int i = 0, size = gidTokenList.size(); i < size; i++) {
+            requestItems.add(gidTokenList.get(i));
+            if (requestItems.size() == MAX_REQUEST_SIZE || i == size - 1) {
+                result.addAll(doFetchGalleryMetadata(task, okHttpClient, requestItems, referer));
+                requestItems.clear();
+            }
+        }
+        return result;
+    }
+
+    private static List<GalleryMetadata> doFetchGalleryMetadata(SiteClient.Task task, OkHttpClient okHttpClient,
+                                                                List<GidToken> gidTokenList, String referer) throws Throwable {
+        JSONObject json = new JSONObject();
+        json.put("method", "gdata");
+        JSONArray ja = new JSONArray();
+        for (GidToken pair : gidTokenList) {
+            JSONArray g = new JSONArray();
+            g.put(pair.gid);
+            g.put(pair.token == null ? "" : pair.token);
+            ja.put(g);
+        }
+        json.put("gidlist", ja);
+        json.put("namespace", 1);
+        String url = SiteUrl.getApiUrl();
+        String origin = SiteUrl.getOrigin();
+        logger.debug(url);
+        Request request = new SiteRequestBuilder(url, referer, origin)
+                .post(RequestBody.create(json.toString(), MEDIA_TYPE_JSON))
+                .build();
+        Call call = okHttpClient.newCall(request);
+
+        if (null != task) {
+            task.setCall(call);
+        }
+
+        String body = null;
+        Headers headers = null;
+        int code = -1;
+        try {
+            Response response = call.execute();
+            code = response.code();
+            headers = response.headers();
+            assert response.body() != null;
+            body = response.body().string();
+            JSONArray gmetadata = new JSONObject(body).optJSONArray("gmetadata");
+            List<GalleryMetadata> result = new ArrayList<>();
+            if (gmetadata != null) {
+                for (int i = 0, n = gmetadata.length(); i < n; i++) {
+                    JSONObject item = gmetadata.optJSONObject(i);
+                    if (item != null) {
+                        result.add(new GalleryMetadata(item));
+                    }
+                }
+            }
+            return result;
+        } catch (Throwable e) {
+            ExceptionUtils.throwIfFatal(e);
+            throwException(call, code, headers, body, e);
+            throw e;
+        }
+    }
+
     private static void doFillGalleryListByApi(SiteClient.Task task, OkHttpClient okHttpClient,
                                                List<GalleryInfo> galleryInfoList, String referer) throws Throwable {
         JSONObject json = new JSONObject();

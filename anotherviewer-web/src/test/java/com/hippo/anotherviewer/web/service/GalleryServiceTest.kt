@@ -81,6 +81,7 @@ class GalleryServiceTest {
             mock(ServerConfigService::class.java),
             stubProvider("test-user"),
             HistoryService(history, stubProvider("test-user")),
+            GalleryTagService(historyTags),
         )
         return Harness(service, availability, downloads, history, historyTags, favorites, galleryLookup, quickSearches)
     }

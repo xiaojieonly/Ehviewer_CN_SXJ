@@ -67,6 +67,13 @@ class SettingsService(
                     .toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: 0.9,
                 autoDownloadPolicy = serverConfig.get(ServerConfigService.KEY_LLM_AUTO_DOWNLOAD_POLICY, "suggest"),
             ),
+            metadata = MetadataSettings(
+                enabled = serverConfig.getBoolean(ServerConfigService.KEY_METADATA_ENABLED, false),
+                intervalMinutes = serverConfig.getLong(ServerConfigService.KEY_METADATA_INTERVAL_MINUTES, 10080)
+                    .toInt().coerceIn(360, 525600),
+                lookbackDays = serverConfig.getLong(ServerConfigService.KEY_METADATA_LOOKBACK_DAYS, 7)
+                    .toInt().coerceIn(0, 365),
+            ),
         )
     }
 
@@ -155,6 +162,11 @@ class SettingsService(
             llm.dailyCallBudget?.let { serverConfig.set(ServerConfigService.KEY_LLM_DAILY_BUDGET, it.toString()) }
             llm.confidenceThreshold?.let { serverConfig.set(ServerConfigService.KEY_LLM_CONFIDENCE_THRESHOLD, it.toString()) }
             llm.autoDownloadPolicy?.let { serverConfig.set(ServerConfigService.KEY_LLM_AUTO_DOWNLOAD_POLICY, it) }
+        }
+        request.metadata?.let { meta ->
+            meta.enabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_METADATA_ENABLED, it) }
+            meta.intervalMinutes?.let { serverConfig.set(ServerConfigService.KEY_METADATA_INTERVAL_MINUTES, it.toString()) }
+            meta.lookbackDays?.let { serverConfig.set(ServerConfigService.KEY_METADATA_LOOKBACK_DAYS, it.toString()) }
         }
         return true
     }

@@ -86,6 +86,10 @@ class DownloadService(
     // 只有 lastModified 水位换 clock）。可空缺省仅为既有直构测试的源兼容保留——
     // null 时回退墙钟。
     private val syncClock: SyncClock? = null,
+    // 元数据补全（2026-12-06）：详情回填时同步落 gallery_tags（标签表的唯一运行时
+    // 写入口）。默认 null 仅为既有直构测试的源兼容保留——null 时跳过标签落库，
+    // 其余字段回填不受影响；Spring 装配按类型注入。
+    private val galleryTagService: GalleryTagService? = null,
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(DownloadService::class.java)
 
@@ -315,9 +319,15 @@ class DownloadService(
                 gid = request.gid
                 token = request.token
                 title = safeTitle
-                titleJpn = ""
+                // request 只带得到 title/thumb（App 推送与手动添加同形）。其余元数据
+                // 一律等首次下载解析详情页时回填（runDownload 的 needsMeta 分支），
+                // 这里给的是「未知」而非「空串」，免得把 '' 当成已同步值。
+                titleJpn = if (request.titleJpn.isNullOrBlank()) "" else request.titleJpn
                 thumb = request.thumb
-                category = 0
+                category = request.category
+                posted = request.posted
+                uploader = request.uploader
+                rating = request.rating
                 state = 0
                 total = 0
                 done = 0
@@ -854,23 +864,41 @@ class DownloadService(
             .map { it.total }.orElse(0)
         val totalPages = if (existingTotal > 0) existingTotal else fetchPageCount(task.gid, task.token)
 
-        // 标题回填（打码边界，2026-10-11）：打码期客户端只送得到 `#gid` 形态的
-        // 脱敏标题——add 入口已拒收，但历史存量行可能残留序列号/空标题；详情页
-        // 与页数同源（10 分钟缓存，通常零额外请求）拿真标题回填。已有真标题的
-        // 行不做任何改动（App 推送/正常添加的标题是权威）。
-        val titleRow = downloadRepository.findById(task.id).orElse(null)
-        if (titleRow != null &&
-            (titleRow.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(titleRow.title))
-        ) {
+        // 元数据回填（打码边界 2026-10-11 + 元数据补全 2026-12-06）：打码期客户端
+        // 只送得到 `#gid` 形态的脱敏标题——add 入口已拒收，但存量行可能残留序列号/
+        // 空标题/空上传者/空标签；详情页与页数同源（10 分钟缓存，通常零额外请求），
+        // 顺手把真元数据补齐。行内已有的非空值一律不改（App 推送/正常添加是权威）。
+        val metaRow = downloadRepository.findById(task.id).orElse(null)
+        val needsMeta = metaRow != null && (
+            metaRow.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(metaRow.title) ||
+                metaRow.titleJpn.isNullOrBlank() || metaRow.uploader.isNullOrBlank() ||
+                metaRow.simpleTags.isNullOrBlank() || metaRow.category == 0 || metaRow.pages <= 0
+            )
+        if (needsMeta) {
             val detail = galleryLookup.bestEffortDetail(task.gid, task.token)
             val realTitle = detail?.title?.takeIf {
                 it.isNotBlank() && !PrivacyMaskFilter.isMaskedTitle(it)
             }
-            if (realTitle != null) {
+            if (detail != null) {
                 updateEntity(task.id) {
-                    it.title = realTitle
+                    // 标题：只有空/脱敏才覆盖（罗马字与原文都算真标题，但本地原文优先）
+                    if (realTitle != null &&
+                        (it.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(it.title))
+                    ) {
+                        it.title = realTitle
+                    }
                     if (it.titleJpn.isNullOrBlank()) it.titleJpn = detail.titleJpn ?: ""
+                    if (it.uploader.isNullOrBlank()) it.uploader = detail.uploader ?: ""
+                    if (it.posted.isNullOrBlank()) it.posted = detail.posted ?: ""
+                    if (it.rating == 0f) it.rating = detail.rating
+                    if (it.category == 0) it.category = detail.category
+                    if (it.simpleLanguage.isNullOrBlank()) it.simpleLanguage = detail.simpleLanguage
+                    if (it.simpleTags.isNullOrBlank()) {
+                        it.simpleTags = detail.simpleTags?.joinToString(",")
+                    }
+                    if (it.pages <= 0 && detail.pages > 0) it.pages = detail.pages
                 }
+                galleryTagService?.replaceTags(task.gid, detail.simpleTags?.asList())
             }
         }
 

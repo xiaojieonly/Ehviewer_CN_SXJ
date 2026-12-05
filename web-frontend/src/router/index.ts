@@ -85,6 +85,8 @@ export const routes: RouteRecordRaw[] = [
         // autoharvest §5：订阅规则管理面（规则列表/编辑/立即刷新）+ EH watched tags（共享账号状态）。
         { path: 'server/subscription', name: 'SettingsServerSubscription', component: () => import('@/views/settings/ServerSubscriptionSettings.vue') },
         { path: 'server/watched', name: 'SettingsServerWatched', component: () => import('@/views/settings/ServerWatchedTags.vue') },
+        // plan-2026-12-06：存量元数据巡检（gdata 批量补 titleJpn/tags/uploader）。
+        { path: 'server/metadata', name: 'SettingsServerMetadata', component: () => import('@/views/settings/ServerMetadataSettings.vue') },
         { path: 'server/processing', name: 'SettingsServerProcessing', component: () => import('@/views/admin/AdminProcessing.vue') },
         { path: 'server/advanced', name: 'SettingsServerAdvanced', component: () => import('@/views/admin/AdminAdvanced.vue') },
         { path: 'server/about', name: 'SettingsServerAbout', component: () => import('@/views/admin/AdminAbout.vue') },
