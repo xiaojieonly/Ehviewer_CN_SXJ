@@ -110,7 +110,10 @@ class SubscriptionController(
         @RequestParam(defaultValue = "100") limit: Int,
     ): ResponseEntity<*> {
         val username = usernameProvider.currentUsername()
-        val pageable = PageRequest.of(offset.coerceAtLeast(0), limit.coerceIn(1, 500))
+        // offset 是行偏移、limit 是每页条数（A5 契约，同 DownloadService.listDownloads）：
+        // PageRequest 收页码，必须换算 pageIndex = offset / size，否则第 2 页跳过 20×size 行。
+        val size = limit.coerceIn(1, 500)
+        val pageable = PageRequest.of(offset.coerceAtLeast(0) / size, size)
         val verdict = state.takeIf { it.isNotBlank() && it != "all" }?.uppercase()
         val page = if (verdict == null) {
             triageRepository.findByUsernameAndDeletedFalseOrderByCreatedAtDesc(username, pageable)
