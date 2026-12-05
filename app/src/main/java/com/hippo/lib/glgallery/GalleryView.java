@@ -758,6 +758,7 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
         if (page != null &&
             page.getIndex() != GalleryPageView.INVALID_INDEX &&
             page.isError() &&
+            page.isErrorTappable() &&
             page.isUnderInfo(x - page.bounds().left, y - page.bounds().top)) {
             if (mListener != null) {
                 mListener.onTapErrorText(page.getIndex());

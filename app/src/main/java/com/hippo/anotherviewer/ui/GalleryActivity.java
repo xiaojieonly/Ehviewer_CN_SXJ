@@ -1895,7 +1895,7 @@ public class GalleryActivity extends SiteActivity implements SeekBar.OnSeekBarCh
                         page.hidePage();
                     }
                     page.setProgress(GalleryPageView.PROGRESS_GONE);
-                    page.setError(getString(R.string.privacy_mask_reader_placeholder), mGalleryView);
+                    page.setError(getString(R.string.privacy_mask_reader_placeholder), mGalleryView, false);
                 }
                 return;
             }
