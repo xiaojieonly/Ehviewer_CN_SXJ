@@ -162,6 +162,7 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
     private final Rect mRightArea = new Rect();
     private final Rect mMenuArea = new Rect();
     private final Rect mSliderArea = new Rect();
+    private int mLastAreaLayoutMode = -1;
 
     private int mLayoutMode = LAYOUT_RIGHT_TO_LEFT;
     private int mSpreadMode = SpreadLayoutManager.MODE_RIGHT_TO_LEFT;
@@ -703,7 +704,8 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
 
         fill();
 
-        if (changeSize) {
+        if (changeSize || mLayoutMode != mLastAreaLayoutMode) {
+            mLastAreaLayoutMode = mLayoutMode;
             int width = right - left;
             int height = bottom - top;
             mLeftArea.set((int) (LEFT_AREA[0] * width), (int) (LEFT_AREA[1] * height),
@@ -712,8 +714,13 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
                     (int) (RIGHT_AREA[2] * width), (int) (RIGHT_AREA[3] * height));
             mMenuArea.set((int) (MENU_AREA[0] * width), (int) (MENU_AREA[1] * height),
                     (int) (MENU_AREA[2] * width), (int) (MENU_AREA[3] * height));
-            mSliderArea.set((int) (SLIDER_AREA[0] * width), (int) (SLIDER_AREA[1] * height),
-                    (int) (SLIDER_AREA[2] * width), (int) (SLIDER_AREA[3] * height));
+            if (mLayoutMode == LAYOUT_DUAL_PAGE) {
+                // 双页：底部整条带都触发进度条，避免点某一页底部时被翻页区吃掉。
+                mSliderArea.set(0, height * 3 / 4, width, height);
+            } else {
+                mSliderArea.set((int) (SLIDER_AREA[0] * width), (int) (SLIDER_AREA[1] * height),
+                        (int) (SLIDER_AREA[2] * width), (int) (SLIDER_AREA[3] * height));
+            }
         }
     }
 
