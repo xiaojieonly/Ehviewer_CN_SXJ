@@ -52,6 +52,48 @@ export interface ProxySettings {
   proxyPasswordSet?: boolean
 }
 
+/** LLM 自动下载策略（后端 llm.auto_download_policy）。 */
+export type AutoDownloadPolicy = 'suggest' | 'auto_high_confidence' | 'always_auto'
+
+/**
+ * LLM 甄别配置（autoharvest plan-2026-11-29 §3/§5；GET /settings 的 llm 段）。
+ * apiKey 遵守 D1：服务端加密存储（enc:v1:），GET 永不回明文——只报 apiKeySet。
+ *
+ * 字段全部可选：Settings 里 llm 为 `llm?: LlmSettings`，旧服务器不下发该段时
+ * 视图直接按缺省渲染；PUT 提交时后端只覆盖下发字段。
+ */
+export interface LlmSettings {
+  /** 总开关：关闭后 LLM 甄别不运行（规则引擎照常）。 */
+  enabled: boolean
+  /** OpenAI 兼容端点 Base URL（如 https://api.openai.com/v1）。 */
+  baseUrl: string
+  /** 模型名（如 gpt-4o-mini）。 */
+  model: string
+  /** True when an API key is stored server-side (GET only). */
+  apiKeySet?: boolean
+  /** 系统提示词（甄别指令，可多行）。 */
+  systemPrompt?: string
+  /** 每日调用预算（次；预算器门控，0 = 不限制）。 */
+  dailyCallBudget?: number
+  /** LLM 置信度阈值（0–1；低于该值不进自动接受档）。 */
+  confidenceThreshold?: number
+  /** 自动下载策略：suggest=只建议 / auto_high_confidence=高置信自动 / always_auto=全量自动。 */
+  autoDownloadPolicy?: AutoDownloadPolicy
+}
+
+/** LLM 配置更新请求体（PUT /settings 的 llm 段；apiKey 留空 = 保留旧值）。 */
+export interface LlmSettingsUpdate {
+  enabled?: boolean
+  baseUrl?: string
+  model?: string
+  /** Write-only: GET never echoes the key; omitting it on PUT keeps the stored value (D1). */
+  apiKey?: string
+  systemPrompt?: string
+  dailyCallBudget?: number
+  confidenceThreshold?: number
+  autoDownloadPolicy?: AutoDownloadPolicy
+}
+
 export interface Settings {
   download: DownloadSettings
   cache: CacheSettings
@@ -59,7 +101,16 @@ export interface Settings {
   security: SecuritySettings
   processing: ProcessingSettings
   proxy: ProxySettings
+  /** LLM 甄别配置（autoharvest §5；旧服务器不下发时调用方需容错）。 */
+  llm?: LlmSettings
 }
+
+/**
+ * PUT /settings 请求体：按段整体提交的可选补丁。
+ * llm 段用写入形状 {@link LlmSettingsUpdate}——apiKey 只存在于写入侧，
+ * 因此不能复用读形状 LlmSettings（否则调用方必须伪造一个 apiKey 字段）。
+ */
+export type SettingsUpdate = Partial<Omit<Settings, 'llm'>> & { llm?: LlmSettingsUpdate }
 
 export const settingsApi = {
   async get(): Promise<Settings> {
@@ -67,7 +118,7 @@ export const settingsApi = {
     return data
   },
 
-  async update(settings: Partial<Settings>): Promise<boolean> {
+  async update(settings: SettingsUpdate): Promise<boolean> {
     const { data } = await client.put('/settings', settings)
     return data
   },

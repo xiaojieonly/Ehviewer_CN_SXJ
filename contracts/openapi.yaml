@@ -59,6 +59,13 @@ tags:
     description: Server-side content-mask switch state (admin advanced settings)
   - name: Integrity
     description: Download file integrity (peer hash evidence, page repair, reverify, scrub report)
+  - name: Subscription
+    description: >
+
+      Auto-subscription rules, triage inbox and the EH-account watched tags the
+      subscription feed draws on (plan 2026-11-29 §5). The `watched` endpoints
+      are thin wrappers over the one shared EH account's `/mytags` page — no
+      local table, no cache.
 
 paths:
   # ============================================================
@@ -3426,6 +3433,133 @@ paths:
         '401':
           description: Invalid or missing API token
 
+  # ============================================================
+  # Subscription
+  # ============================================================
+  # Sibling-owned surfaces under the same controller prefix are documented
+  # alongside: /api/v1/subscription/{list,save,delete/{id},run/{id}} and
+  # /api/v1/subscription/candidates (auto-subscription rules + triage inbox),
+  # plus /api/v1/triage/* and the feedback channel — see
+  # docs/plan-2026-11-29-autoharvest-llm-triage.md §5.
+
+  /api/v1/subscription/watched:
+    get:
+      tags: [Subscription]
+      operationId: listWatchedTags
+      summary: List the EH account's user tags (watched and unwatched)
+      description: |
+        Reads the single shared e-hentai account's `/mytags` page and returns
+        every user tag on it. Nothing is stored locally: the list is shared
+        state between this server and the Android app, so a change made in one
+        client is visible in the other on the next poll.
+
+        Requires a live EH session (401 `SESSION_EXPIRED` when the login has
+        lapsed) and a closed circuit breaker (503 `EH_UNAVAILABLE` when it is
+        open). Neither case triggers a probe.
+      responses:
+        '200':
+          description: All user tags of the account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchedTagListResponse'
+        '401':
+          description: EH session expired or absent (code=SESSION_EXPIRED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '503':
+          description: EH platform unreachable, circuit breaker open (code=EH_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/watched/add:
+    post:
+      tags: [Subscription]
+      operationId: addWatchedTag
+      summary: Create a user tag, optionally watching and hiding it
+      description: |
+        Submits the EH "add tag" form and returns the whole refreshed list (EH
+        answers with the full page, so no follow-up GET is needed). `name` is
+        URL-encoded server-side; the tag is watched by default because the
+        endpoint exists to subscribe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddWatchedTagRequest'
+      responses:
+        '200':
+          description: Refreshed tag list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchedTagListResponse'
+        '400':
+          description: Validation failure (blank or over-long name)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: EH session expired or absent (code=SESSION_EXPIRED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '503':
+          description: EH platform unreachable, circuit breaker open (code=EH_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/watched/delete:
+    post:
+      tags: [Subscription]
+      operationId: deleteWatchedTag
+      summary: Delete a user tag by name and return the refreshed list
+      description: |
+        EH deletes tags through its "mass modify" branch, which addresses rows
+        by numeric id, so the server reads the list first, resolves the name to
+        a row and then submits. An unknown name is an idempotent no-op that
+        returns the current list.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteWatchedTagRequest'
+      responses:
+        '200':
+          description: Refreshed tag list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchedTagListResponse'
+        '400':
+          description: Validation failure (blank or over-long name)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: EH session expired or absent (code=SESSION_EXPIRED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '503':
+          description: EH platform unreachable, circuit breaker open (code=EH_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
 # ==============================================================
 # Components
 # ==============================================================
@@ -6303,6 +6437,77 @@ components:
       properties:
         enabled:
           type: boolean
+
+    # ----------------------------------------------------------
+    # Subscription
+    # ----------------------------------------------------------
+    WatchedTagDto:
+      type: object
+      required: [name, tagName, watched, hidden]
+      description: >
+
+        One EH user tag. `name` is the request-body shape (feed it back to
+        /watched/delete); `tagName` mirrors the EH page and core parser field
+        so clients that render EH data keep one naming.
+      properties:
+        name:
+          type: string
+          description: Tag name, e.g. `language:chinese`
+        tagName:
+          type: string
+          description: Same value as `name`, EH field naming
+        watched:
+          type: boolean
+          description: EH `tagwatch` checkbox state (feeds the subscription feed)
+        hidden:
+          type: boolean
+          description: EH `taghide` checkbox state
+        color:
+          type: string
+          nullable: true
+          description: Row colour, null when the account left it unset
+        tagWeight:
+          type: integer
+          nullable: true
+          description: EH sort weight, null when unset (server default 10)
+
+    WatchedTagListResponse:
+      type: object
+      required: [tags]
+      description: Whole refreshed tag list (EH answers each submit with the full page).
+      properties:
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/WatchedTagDto'
+
+    AddWatchedTagRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+          description: Tag name, encoded server-side
+        watch:
+          type: boolean
+          default: true
+          description: Set the watch flag (subscription); false registers without subscribing
+        hidden:
+          type: boolean
+          default: false
+          description: Hide the tag in the watched list (EH taghide)
+
+    DeleteWatchedTagRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+          description: Name of the tag to remove; unknown names are a no-op
 
     # ----------------------------------------------------------
     # Integrity

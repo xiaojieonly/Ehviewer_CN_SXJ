@@ -36,6 +36,7 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
     label: '服务器',
     items: [
       { path: '/settings/server/download', label: '下载', icon: 'download-dark' },
+      { path: '/subscription-inbox', label: '订阅收件箱', icon: 'archive-hh-primary' },
       { path: '/settings/server/integrity', label: '完整性', icon: 'check-all-dark' },
       { path: '/settings/server/filter-slots', label: '筛选槽位', icon: 'magnify-dark' },
       { path: '/settings/server/server', label: '缓存与存储', icon: 'settings-dark' },
@@ -43,7 +44,11 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       { path: '/settings/server/backup', label: '备份', icon: 'download-box-dark' },
       { path: '/settings/server/devices', label: '设备', icon: 'mobile-hand-left' },
       { path: '/settings/server/eh', label: 'EH 会话', icon: 'cookie-brown' },
+      // autoharvest §5：订阅规则管理（规则列表/添加编辑/立即刷新）与 EH watched tags（共享账号状态）。
+      { path: '/settings/server/subscription', label: '订阅规则', icon: 'eh-subscription-black' },
+      { path: '/settings/server/watched', label: 'EH 订阅标签', icon: 'top-lists' },
       { path: '/settings/server/access', label: '访问', icon: 'sec-primary' },
+      { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
       { path: '/settings/server/processing', label: '图像处理', icon: 'similar-primary' },
       { path: '/settings/server/advanced', label: '高级', icon: 'dots-vertical-secondary-dark' },
       { path: '/settings/server/about', label: '关于', icon: 'info-dark' },

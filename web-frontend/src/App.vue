@@ -103,6 +103,7 @@ const routeToNav: Record<string, string> = {
   '/history': 'history',
   '/downloads': 'downloads',
   '/recycle': 'recycle',
+  '/subscription-inbox': 'inbox',
   '/settings': 'settings',
   '/search': 'homepage',
 }

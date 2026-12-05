@@ -24,6 +24,7 @@ class SiteSessionManagerTest {
     private lateinit var ehSessionRepo: EhSessionRepository
     private lateinit var manager: SiteSessionManager
     private var savedGallerySite: Int = 0
+    private var savedLogin: Boolean = false
     private var keyPath: String = ""
 
     /** v4：ehSession 行由服务器统一打戳——用真实 SyncClock 断言落库水位。 */
@@ -53,6 +54,8 @@ class SiteSessionManagerTest {
         // restore the prior value afterwards so tests stay hermetic.
         savedGallerySite = Settings.getGallerySite()
         Settings.setGallerySite(Settings.SITE_E)
+        savedLogin = Settings.isLogin()
+        Settings.setLoginState(false)
         serverConfig = mock(ServerConfigService::class.java)
         `when`(serverConfig.getBoolean(anyString(), anyBoolean())).thenReturn(false)
         `when`(serverConfig.get(anyString(), anyString())).thenReturn("")
@@ -73,6 +76,7 @@ class SiteSessionManagerTest {
     @AfterEach
     fun tearDown() {
         Settings.setGallerySite(savedGallerySite)
+        Settings.setLoginState(savedLogin)
     }
 
     private fun identityCookie(name: String, expiresAt: Long): Cookie =
@@ -163,6 +167,73 @@ class SiteSessionManagerTest {
         assertFalse(manager.hasSignedIn())
         assertTrue(manager.cookieStore.getAll().isEmpty())
         assertEquals(SiteSessionManager.SessionState.SIGNED_OUT, manager.getStatus().state)
+    }
+
+    // ==================== 核心 Settings.isLogin 镜像 ====================
+    //
+    // 核心 SiteEngine 的 watched-tag 三方法都以 `if (!Settings.isLogin()) return null;`
+    // 开头，本管理器若不把真实会话状态推过去，已登录的服务器也永远进不了 /mytags。
+
+    @Test
+    fun `valid session flips the core login flag on`() {
+        addValidSession()
+        assertEquals(SiteSessionManager.SessionState.VALID, manager.getStatus().state)
+        assertTrue(Settings.isLogin())
+    }
+
+    @Test
+    fun `expired session leaves the core login flag off`() {
+        addExpiredSession()
+        assertEquals(SiteSessionManager.SessionState.EXPIRED, manager.getStatus().state)
+        assertFalse(Settings.isLogin(), "过期 cookie 也认证不了请求，不能算登录")
+    }
+
+    @Test
+    fun `signOut flips the core login flag off`() {
+        addValidSession()
+        // 直接写 cookieStore 不是一次「状态转移」，先让一次状态观测把标志位打开。
+        assertEquals(SiteSessionManager.SessionState.VALID, manager.getStatus().state)
+        assertTrue(Settings.isLogin())
+
+        manager.signOut()
+
+        assertFalse(Settings.isLogin())
+    }
+
+    @Test
+    fun `sync-applied session flips the core login flag on`() {
+        manager.applySyncEhSession(syncSession(lastModified = 10_000, cookies = identityPair()), "android-test")
+        assertTrue(Settings.isLogin())
+    }
+
+    @Test
+    fun `sync tombstone flips the core login flag off`() {
+        manager.applySyncEhSession(syncSession(lastModified = 10_000, cookies = identityPair()), "android-test")
+        assertTrue(Settings.isLogin())
+
+        manager.applySyncEhSession(syncSession(lastModified = 20_000, deleted = true), "android-other")
+
+        assertFalse(Settings.isLogin())
+    }
+
+    @Test
+    fun `restorePersistedSession flips the core login flag on`() {
+        manager.applySyncEhSession(syncSession(lastModified = 10_000, cookies = identityPair()), "android-test")
+        Settings.setLoginState(false)
+
+        val config = SiteCoreConfigProperties()
+        config.security.encryptionKeyPath = keyPath
+        val restarted = SiteSessionManager(
+            WebProxyManager(serverConfig),
+            serverConfig,
+            ehSessionRepo,
+            EncryptionService(),
+            config,
+            syncClock,
+        )
+        restarted.restorePersistedSession()
+
+        assertTrue(Settings.isLogin(), "启动恢复必须先于首个请求把标志位打开")
     }
 
     @Test

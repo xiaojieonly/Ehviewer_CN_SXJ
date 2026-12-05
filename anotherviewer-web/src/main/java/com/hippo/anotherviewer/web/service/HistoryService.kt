@@ -5,7 +5,10 @@ import com.hippo.anotherviewer.web.config.PrivacyMaskFilter
 import com.hippo.anotherviewer.web.dto.HistoryItem
 import com.hippo.anotherviewer.web.dto.HistoryListResponse
 import com.hippo.anotherviewer.web.entity.HistoryInfoEntity
+import com.hippo.anotherviewer.web.feedback.UserActionEvent
+import com.hippo.anotherviewer.web.feedback.FeedbackService
 import com.hippo.anotherviewer.web.repository.HistoryInfoRepository
+import org.springframework.context.ApplicationEventPublisher
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -18,6 +21,9 @@ class HistoryService(
     // 保证落库水位全局单调、与 pull 的 since 语义一致。可空缺省仅为既有直构
     // 测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
+    // 功能③（反馈闭环）：阅读进度是强正向信号，写成功时发一行事件给采集器。
+    // 可空缺省理由同 syncClock——既有直构测试不改。
+    private val eventPublisher: ApplicationEventPublisher? = null,
 ) {
 
     private val logger = org.slf4j.LoggerFactory.getLogger(HistoryService::class.java)
@@ -162,6 +168,11 @@ class HistoryService(
                 this.lastModified = stamp()
             }
             historyRepository.save(entity)
+        }
+        // 功能③（反馈闭环）：明确带进度的写入 = 真实阅读（强正向信号）。内部落历史
+        // 等 page=null 路径不算阅读行为，故按 page 判空而不是无条件发。
+        if (page != null) {
+            eventPublisher?.publishEvent(UserActionEvent(gid, FeedbackService.ACTION_READ))
         }
     }
 

@@ -43,6 +43,7 @@ function settingsFixture(): Settings {
       password: '',
       proxyPasswordSet: false,
     },
+    // llm 为可选段（旧服务器不下发）——fixture 不含它，类型仍须通过。
   }
 }
 
