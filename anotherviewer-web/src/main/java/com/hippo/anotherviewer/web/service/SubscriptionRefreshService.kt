@@ -265,6 +265,7 @@ class SubscriptionRefreshService(
             token = info.token
             title = info.title?.take(512)
             titleJpn = info.titleJpn?.take(512)
+            thumb = info.thumb?.take(512)
             simpleTags = info.simpleTags?.joinToString(",")
             category = info.category
             rating = info.rating

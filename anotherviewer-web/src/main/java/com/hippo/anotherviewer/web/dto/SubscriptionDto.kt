@@ -109,6 +109,8 @@ data class CandidateDto(
     val token: String?,
     val title: String?,
     val titleJpn: String?,
+    /** 封面缩略图（站点绝对 URL；收件箱经 /api/v1/image/proxy 改写后展示）。 */
+    val thumb: String?,
     val simpleTags: List<String>,
     val category: Int,
     val rating: Float,

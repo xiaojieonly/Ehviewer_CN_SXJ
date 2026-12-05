@@ -1,4 +1,4 @@
-﻿<!--
+<!--
   ServerSubscriptionSettings.vue — 设置面板「订阅规则」页（autoharvest 功能①，plan-2026-11-29 §5）。
 
   订阅规则 = 服务器周期拉取 EH 流（订阅标签/关键词/排行榜）→ 规则引擎布尔分流
@@ -210,6 +210,26 @@
                 placeholder="0 = 不筛"
                 @update:model-value="(v) => onNumericInput('excludeCategory', v)"
               />
+              <div class="dialog__params dialog__params--grid">
+                <AppTextField
+                  v-model="draft.language"
+                  label="语言（可选）"
+                  placeholder="english / chinese"
+                />
+                <AppTextField
+                  v-model="draft.uploader"
+                  label="上传者（可选）"
+                  placeholder="完全匹配，留空不筛"
+                />
+              </div>
+              <AppTextField
+                v-model="draft.titleRegex"
+                label="标题正则（可选）"
+                placeholder="例如：^\s*\[中文\]"
+              />
+              <p class="dialog__hint">
+                语言/上传者/正则为客户端后置过滤，不参与 EH 服务端查询；留空即不启用该谓词。
+              </p>
             </template>
             <template v-else>
               <p class="dialog__hint">
@@ -525,6 +545,9 @@ interface RuleDraft {
   includeTagsText: string
   excludeTagsText: string
   excludeCategory: number | null
+  language: string
+  uploader: string
+  titleRegex: string
   llmHint: string
   label: number | null
   intervalOverride: number | null
@@ -553,6 +576,9 @@ function emptyDraft(): RuleDraft {
     includeTagsText: '',
     excludeTagsText: '',
     excludeCategory: null,
+    language: '',
+    uploader: '',
+    titleRegex: '',
     llmHint: '',
     label: null,
     intervalOverride: null,
@@ -597,6 +623,9 @@ function openEdit(rule: SubscriptionRuleRow): void {
   if (typeof p.sort === 'number') draft.sort = p.sort
   if (Array.isArray(p.includeTags) && p.includeTags.length) draft.includeTagsText = p.includeTags.join(', ')
   if (Array.isArray(p.excludeTags) && p.excludeTags.length) draft.excludeTagsText = p.excludeTags.join(', ')
+  if (typeof p.language === 'string') draft.language = p.language
+  if (typeof p.uploader === 'string') draft.uploader = p.uploader
+  if (typeof p.titleRegex === 'string') draft.titleRegex = p.titleRegex
   if (typeof p.category === 'number' && p.category !== 0) draft.excludeCategory = p.category  // SUB_TAG 规则：标签名写入 keyword（后端 params.keyword 即拉取流键）。
   if (rule.kind === 0 && p.keyword) draft.tagName = p.keyword
   draftErrors.name = ''
@@ -658,11 +687,11 @@ function buildPayload(): SubscriptionSaveRequest | null {
     pageFrom: draft.pageFrom ?? 0,
     pageTo: draft.pageTo ?? 0,
     sort: draft.sort,
-    language: null,
-    uploader: null,
+    language: draft.language.trim() || null,
+    uploader: draft.uploader.trim() || null,
     includeTags,
     excludeTags,
-    titleRegex: null,
+    titleRegex: draft.titleRegex.trim() || null,
     llmHint: draft.llmHint.trim() || null,
     enabled: draft.enabled,
     label: draft.label ?? 0,

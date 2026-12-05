@@ -42,6 +42,10 @@ class TriageDecisionEntity {
     @Column(length = 512)
     var titleJpn: String? = null
 
+    /** 封面缩略图（站点绝对 URL；收件箱展示用，可空）。 */
+    @Column(length = 512)
+    var thumb: String? = null
+
     /** 简单标签（逗号连接；与 simpleTags 数组的落库形态对齐）。 */
     @Column(columnDefinition = "TEXT")
     var simpleTags: String? = null

@@ -61,11 +61,18 @@ tags:
     description: Download file integrity (peer hash evidence, page repair, reverify, scrub report)
   - name: Subscription
     description: >
-
-      Auto-subscription rules, triage inbox and the EH-account watched tags the
-      subscription feed draws on (plan 2026-11-29 §5). The `watched` endpoints
-      are thin wrappers over the one shared EH account's `/mytags` page — no
-      local table, no cache.
+      Auto-subscription rules and the EH-account watched tags the subscription
+      feed draws on (plan 2026-11-29 §5). The `watched` endpoints are thin
+      wrappers over the one shared EH account's `/mytags` page — no local table,
+      no cache.
+  - name: Triage
+    description: >
+      LLM judgement inbox over triage_decision rows: batch runs, manual
+      overrides (the gold-standard signal) and the model connectivity probe.
+  - name: Feedback
+    description: >
+      Read-only conversion statistics per rule, projected from client behaviour
+      signals (the L1 feedback loop of plan 2026-11-29 §4.2).
 
 paths:
   # ============================================================
@@ -3436,11 +3443,175 @@ paths:
   # ============================================================
   # Subscription
   # ============================================================
-  # Sibling-owned surfaces under the same controller prefix are documented
-  # alongside: /api/v1/subscription/{list,save,delete/{id},run/{id}} and
-  # /api/v1/subscription/candidates (auto-subscription rules + triage inbox),
-  # plus /api/v1/triage/* and the feedback channel — see
+  # Rule CRUD, the candidate inbox and the watched-tag surface. The LLM
+  # triage endpoints (/api/v1/triage/*) and the feedback read model
+  # (/api/v1/feedback/stats) live below — see
   # docs/plan-2026-11-29-autoharvest-llm-triage.md §5.
+
+  /api/v1/subscription/list:
+    get:
+      tags: [Subscription]
+      operationId: listSubscriptionRules
+      summary: List every surviving subscription rule
+      description: |
+        Rules are returned in id order, tombstones excluded. `params` carries the
+        search参数集 plus the rule-engine predicates (see SubscriptionRuleParams).
+      responses:
+        '200':
+          description: All surviving rules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleListResponse'
+
+  /api/v1/subscription/save:
+    post:
+      tags: [Subscription]
+      operationId: saveSubscriptionRule
+      summary: Create or update a subscription rule
+      description: |
+        `id` absent = create (duplicate name → 409 `RULE_NAME_EXISTS`); `id`
+        present = update (missing → 404 `RULE_NOT_FOUND`, a tombstoned name is
+        revived instead). Search params are flat in the body, not nested.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionSaveRequest'
+      responses:
+        '200':
+          description: The stored rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleDto'
+        '400':
+          description: Validation failure or out-of-range kind (code=KIND_INVALID)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '404':
+          description: Update targeted a missing rule (code=RULE_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '409':
+          description: Duplicate rule name (code=RULE_NAME_EXISTS)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/delete/{id}:
+    post:
+      tags: [Subscription]
+      operationId: deleteSubscriptionRule
+      summary: Tombstone a subscription rule
+      description: |
+        Sets `deleted` and bumps `lastModified`; the seen watermark is kept for
+        audit. Deleting an already-tombstoned rule is an idempotent 200.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The tombstoned rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleDto'
+        '404':
+          description: Rule missing (code=RULE_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/run/{id}:
+    post:
+      tags: [Subscription]
+      operationId: runSubscriptionRule
+      summary: Refresh one rule now
+      description: |
+        Submits a `SUBSCRIPTION_REFRESH` job scoped to this rule (202 + jobId;
+        progress on `/topic/jobs/all`). A manual run bypasses the per-rule due
+        check but still honours the breaker, session and budget gates.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobSubmitResponse'
+        '400':
+          description: Rule is tombstoned (code=RULE_DELETED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '404':
+          description: Rule missing (code=RULE_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '409':
+          description: A refresh job is already running (code=SUBSCRIPTION_REFRESH_RUNNING)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/candidates:
+    get:
+      tags: [Subscription]
+      operationId: listCandidates
+      summary: Candidate inbox (triage_decision rows, newest first)
+      description: |
+        Paged by **offset/limit** (unlike the page-numbered gallery lists). The
+        `state` filter accepts all/pending/accepted/rejected/skip; the response
+        is the usual `{success, data, total}` envelope.
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            default: all
+            enum: [all, pending, accepted, rejected, skip]
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: Candidate page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateListResponse'
 
   /api/v1/subscription/watched:
     get:
@@ -3555,6 +3726,171 @@ paths:
                 $ref: '#/components/schemas/ApiErrorEnvelope'
         '503':
           description: EH platform unreachable, circuit breaker open (code=EH_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  # ============================================================
+  # Triage (LLM judgement inbox — plan §3/§5)
+  # ============================================================
+  /api/v1/triage/inbox:
+    get:
+      tags: [Triage]
+      operationId: triageInbox
+      summary: Judge inbox over triage_decision rows (newest first)
+      description: |
+        Same row shape as /subscription/candidates, but a strict `state` enum:
+        an unknown value is 400 `STATE_INVALID` rather than silently "all".
+        `skip` reaches rows where the model's output was unusable.
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            default: all
+            enum: [all, pending, accepted, rejected, skip]
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: Candidate page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateListResponse'
+        '400':
+          description: Unknown state value (code=STATE_INVALID)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/triage/decide/{gid}:
+    post:
+      tags: [Triage]
+      operationId: triageDecide
+      summary: Override the verdict of one candidate by hand
+      description: |
+        The gold-standard signal: rewrites the row with source=manual and the
+        submitted verdict, and resets `actedOn` to null (manual decisions are
+        advisory — they do not start a download). Only existing, non-tombstoned
+        rows can be re-judged.
+      parameters:
+        - name: gid
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriageDecideRequest'
+      responses:
+        '200':
+          description: The re-judged row
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateDto'
+        '400':
+          description: Validation failure or tombstoned candidate (code=CANDIDATE_DELETED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '404':
+          description: No candidate for that gid (code=CANDIDATE_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/triage/run:
+    post:
+      tags: [Triage]
+      operationId: runTriage
+      summary: Submit a batch LLM triage job
+      description: 202 + jobId; the existing `LLM_TRIAGE` single-active guard answers 409.
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobSubmitResponse'
+        '409':
+          description: A triage job is already running (code=LLM_TRIAGE_RUNNING)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/triage/test:
+    post:
+      tags: [Triage]
+      operationId: testTriageLlm
+      summary: Probe the configured model with one tiny completion
+      description: |
+        Always 200 — success and failure both ride in the body (`{success,
+        latencyMs, error}`), mirroring /proxy/test. Costs one real API call, so
+        it is manual only.
+      responses:
+        '200':
+          description: Probe result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriageTestResponse'
+
+  # ============================================================
+  # Feedback (rule conversion read model — plan §4.2 L1)
+  # ============================================================
+  /api/v1/feedback/stats:
+    get:
+      tags: [Feedback]
+      operationId: feedbackStats
+      summary: Rule conversion statistics
+      description: |
+        Read-only projection over behaviour signals collected from clients.
+        Omitting `ruleId` returns every surviving rule; an unknown `ruleId` is
+        404 `RULE_NOT_FOUND` (distinct from a known rule with zero samples,
+        which returns an empty list).
+      parameters:
+        - name: ruleId
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Statistics rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeedbackStatsResponse'
+        '400':
+          description: Non-positive ruleId (code=RULE_ID_INVALID)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '404':
+          description: Unknown or tombstoned rule (code=RULE_NOT_FOUND)
           content:
             application/json:
               schema:
@@ -6441,6 +6777,338 @@ components:
     # ----------------------------------------------------------
     # Subscription
     # ----------------------------------------------------------
+    SubscriptionRuleParams:
+      type: object
+      description: >
+        Rule payload: the quick-search parameter set followed by the server-side
+        rule-engine predicates. `category` is the client's *exclude* bitmask
+        (same semantics as quick_search) and is inverted server-side into f_cats.
+      properties:
+        keyword:
+          type: string
+          nullable: true
+          description: Keyword for KEYWORD/SUB_TAG rules (SUB_TAG carries the tag name)
+        category:
+          type: integer
+          default: 0
+          description: Exclude bitmask; 0 = no category predicate
+        advanceSearch:
+          type: integer
+          default: 0
+        minRating:
+          type: integer
+          default: 0
+          description: Minimum rating (0 = unset)
+        pageFrom:
+          type: integer
+          default: 0
+        pageTo:
+          type: integer
+          default: 0
+        sort:
+          type: integer
+          default: 0
+          description: EH sort mode
+        language:
+          type: string
+          nullable: true
+          description: Language predicate, uppercase ISO 639-1 (e.g. EN, ZH); null = unset
+        uploader:
+          type: string
+          nullable: true
+          description: Case-insensitive uploader predicate; null = unset
+        includeTags:
+          type: array
+          items:
+            type: string
+          description: simpleTags must contain every entry
+        excludeTags:
+          type: array
+          items:
+            type: string
+          description: simpleTags must contain none of the entries
+        titleRegex:
+          type: string
+          nullable: true
+          description: Optional case-insensitive title regex; null = unset
+
+    SubscriptionRuleDto:
+      type: object
+      required: [id, name, kind, params, enabled, label, lastRunAt, time, lastModified]
+      description: Stored rule (list/save/delete responses). `params` is an object here.
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        kind:
+          type: integer
+          description: 0=SUB_TAG, 1=KEYWORD, 2=TORRENT, 3=TOPLIST
+        params:
+          $ref: '#/components/schemas/SubscriptionRuleParams'
+        llmHint:
+          type: string
+          nullable: true
+          description: One-line LLM triage hint attached to this rule
+        enabled:
+          type: boolean
+        label:
+          type: integer
+          description: Download label enum value applied to accepted galleries
+        intervalOverride:
+          type: integer
+          nullable: true
+          description: >
+            Per-rule refresh interval in minutes. Only ever *lengthens* the
+            effective interval (the scheduler takes max with the global one,
+            floored at 15); null = follow the global interval.
+        lastRunAt:
+          type: integer
+          format: int64
+        lastResult:
+          type: string
+          nullable: true
+          description: Last run outcome tag (e.g. BUDGET, NOT_DUE, FAILED)
+        cursor:
+          type: string
+          nullable: true
+          description: Incremental refresh watermark (server-maintained)
+        time:
+          type: integer
+          format: int64
+        lastModified:
+          type: integer
+          format: int64
+
+    SubscriptionSaveRequest:
+      type: object
+      required: [name, kind]
+      description: Save body — search params are flat here, not nested under `params`.
+      properties:
+        id:
+          type: integer
+          format: int64
+          nullable: true
+          description: Omit to create, supply to update
+        name:
+          type: string
+          maxLength: 256
+          minLength: 1
+        kind:
+          type: integer
+          minimum: 0
+          maximum: 3
+          default: 1
+        keyword:
+          type: string
+          nullable: true
+        category:
+          type: integer
+          default: 0
+        advanceSearch:
+          type: integer
+          default: 0
+        minRating:
+          type: integer
+          default: 0
+        pageFrom:
+          type: integer
+          default: 0
+        pageTo:
+          type: integer
+          default: 0
+        sort:
+          type: integer
+          default: 0
+        language:
+          type: string
+          nullable: true
+        uploader:
+          type: string
+          nullable: true
+        includeTags:
+          type: array
+          items:
+            type: string
+        excludeTags:
+          type: array
+          items:
+            type: string
+        titleRegex:
+          type: string
+          nullable: true
+        llmHint:
+          type: string
+          nullable: true
+          maxLength: 512
+        enabled:
+          type: boolean
+          default: true
+        label:
+          type: integer
+          default: 0
+        intervalOverride:
+          type: integer
+          nullable: true
+          minimum: 15
+
+    CandidateDto:
+      type: object
+      required: [id, gid, simpleTags, category, rating, pages, source, verdict, confidence, costTokens, createdAt]
+      description: >
+        Inbox row (triage_decision). `source` records provenance:
+        rule / llm / manual — `manual` rows are the gold-standard signal written
+        by POST /triage/decide/{gid}.
+      properties:
+        id:
+          type: integer
+          format: int64
+        gid:
+          type: integer
+          format: int64
+        token:
+          type: string
+          nullable: true
+        title:
+          type: string
+          nullable: true
+        titleJpn:
+          type: string
+          nullable: true
+        thumb:
+          type: string
+          nullable: true
+          description: Cover URL (site host); clients route it through /api/v1/image/proxy
+        simpleTags:
+          type: array
+          items:
+            type: string
+        category:
+          type: integer
+        rating:
+          type: number
+          format: float
+        pages:
+          type: integer
+        source:
+          type: string
+          enum: [rule, llm, manual]
+        verdict:
+          type: string
+          enum: [PENDING, ACCEPT, REJECT, SKIP]
+        confidence:
+          type: number
+          format: float
+        rationale:
+          type: string
+          nullable: true
+        model:
+          type: string
+          nullable: true
+        costTokens:
+          type: integer
+        createdAt:
+          type: integer
+          format: int64
+        actedOn:
+          type: integer
+          format: int64
+          nullable: true
+        subscriptionId:
+          type: integer
+          format: int64
+          nullable: true
+
+    CandidateListResponse:
+      type: object
+      required: [success, data, total]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CandidateDto'
+        total:
+          type: integer
+          format: int64
+
+    SubscriptionRuleListResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionRuleDto'
+
+    TriageDecideRequest:
+      type: object
+      required: [verdict]
+      description: >
+        Manual override body. Only ACCEPT/REJECT: SKIP is the server fallback for
+        unusable model output and PENDING is the initial row state, so neither is
+        a human verdict.
+      properties:
+        verdict:
+          type: string
+          enum: [ACCEPT, REJECT]
+        reason:
+          type: string
+          maxLength: 512
+          description: Optional rationale stored on the row
+
+    TriageTestResponse:
+      type: object
+      required: [success, latencyMs, error]
+      description: Model probe result; always HTTP 200, outcome rides in the body.
+      properties:
+        success:
+          type: boolean
+        latencyMs:
+          type: integer
+          format: int64
+        error:
+          type: string
+          description: Failure reason, empty string on success
+
+    RuleFeedbackStatsDto:
+      type: object
+      required: [ruleId, ruleName, acceptCount, actedOnCount, ignoredCount, conversionRate]
+      description: >
+        Per-rule conversion row. conversionRate is divide-by-zero protected
+        server-side; ignoredCount counts acceptance that saw no action inside the
+        ignore window and is disjoint from actedOnCount.
+      properties:
+        ruleId:
+          type: integer
+          format: int64
+        ruleName:
+          type: string
+        acceptCount:
+          type: integer
+        actedOnCount:
+          type: integer
+        ignoredCount:
+          type: integer
+        conversionRate:
+          type: number
+          format: float
+
+    FeedbackStatsResponse:
+      type: object
+      required: [success, stats]
+      properties:
+        success:
+          type: boolean
+        stats:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuleFeedbackStatsDto'
+
     WatchedTagDto:
       type: object
       required: [name, tagName, watched, hidden]

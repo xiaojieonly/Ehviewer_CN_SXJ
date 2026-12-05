@@ -202,6 +202,7 @@ class LlmTriageService(
             token = info.token?.take(128)
             title = info.title?.take(512)
             titleJpn = info.titleJpn?.take(512)
+            thumb = info.thumb?.take(512)
             simpleTags = info.simpleTags?.joinToString(",")?.take(2048)
             category = info.category
             rating = info.rating
