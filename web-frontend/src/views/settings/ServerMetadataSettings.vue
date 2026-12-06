@@ -5,11 +5,12 @@
   页面只做三件事：
     ① 开关 + 节奏（settingsApi metadata 段，600ms 防抖 PUT，失败回滚）；
     ② 候选量与上一轮结果（metadataApi.getStatus，进页拉一次、跑完再拉）；
-    ③ 两段式巡检：先 dry-run 抽样预览（metadataApi.preview，默认 100 条），
-       再按实际统计确认提交真实巡检（metadataApi.repair → 轮询 jobsApi.getJob）。
+    ③ 一键全量巡检（metadataApi.repair 不传 limit → 跑库内全部候选；轮询
+       jobsApi.getJob 到终态）。
 
-  dry-run 与真实巡检共用同一套 worker——预览看到的就是「跑全量会改多少」的
-  同口径量级，不是另写一套估算逻辑。
+  走的是全量而不是抽样预览：回看窗口已经把候选夹到「最近 N 天改过的行」，
+  再抽 100 条只省几秒，却看不出真实规模；全量是异步任务，进度条本身就顶掉了
+  抽样预览「先看看量级」的作用。
 
   **评论并在这页**（2026-12-06）：评论是元数据的一部分，同一次详情页就能拿全，
   不走第二套排程。页面里只有它的重抓窗口（commentRefreshDays）与到期量。
@@ -116,37 +117,22 @@
         <PrefCard>
           <PrefRow
             icon="magnify-dark"
-            title="第一段：抽样预览"
-            summary="同步 dry-run 100 条，只读不写库——先看看量级"
+            title="全量巡检"
+            summary="按回看窗口扫全部候选行，补空位并抓到期评论；异步执行，可关页面"
           >
             <button
               type="button"
-              class="metadata-settings__action"
-              :disabled="previewing || running"
-              @click="runPreview"
+              class="metadata-settings__action metadata-settings__action--primary"
+              :disabled="running"
+              @click="applyRepair"
             >
-              {{ previewing ? '预演中…' : '预演（dry-run）' }}
+              {{ running ? '巡检中…' : '立即巡检' }}
             </button>
           </PrefRow>
 
-          <template v-if="preview">
-            <PrefRow icon="magnify-dark" title="预览结果" summary="按该比例放大即为全量规模">
-              <span class="metadata-settings__value metadata-settings__value--wide">
-                查 {{ preview.rowsExamined }} 条，可补 {{ preview.rowsChanged }} 条 ·
-                {{ fieldSummary(preview) || '无字段差异' }}
-              </span>
-            </PrefRow>
-            <PrefRow icon="magnify-dark" title="第二段：确认应用" summary="真实写库；可重复执行（幂等，只补空位）">
-              <button
-                type="button"
-                class="metadata-settings__action metadata-settings__action--primary"
-                :disabled="running"
-                @click="applyRepair"
-              >
-                {{ running ? '巡检中…' : '确认应用' }}
-              </button>
-            </PrefRow>
-          </template>
+          <p v-if="candidateTotal !== null" class="metadata-settings__hint">
+            本次将扫 {{ candidateTotal }} 行{{ commentDueHint }}
+          </p>
 
           <p v-if="jobProgress !== null" class="metadata-settings__progress" role="status">
             {{ jobStage }} · {{ jobProgress }}%
@@ -154,6 +140,9 @@
           <p v-if="runResult" class="metadata-settings__progress" role="status">
             完成：查 {{ runResult.rowsExamined }} 条，补 {{ runResult.rowsChanged }} 条，请求
             {{ runResult.requests }} 次{{ runResult.blocked ? '（熔断中，已跳过）' : '' }}
+            <span v-if="runResult.rowsChanged" class="metadata-settings__fields">
+              · {{ fieldSummary(runResult) }}
+            </span>
           </p>
         </PrefCard>
       </section>
@@ -213,8 +202,6 @@ const lookbackDraft = ref(7)
 const commentDraft = ref(7)
 const status = ref<Awaited<ReturnType<typeof metadataApi.getStatus>> | null>(null)
 
-const previewing = ref(false)
-const preview = ref<MetadataRepairStats | null>(null)
 const running = ref(false)
 const jobProgress = ref<number | null>(null)
 const jobStage = ref('巡检中')
@@ -303,24 +290,12 @@ function commitCommentWindow(): void {
   persist()
 }
 
-async function runPreview(): Promise<void> {
-  previewing.value = true
-  runResult.value = null
-  try {
-    preview.value = await metadataApi.preview(SCOPE, settings.lookbackDays || undefined)
-  } catch (error) {
-    console.error('[ServerMetadataSettings] preview failed', error)
-    showSnack('预演失败——服务器不可达或 EH 熔断中')
-  } finally {
-    previewing.value = false
-  }
-}
-
 async function applyRepair(): Promise<void> {
   running.value = true
   runResult.value = null
   jobProgress.value = 0
   try {
+    // 不传 limit：跑回看窗口内的全部候选（无回看 = 全库）。
     const submitted = await metadataApi.repair({
       scope: SCOPE,
       sinceDays: settings.lookbackDays,
@@ -346,7 +321,6 @@ function pollJob(jobId: string): void {
           showSnack(job.error ?? '巡检失败')
         } else {
           runResult.value = (job.result as MetadataRepairStats | null) ?? null
-          preview.value = null
         }
         void loadStatus()
         return
@@ -375,6 +349,18 @@ function fieldSummary(stats: MetadataRepairStats): string {
     .map(([field, count]) => `${field} ${count}`)
     .join(' / ')
 }
+
+/** 当前按回看窗口统计的候选总量（下载库 + 历史库）；未加载到状态时为 null。 */
+const candidateTotal = computed(() => {
+  if (!status.value) return null
+  return status.value.downloadCandidates + status.value.historyCandidates
+})
+
+/** 到期评论量的旁注——它们是本次最贵的那部分（要逐条打详情页）。 */
+const commentDueHint = computed(() => {
+  const due = status.value?.commentCandidates ?? 0
+  return due > 0 ? `，其中 ${due} 条评论到期（会改走详情页）` : ''
+})
 
 /* --------------------------------- chrome --------------------------------- */
 
@@ -534,6 +520,19 @@ async function loadStatus(): Promise<void> {
   font-size: clamp(12px, 13px, 15px);
   font-variant-numeric: tabular-nums;
   color: var(--color-light-green-600, #7cb342);
+}
+
+.metadata-settings__hint {
+  margin: 0;
+  padding: 0 var(--keyline-margin, 16px) 10px;
+  font-size: clamp(11px, 12px, 14px);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-color-secondary);
+}
+
+.metadata-settings__fields {
+  color: var(--text-color-secondary);
 }
 
 .metadata-settings__note {

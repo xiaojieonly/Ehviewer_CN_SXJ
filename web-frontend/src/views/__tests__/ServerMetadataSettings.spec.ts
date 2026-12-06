@@ -140,7 +140,7 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
       '待补条目',
       '待重抓评论',
       '上一轮',
-      '第一段：抽样预览',
+      '全量巡检',
     ])
     expect(w.find('select').exists()).toBe(false)
     expect(w.find('.switch').exists()).toBe(false)
@@ -216,22 +216,16 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
     expect(w.find<HTMLInputElement>('input[aria-label="评论重抓窗口（天）"]').element.value).toBe('365')
   })
 
-  it('previews dry-run first, then submits and polls the real repair job', async () => {
+  it('submits a full repair job in one click and polls it to completion', async () => {
     const w = await mountView()
 
-    // 所有按钮里第一个是「预演（dry-run）」。
-    const previewButton = w.findAll('button').find((b) => b.text().includes('预演'))!
-    await previewButton.trigger('click')
+    // 候选量由 status 派生，先给出「将扫多少行」的旁注。
     await vi.advanceTimersByTimeAsync(0)
+    expect(w.text()).toContain('本次将扫 15 行')
 
-    expect(metadataApi.preview).toHaveBeenCalledWith('all', 7)
-    expect(w.text()).toContain('可补 9 条')
-    expect(w.text()).toContain('titleJpn 9')
+    const runButton = w.findAll('button').find((b) => b.text().includes('立即巡检'))!
 
-    // 预览出现后才有确认按钮（两段式）。
-    expect(w.text()).toContain('确认应用')
-    expect(metadataApi.repair).not.toHaveBeenCalled()
-
+    // 轮询在提交后立刻发生，桩必须提前排好。
     vi.mocked(jobsApi.getJob)
       .mockResolvedValueOnce(jobFixture({ percent: 88, stage: '历史库' }))
       .mockResolvedValueOnce(
@@ -242,10 +236,11 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
         }),
       )
 
-    const applyButton = w.findAll('button').find((b) => b.text().includes('确认应用'))!
-    await applyButton.trigger('click')
+    await runButton.trigger('click')
     await vi.advanceTimersByTimeAsync(0)
 
+    // 不再有抽样预览：点一次就提交，且不传 limit（= 全量）。
+    expect(metadataApi.preview).not.toHaveBeenCalled()
     expect(metadataApi.repair).toHaveBeenCalledWith({ scope: 'all', sinceDays: 7 })
 
     // 首次轮询立即发生：进度按任务 stage/percent 呈现。
@@ -257,28 +252,23 @@ describe('ServerMetadataSettings (元数据巡检)', () => {
     expect(metadataApi.getStatus).toHaveBeenCalledTimes(2)
   })
 
-  it('reports a preview failure through the snackbar without clearing the form', async () => {
+  it('previews the comment backlog in the candidate hint', async () => {
+    vi.mocked(metadataApi.getStatus).mockResolvedValue(
+      statusFixture({ downloadCandidates: 4, historyCandidates: 0, commentCandidates: 6 }),
+    )
     const w = await mountView()
-    vi.mocked(metadataApi.preview).mockRejectedValue(new Error('boom'))
-
-    const previewButton = w.findAll('button').find((b) => b.text().includes('预演'))!
-    await previewButton.trigger('click')
     await vi.advanceTimersByTimeAsync(0)
 
-    expect(w.text()).toContain('预演失败')
-    expect(w.text()).not.toContain('确认应用')
+    expect(w.text()).toContain('本次将扫 4 行')
+    expect(w.text()).toContain('其中 6 条评论到期')
   })
 
   it('surfaces the 409 when another repair job is already running', async () => {
     const w = await mountView()
-    vi.mocked(metadataApi.preview).mockResolvedValue(statsFixture())
     vi.mocked(metadataApi.repair).mockRejectedValue(new Error('409'))
 
-    const previewButton = w.findAll('button').find((b) => b.text().includes('预演'))!
-    await previewButton.trigger('click')
-    await vi.advanceTimersByTimeAsync(0)
-
-    await w.findAll('button').find((b) => b.text().includes('确认应用'))!.trigger('click')
+    const runButton = w.findAll('button').find((b) => b.text().includes('立即巡检'))!
+    await runButton.trigger('click')
     await vi.advanceTimersByTimeAsync(0)
 
     expect(w.text()).toContain('已有一个巡检任务在跑')
