@@ -45,6 +45,7 @@ import com.hippo.ehviewer.client.data.PreviewSet;
 import com.hippo.ehviewer.client.exception.Image509Exception;
 import com.hippo.ehviewer.client.exception.ParseException;
 import com.hippo.ehviewer.client.parser.GalleryDetailParser;
+import com.hippo.ehviewer.client.parser.GalleryMultiPageViewerParser;
 import com.hippo.ehviewer.client.parser.GalleryPageApiParser;
 import com.hippo.ehviewer.client.parser.GalleryPageParser;
 import com.hippo.ehviewer.client.parser.GalleryPageUrlParser;
@@ -172,6 +173,9 @@ public final class SpiderQueen implements Runnable {
     // For download, when it go to mPageStateArray.size(), done
     private volatile int mDownloadPage = -1;
     private final AtomicReference<String> showKey = new AtomicReference<>();
+    private final Object mPageRequestPaceLock = new Object();
+    private long mLastPageRequestTime;
+    private final AtomicBoolean mTriedMultiPageViewer = new AtomicBoolean(false);
 
     private long receiveBytesBefore;
 
@@ -611,15 +615,14 @@ public final class SpiderQueen implements Runnable {
             if (addNeighbor) {
                 mRequestPageQueue2.clear();
                 int[] pageStateArray = mPageStateArray;
-                int size;
+                // Skip preload until page count is known; avoid queuing invalid indexes
                 if (pageStateArray != null) {
-                    size = pageStateArray.length;
-                } else {
-                    size = Integer.MAX_VALUE;
-                }
-                for (int i = index + 1, n = index + 1 + mPreloadNumber; i < n && i < size; i++) {
-                    if (STATE_NONE == getPageState(i)) {
-                        mRequestPageQueue2.add(i);
+                    int size = pageStateArray.length;
+                    int preloadCount = Math.min(mPreloadNumber, Math.max(0, size - index - 1));
+                    for (int i = index + 1, n = index + 1 + preloadCount; i < n && i < size; i++) {
+                        if (STATE_NONE == getPageState(i)) {
+                            mRequestPageQueue2.add(i);
+                        }
                     }
                 }
             }
@@ -665,8 +668,15 @@ public final class SpiderQueen implements Runnable {
                 return;
             }
 
+            int[] pageStateArray = mPageStateArray;
+            int pageCount = pageStateArray != null ? pageStateArray.length : 0;
+            if (pageCount <= 0) {
+                return;
+            }
+            int workerLimit = Math.min(mWorkerMaxCount, pageCount);
+
             try {
-                for (; mWorkerCount < mWorkerMaxCount; mWorkerCount++) {
+                for (; mWorkerCount < workerLimit; mWorkerCount++) {
                     mWorkerPoolExecutor.execute(new SpiderWorker());
                 }
             } catch (OutOfMemoryError outOfMemoryError) {
@@ -899,10 +909,59 @@ public final class SpiderQueen implements Runnable {
         }
     }
 
+    private String getPTokenFromMultiPageViewer(int index, SpiderInfo spiderInfo) {
+        if (!mTriedMultiPageViewer.compareAndSet(false, true)) {
+            synchronized (mPTokenLock) {
+                return spiderInfo.pTokenMap.get(index);
+            }
+        }
+
+        try {
+            String url = EhUrl.getGalleryMultiPageViewerUrl(mGalleryInfo.gid, mGalleryInfo.token);
+            String referer = EhUrl.getGalleryDetailUrl(mGalleryInfo.gid, mGalleryInfo.token);
+            if (DEBUG_PTOKEN) {
+                Log.d(TAG, "Fetch pToken from multi page viewer, url " + url);
+            }
+            Request request = new EhRequestBuilder(url, referer).build();
+            Response response = mHttpClient.newCall(request).execute();
+            String body = response.body().string();
+            List<String> pTokenList = GalleryMultiPageViewerParser.parsePToken(body);
+            if (pTokenList.isEmpty()) {
+                return null;
+            }
+            String pToken;
+            synchronized (mPTokenLock) {
+                for (int i = 0, n = pTokenList.size(); i < n; i++) {
+                    spiderInfo.pTokenMap.put(i, pTokenList.get(i));
+                }
+                pToken = spiderInfo.pTokenMap.get(index);
+            }
+            writeSpiderInfoToLocal(spiderInfo);
+            return pToken;
+        } catch (Throwable e) {
+            ExceptionUtils.throwIfFatal(e);
+            if (DEBUG_PTOKEN) {
+                Log.d(TAG, "Fetch pToken from multi page viewer failed", e);
+            }
+            return null;
+        }
+    }
+
     private String getPTokenFromInternet(int index) {
         SpiderInfo spiderInfo = mSpiderInfo.get();
         if (spiderInfo == null) {
             return null;
+        }
+
+        String pTokenFromMpv = getPTokenFromMultiPageViewer(index, spiderInfo);
+        if (pTokenFromMpv != null) {
+            return pTokenFromMpv;
+        }
+        synchronized (mPTokenLock) {
+            String existing = spiderInfo.pTokenMap.get(index);
+            if (existing != null) {
+                return existing;
+            }
         }
 
         // Check previewIndex
@@ -1242,7 +1301,26 @@ public final class SpiderQueen implements Runnable {
             return pageUrl;
         }
 
+        private void waitBeforePageRequest() {
+            if (mDownloadDelay <= 0) {
+                return;
+            }
+            synchronized (mPageRequestPaceLock) {
+                long now = System.currentTimeMillis();
+                long wait = mDownloadDelay - (now - mLastPageRequestTime);
+                if (wait > 0) {
+                    try {
+                        mPageRequestPaceLock.wait(wait);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                mLastPageRequestTime = System.currentTimeMillis();
+            }
+        }
+
         private GalleryPageParser.Result fetchPageResultFromHtml(int index, String pageUrl) throws Throwable {
+            waitBeforePageRequest();
             GalleryPageParser.Result result = EhEngine.getGalleryPage(null, mHttpClient, pageUrl, mGalleryInfo.gid, mGalleryInfo.token);
             if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
                 // Get 509
@@ -1255,6 +1333,7 @@ public final class SpiderQueen implements Runnable {
         }
 
         private GalleryPageApiParser.Result fetchPageResultFromApi(long gid, int index, String pToken, String showKey, String previousPToken) throws Throwable {
+            waitBeforePageRequest();
             GalleryPageApiParser.Result result = EhEngine.getGalleryPageApi(null, mHttpClient, gid, index, pToken, showKey, previousPToken);
             if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
                 // Get 509
@@ -1346,15 +1425,11 @@ public final class SpiderQueen implements Runnable {
                         error = GetText.getString(R.string.error_509);
                         break;
                     } catch (Throwable e) {
-                        if (e instanceof ParseException && "Key mismatch".equals(e.getMessage())) {
-                            // Show key is wrong, enter a new loop to get the new show key
-                            showKey.compareAndSet(localShowKey, null);
-                            continue;
-                        } else {
-                            ExceptionUtils.throwIfFatal(e);
-                            error = ExceptionUtils.getReadableString(e);
-                            break;
-                        }
+                        ExceptionUtils.throwIfFatal(e);
+                        // Any showpage failure: clear showkey and refetch page HTML next loop
+                        showKey.compareAndSet(localShowKey, null);
+                        forceHtml = true;
+                        continue;
                     }
 
                     // Check interrupted
@@ -1584,11 +1659,6 @@ public final class SpiderQueen implements Runnable {
 
                     // Download finished
                     updatePageState(index, STATE_FINISHED);
-                    try {
-                        Thread.sleep(mDownloadDelay);
-                    } catch (InterruptedException e) {
-                        e.printStackTrace();
-                    }
                     return true;
                 } catch (IOException | NoSuchElementException e) {
                     e.printStackTrace();
