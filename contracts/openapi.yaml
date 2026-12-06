@@ -1580,8 +1580,9 @@ paths:
       description: |
         Runs the repair over a bounded sample (default 100 rows, hard cap 1000)
         and returns the diff WITHOUT writing rows, gallery_tags or the
-        watermark. This is the first half of the two-step UI flow: the operator
-        reads the magnitude, then confirms via POST /api/v1/metadata/repair.
+        watermark. The web UI now submits a full run directly (POST
+        /api/v1/metadata/repair without `limit`); this endpoint stays for
+        scripts and troubleshooting.
 
         Rows are examined oldest-gap-first; the sample is therefore a stable
         prefix rather than a random draw.

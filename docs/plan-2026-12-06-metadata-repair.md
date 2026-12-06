@@ -83,7 +83,10 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
   其余字段只在空/0/`<=0` 时填。
 - tags **随抓随写**：拿到就整体重写 `gallery_tags`（有 namespace 原样保留，用于 simpleLanguage）。
 - 巡检节奏：**7 天一次**（10080 分钟），下限 6 小时；默认关闭，开关在设置页。
-- 两段式：先 dry-run 预演看量级，再确认应用。
+- 一键全量：设置页「立即巡检」直接提交**全量**任务（不传 `limit`，异步 + 进度条），
+  不再先跑 100 条抽样预览。预览端点保留给脚本/排查。2026-12-06 改：回看窗口已把候选
+  夹到「最近 N 天改过的行」，再抽 100 条只省几秒却看不出真实规模；全量本就是异步任务，
+  进度条顶掉了抽样「先看看量级」的作用。
 
 ---
 
@@ -92,7 +95,7 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 ```
 设置页「元数据巡检」
   ├─ GET  /api/v1/metadata/status     开关/节奏/水位/候选量（含评论两项）
-  ├─ GET  /api/v1/metadata/preview    同步 dry-run，最多 1000 条
+  ├─ GET  /api/v1/metadata/preview    同步 dry-run，最多 1000 条（页面已不用，留作脚本/排查）
   └─ POST /api/v1/metadata/repair     → JobService(METADATA_REPAIR) → 202 jobId
                                           ↓
                                     MetadataRepairScheduler（四门控）
@@ -158,7 +161,8 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
 ### 3.4 前端
 
 `ServerMetadataSettings.vue`：开关 / 间隔下拉（6h、1d、2d、7d、30d，默认 7d）/ 回看天数 /
-候选量 / 上一轮结果 / 「预演」→ 量级 → 「确认应用」→ 轮询 job。600ms 防抖 PUT + 失败回滚。
+评论重抓窗口 / 候选量 / 上一轮结果 / 「立即巡检」（全量，异步）→ 进度 → 轮询 job。
+600ms 防抖 PUT + 失败回滚。
 
 ---
 
@@ -211,8 +215,8 @@ titleJpn/uploader/rating/simpleTags——同步过来的空值是"App 本地就�
   改走详情页并断言 `hc=1`、500 不清库但要打戳、戳新鲜时仍走 gdata、同 gid 两行只 replace 一次）。
   `MetadataControllerTest`（10 例）覆盖状态卡（含评论两项）、默认参数、clamp、400 SCOPE_INVALID、
   409 单活、校验。`MetadataGapQueryTest`（8 例，真实 SQLite）验 JPQL 候选条件含评论分支。
-- 前端：`ServerMetadataSettings.spec.ts`（9 例，含评论窗口落库与 clamp 两例）+ `SettingsLayout.spec.ts`
-  （侧栏计数 21），vitest 1376 例全绿。
+- 前端：`ServerMetadataSettings.spec.ts`（9 例，含评论窗口落库与 clamp、一键全量提交、评论到期旁注）
+  + `SettingsLayout.spec.ts`（侧栏计数 21），vitest 1401 例全绿。
 - `:anotherviewer-web:compileKotlin`、`compileTestKotlin`、`vue-tsc --noEmit` 全绿。
 
 ### 6.1 平台范围

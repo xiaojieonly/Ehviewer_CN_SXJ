@@ -4,7 +4,7 @@ import type { JobState } from './jobs'
 /**
  * 存量元数据巡检 API（docs/plan-2026-12-06-metadata-repair.md §5）：
  *   GET  /api/v1/metadata/status                     → 开关/节奏/水位 + 候选量（状态卡）
- *   GET  /api/v1/metadata/preview?scope=&sinceDays=  → 同步 dry-run 抽样（默认 100 条）
+ *   GET  /api/v1/metadata/preview?scope=&sinceDays=  → 同步 dry-run 抽样（可选，页面不再用）
  *   POST /api/v1/metadata/repair                     → 202 JobSubmitResponse（轮询 /jobs/{jobId}）
  *
  * **评论并在这条通道里**：评论是元数据的一种，同一次详情页就能拿全，没有独立排程器。
@@ -72,7 +72,7 @@ export const metadataApi = {
     return data
   },
 
-  /** dry-run 抽样：不写库、不推进水位，用来先确认量级。 */
+  /** dry-run 抽样：不写库、不推进水位。页面已改走全量，保留供脚本/排查用。 */
   async preview(scope: MetadataScope = 'all', sinceDays?: number, limit = 100): Promise<MetadataRepairStats> {
     const { data } = await client.get<MetadataRepairStats>('/metadata/preview', {
       params: { scope, sinceDays, limit },
