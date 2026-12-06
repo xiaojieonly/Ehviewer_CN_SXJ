@@ -8,6 +8,7 @@ import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
 import com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity
 import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
+import com.hippo.anotherviewer.web.service.BlockFilterService
 import com.hippo.anotherviewer.web.service.EhAvailabilityService
 import com.hippo.anotherviewer.web.service.ServerConfigService
 import com.hippo.anotherviewer.web.service.SiteSessionManager
@@ -15,6 +16,7 @@ import com.hippo.anotherviewer.web.service.SubscriptionBudgetService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import com.hippo.anotherviewer.web.service.SubscriptionRuleEngine
 import com.hippo.anotherviewer.web.service.SyncClock
+import com.hippo.anotherviewer.web.service.SyncService
 import com.hippo.anotherviewer.web.service.WebProxyManager
 import okhttp3.OkHttpClient
 import org.junit.jupiter.api.AfterEach
@@ -63,6 +65,7 @@ class AutoHarvestFlowTest {
     private val seenRepo = FakeSeenRepository()
     private val triageRepo = FakeTriageDecisionRepository()
     private val downloadInfoRepo = FakeDownloadInfoRepository()
+    private val filterRepo = FakeFilterRepository()
     private val downloadService = FakeDownloadService(downloadInfoRepo)
 
     private val configStore = ConcurrentHashMap<String, String>()
@@ -115,6 +118,12 @@ class AutoHarvestFlowTest {
             syncClock = SyncClock(),
             usernameProvider = CurrentUsernameProvider(),
             ruleEngine = SubscriptionRuleEngine(),
+            blockFilterService = BlockFilterService(
+                filterRepo,
+                SyncClock(),
+                CurrentUsernameProvider(),
+                mock(SyncService::class.java),
+            ),
         )
     }
 
@@ -181,8 +190,28 @@ class AutoHarvestFlowTest {
     }
 
     @Test
-    fun `REJECT writes a REJECT decision and records no download`() {
-        ruleRepo.save(rule(id = 9L, params = SubscriptionRuleParams(uploader = "wanted-uploader")))
+    fun `AMBIGUOUS also lands a download and keeps the PENDING verdict`() {
+        // 必含标签既不在 candidate 标签里也不冲突 → 信息不足 → AMBIGUOUS。
+        // 2026-12-06 起收件箱不再是中转站：模糊项同样直接进下载目录，判定仍记
+        // PENDING、actedOn 指向下载行，留给后续 LLM 精判复看。
+        ruleRepo.save(rule(id = 11L, params = SubscriptionRuleParams(includeTags = listOf("wanted"))))
+        pages += page(listOf(gallery(4001L)))
+
+        val summary = service.refresh()
+
+        assertEquals(1, summary.ambiguous)
+        assertEquals(0, summary.accepted)
+        assertEquals(1, summary.downloadsStarted, "模糊项同样自动下载")
+        assertEquals(1, downloadService.addCalls.size)
+        assertEquals(4001L, downloadService.addCalls.single().gid)
+        val decision = triageRepo.findByGid(4001L)
+        assertNotNull(decision)
+        assertEquals("PENDING", decision!!.verdict, "verdict 保留「模糊」信息")
+        assertNotNull(decision.actedOn, "actedOn 指向已落地的下载行")
+    }
+
+    @Test
+    fun `REJECT writes a REJECT decision and records no download`() {        ruleRepo.save(rule(id = 9L, params = SubscriptionRuleParams(uploader = "wanted-uploader")))
         // uploader 明确不符 → 硬拒。
         pages += page(listOf(gallery(3001L, uploader = "someone-else")))
 
@@ -414,6 +443,90 @@ class AutoHarvestFlowTest {
         assertEquals("new=1 accept=1 reject=0 ambiguous=0", rule.lastResult)
     }
 
+    // ── 移动端拉黑（filter 表经 sync 上行）──────────────────────────
+
+    @Test
+    fun `mobile uploader block rejects the candidate and records no download`() {
+        // Android「Block the uploader」→ filter(type=1) 经 sync 落到服务端。
+        ruleRepo.save(rule(id = 1L))
+        filterRepo.insert(BlockFilterService.MODE_UPLOADER, "blocked-artist")
+        pages += page(listOf(gallery(10_001L, uploader = "blocked-artist")))
+
+        val summary = service.refresh()
+
+        assertEquals(1, summary.rejected)
+        assertEquals(0, summary.downloadsStarted)
+        assertTrue(downloadService.addCalls.isEmpty(), "拉黑上传者不该进下载")
+        val decision = triageRepo.findByGid(10_001L)!!
+        assertEquals("REJECT", decision.verdict)
+        assertTrue(decision.rationale!!.contains("blocked uploader"), decision.rationale!!)
+    }
+
+    @Test
+    fun `mobile tag block wins over a rule that would otherwise accept`() {
+        // 规则本身无谓词（纯拉取流）——拉黑必须是独立于规则的最高优先级谓词。
+        ruleRepo.save(rule(id = 1L))
+        filterRepo.insert(BlockFilterService.MODE_TAG, "netorare")
+        pages += page(listOf(gallery(10_002L, tags = arrayOf("language:chinese", "misc:netorare"))))
+
+        val summary = service.refresh()
+
+        assertEquals(0, summary.accepted)
+        assertEquals(1, summary.rejected)
+        assertTrue(downloadService.addCalls.isEmpty())
+    }
+
+    @Test
+    fun `mobile tag namespace block rejects every tag under that namespace`() {
+        // Android 的 MODE_TAG_NAMESPACE：整个命名空间拉黑（如 female）。
+        ruleRepo.save(rule(id = 1L))
+        filterRepo.insert(BlockFilterService.MODE_TAG_NAMESPACE, "female")
+        pages += page(
+            listOf(
+                gallery(10_003L, tags = arrayOf("female:yuri")),
+                gallery(10_004L, tags = arrayOf("male:yaoi")),
+            ),
+        )
+
+        val summary = service.refresh()
+
+        assertEquals(1, summary.rejected, "只有 female 下的标签被拦")
+        assertEquals(1, summary.accepted, "male:yaoi 不在拉黑命名空间内")
+        assertEquals(1, summary.downloadsStarted)
+        assertEquals(10_004L, downloadService.addCalls.single().gid)
+    }
+
+    @Test
+    fun `mobile title block rejects a matching title`() {
+        ruleRepo.save(rule(id = 1L))
+        filterRepo.insert(BlockFilterService.MODE_TITLE, "ugly")
+        pages += page(listOf(gallery(10_005L, title = "Ugly Compilation")))
+
+        val summary = service.refresh()
+
+        assertEquals(1, summary.rejected)
+        assertTrue(downloadService.addCalls.isEmpty())
+    }
+
+    @Test
+    fun `disabled or tombstoned mobile filters do not block`() {
+        // Android 上过滤器可被开关/删除；停用与墓碑行都不该生效。
+        ruleRepo.save(rule(id = 1L))
+        filterRepo.insert(BlockFilterService.MODE_UPLOADER, "blocked-artist", enabled = false)
+        filterRepo.insert(BlockFilterService.MODE_TAG, "netorare", deleted = true)
+        pages += page(
+            listOf(
+                gallery(10_006L, uploader = "blocked-artist"),
+                gallery(10_007L, tags = arrayOf("misc:netorare")),
+            ),
+        )
+
+        val summary = service.refresh()
+
+        assertEquals(2, summary.accepted)
+        assertEquals(2, summary.downloadsStarted)
+    }
+
     // ── 构造器 ────────────────────────────────────────────────────
 
     private fun rule(
@@ -439,6 +552,7 @@ class AutoHarvestFlowTest {
         gid: Long,
         title: String = "Gallery $gid",
         uploader: String? = null,
+        tags: Array<String>? = null,
     ) = GalleryInfo().apply {
         this.gid = gid
         this.token = "token-$gid"
@@ -447,6 +561,7 @@ class AutoHarvestFlowTest {
         this.uploader = uploader
         this.category = 1
         this.pages = 10
+        this.simpleTags = tags
     }
 
     private fun page(items: List<GalleryInfo>, totalPages: Int = 1) =

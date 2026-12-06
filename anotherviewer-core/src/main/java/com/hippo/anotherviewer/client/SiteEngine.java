@@ -111,8 +111,14 @@ public class SiteEngine {
 
     public static SiteFilter sSiteFilter;
 
+    /**
+     * 确保过滤器单例存在。**不覆盖**已经通过 {@link SiteFilter#install} 注入的
+     * 规则集——web 侧启动时先装规则、后走这里，覆盖一次就等于把拉黑清空。
+     */
     public static void initialize() {
-        sSiteFilter = SiteFilter.getInstance();
+        if (sSiteFilter == null) {
+            sSiteFilter = SiteFilter.getInstance();
+        }
     }
 
     private static void doThrowException(Call call, int code, Headers headers,

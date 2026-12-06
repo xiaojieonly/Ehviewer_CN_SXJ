@@ -46,6 +46,8 @@ export interface RuleParams {
   includeTags?: string[] | null
   excludeTags?: string[] | null
   titleRegex?: string | null
+  /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
+  ambiguousPolicy?: string | null
 }
 
 /**

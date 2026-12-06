@@ -3,17 +3,26 @@ package com.hippo.anotherviewer.web.api
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
+import com.hippo.anotherviewer.web.dto.AmbiguousPolicy
+import com.hippo.anotherviewer.web.dto.BlockedFilterAddRequest
+import com.hippo.anotherviewer.web.dto.BlockedFilterDto
+import com.hippo.anotherviewer.web.dto.BlockedFilterListResponse
 import com.hippo.anotherviewer.web.dto.CandidateDto
 import com.hippo.anotherviewer.web.dto.CandidateListResponse
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleDto
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleListResponse
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
 import com.hippo.anotherviewer.web.dto.SubscriptionSaveRequest
+import com.hippo.anotherviewer.web.dto.TagSuggestResponse
 import com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity
 import com.hippo.anotherviewer.web.entity.SubscriptionRuleKind
+import com.hippo.anotherviewer.web.repository.FilterRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
+import com.hippo.anotherviewer.web.service.BlockFilterService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
+import com.hippo.anotherviewer.web.service.TagDictionaryService
+import com.hippo.anotherviewer.web.service.TagSuggestService
 import com.hippo.anotherviewer.web.subscription.SubscriptionScheduler
 import jakarta.validation.Valid
 import org.springframework.data.domain.PageRequest
@@ -42,6 +51,10 @@ class SubscriptionController(
     private val refreshService: SubscriptionRefreshService,
     private val scheduler: SubscriptionScheduler,
     private val usernameProvider: CurrentUsernameProvider,
+    private val tagSuggestService: TagSuggestService,
+    private val tagDictionaryService: TagDictionaryService,
+    private val filterRepository: FilterRepository,
+    private val blockFilterService: BlockFilterService,
 ) {
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
@@ -56,6 +69,26 @@ class SubscriptionController(
                 data = ruleRepository.findByDeletedFalseOrderByIdAsc().map { it.toDto() },
             ),
         )
+
+    /**
+     * 标签补全（规则表单的标签 chip 输入）：`q` 是前缀，可带 `namespace:`。
+     *
+     * 先查本地词库，查不到才回退站点；两边都空了也返回空 data 而不是错误——
+     * 补全只是输入辅助，不该让表单报错。
+     */
+    @GetMapping("/tag-suggest")
+    fun tagSuggest(@RequestParam(defaultValue = "") q: String): ResponseEntity<*> =
+        ResponseEntity.ok(TagSuggestResponse(success = true, data = tagSuggestService.suggest(q)))
+
+    /**
+     * 手动刷新本地标签词库（设置页「立即更新词库」用）。
+     *
+     * 同步执行：全量约 4.5 万条、一两秒，没必要排队；接口回导入条数，
+     * 0 表示源没变或拉取失败（失败时旧库原样保留）。
+     */
+    @PostMapping("/tag-dictionary/refresh")
+    fun refreshTagDictionary(): ResponseEntity<*> =
+        ResponseEntity.ok(mapOf("success" to true, "imported" to tagDictionaryService.refresh()))
 
     /** 新建/更新规则。id 空 = 新建（重名 409）；非空 = 更新（不存在 404，墓碑复活）。 */
     @PostMapping("/save")
@@ -100,6 +133,43 @@ class SubscriptionController(
         } catch (e: IllegalStateException) {
             errorEnvelope(HttpStatus.CONFLICT, "SUBSCRIPTION_REFRESH_RUNNING", e.message ?: "已有刷新任务进行中")
         }
+    }
+
+    /**
+     * 手机端拉黑清单（只读）。
+     *
+     * 数据来自 Android `Filter` 表经 sync 上行的 `filter` 实体，订阅刷新按它做最高
+     * 优先级硬拒（[BlockFilterService]）。这里只暴露给 WebUI 展示：写入仍只在手机端，
+     * 服务端不提供编辑入口——`filter` 行没有时间戳，双端同时改会互相覆盖。
+     */
+    @GetMapping("/blocks")
+    fun blocks(): ResponseEntity<BlockedFilterListResponse> =
+        ResponseEntity.ok(
+            BlockedFilterListResponse(
+                success = true,
+                data = filterRepository.findAll()
+                    .filter { !it.deleted && it.enabled }
+                    .map { BlockedFilterDto(id = it.id, type = it.type, text = it.text, enabled = it.enabled) },
+            ),
+        )
+
+    /**
+     * 从 WebUI 拉黑（标题 / 上传者 / 标签 / 标签命名空间）。
+     *
+     * 与手机端共写同一张 `filter` 表，来源标记为 "server"，因此会随 sync 回显到
+     * 手机——两端口径一致。已存在同 (type,text) 的行走复活，不新增重复行。
+     */
+    @PostMapping("/blocks/add")
+    fun addBlock(@Valid @RequestBody request: BlockedFilterAddRequest): ResponseEntity<*> {
+        val total = blockFilterService.add(request.type, request.text)
+        return ResponseEntity.ok(mapOf("success" to true, "total" to total))
+    }
+
+    /** 从 WebUI 撤销一条拉黑（墓碑化，与手机端删除同语义）。 */
+    @PostMapping("/blocks/delete")
+    fun deleteBlock(@Valid @RequestBody request: BlockedFilterAddRequest): ResponseEntity<*> {
+        val removed = blockFilterService.remove(request.type, request.text)
+        return ResponseEntity.ok(mapOf("success" to true, "removed" to removed))
     }
 
     /** 候选收件箱：triage_decision 行（state 过滤 ACCEPT/REJECT/PENDING/SKIP/all），分页。 */
@@ -183,6 +253,7 @@ class SubscriptionController(
         includeTags = includeTags,
         excludeTags = excludeTags,
         titleRegex = titleRegex,
+        ambiguousPolicy = AmbiguousPolicy.normalize(ambiguousPolicy),
     )
 
     // ── 内部：DTO 映射 ──

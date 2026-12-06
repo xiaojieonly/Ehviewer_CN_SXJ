@@ -517,4 +517,106 @@ class GalleryFeedServiceTest {
             engine.verifyNoInteractions()
         }
     }
+
+    // ── 榜单的拉黑过滤（toplist 不走 getGalleryList，绕过 core 过滤器）──
+
+    /**
+     * 榜单行只有 `value`/`href`（解析器不填 gid/token/tag），所以这里只能按
+     * **标题类**拉黑判——上传者/标签拉黑对榜单天然无能为力。
+     */
+    @Test
+    fun `toplist drops rows whose title matches a blocked title`() {
+        val service = serviceWithBlockFilter(blockedTitles = listOf("ugly"))
+        val detail = detailWith(
+            listOf(
+                arrayOf(
+                    item("1", value = "Some Ugly Compilation"),
+                    item("2", value = "Perfectly Fine Album"),
+                ),
+                arrayOfNulls(0),
+                arrayOfNulls(0),
+                arrayOfNulls(0),
+            ),
+        )
+        mockStatic(SiteEngine::class.java).use { engine ->
+            engine.`when`<SiteTopListDetail> {
+                SiteEngine.getTopList(any(), any(), any())
+            }.thenReturn(detail)
+
+            val response = service.topListFeed()
+
+            assertTrue(response.success)
+            assertEquals(1, response.data.size, "被拉黑的标题从榜单剔除")
+            assertEquals("Perfectly Fine Album", response.data[0].value)
+            assertEquals(1, response.total, "total 跟着实际条数走")
+        }
+    }
+
+    /**
+     * 过滤在出口做、缓存存原始结果：新拉黑之后，即使榜单还在缓存 TTL 内，
+     * 下一次请求也必须立刻生效（不用等 5 分钟）。
+     */
+    @Test
+    fun `toplist applies a new block to an already-cached response`() {
+        val sessionManager = mock(SiteSessionManager::class.java)
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        val blockFilter = mock(BlockFilterService::class.java)
+        // 第一次返回空拉黑，第二次（缓存命中后）返回新拉黑——模拟手机端刚写入。
+        `when`(blockFilter.snapshot()).thenReturn(
+            com.hippo.anotherviewer.web.service.BlockedFilters.NONE,
+            com.hippo.anotherviewer.web.service.BlockedFilters(titles = listOf("ugly")),
+        )
+        val service = serviceWithBlockFilterMock(sessionManager, blockFilter)
+        val detail = detailWith(
+            listOf(arrayOf(item("1", value = "Ugly One")), arrayOfNulls(0), arrayOfNulls(0), arrayOfNulls(0)),
+        )
+        mockStatic(SiteEngine::class.java).use { engine ->
+            engine.`when`<SiteTopListDetail> {
+                SiteEngine.getTopList(any(), any(), any())
+            }.thenReturn(detail)
+
+            assertEquals(1, service.topListFeed().data.size, "未拉黑时正常返回")
+            assertTrue(service.topListFeed().data.isEmpty(), "缓存命中也要按新拉黑过滤")
+        }
+    }
+
+    /** 注入一个固定拉黑标题集的替身。 */
+    private fun serviceWithBlockFilter(blockedTitles: List<String>): GalleryService {
+        val sessionManager = mock(SiteSessionManager::class.java)
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        val blockFilter = mock(BlockFilterService::class.java)
+        `when`(blockFilter.snapshot()).thenReturn(
+            com.hippo.anotherviewer.web.service.BlockedFilters(titles = blockedTitles),
+        )
+        return serviceWithBlockFilterMock(sessionManager, blockFilter)
+    }
+
+    /** 直接注入替身 blockFilter 的实例（需要控制 snapshot 的时序）。 */
+    private fun serviceWithBlockFilterMock(
+        sessionManager: SiteSessionManager,
+        blockFilter: BlockFilterService,
+    ): GalleryService = GalleryService(
+        historyRepository = mock(com.hippo.anotherviewer.web.repository.HistoryInfoRepository::class.java),
+        quickSearchRepository = mock(com.hippo.anotherviewer.web.repository.QuickSearchRepository::class.java),
+        galleryTagsRepository = mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java),
+        localFavoriteInfoRepository = mock(com.hippo.anotherviewer.web.repository.LocalFavoriteInfoRepository::class.java),
+        sessionManager = sessionManager,
+        downloadRepository = mock(com.hippo.anotherviewer.web.repository.DownloadInfoRepository::class.java),
+        config = com.hippo.anotherviewer.web.config.SiteCoreConfigProperties(),
+        galleryLookupService = mock(GalleryLookupService::class.java),
+        availability = EhAvailabilityService(
+            mock(com.hippo.anotherviewer.web.service.WebProxyManager::class.java),
+            "https://e-hentai.org",
+            5000,
+        ),
+        downloadDirIndex = mock(DownloadDirIndex::class.java),
+        serverConfig = mock(ServerConfigService::class.java),
+        usernameProvider = mock(com.hippo.anotherviewer.web.config.CurrentUsernameProvider::class.java),
+        historyService = mock(HistoryService::class.java),
+        galleryTagService = GalleryTagService(
+            mock(com.hippo.anotherviewer.web.repository.GalleryTagsRepository::class.java),
+        ),
+        galleryCommentService = mock(GalleryCommentService::class.java),
+        blockFilterService = blockFilter,
+    )
 }

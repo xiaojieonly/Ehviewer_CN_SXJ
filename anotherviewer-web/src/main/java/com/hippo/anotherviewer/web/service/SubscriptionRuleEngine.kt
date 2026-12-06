@@ -34,11 +34,29 @@ class SubscriptionRuleEngine {
     /** 判定 + 短理由（reason 落 triage_decision.rationale，调用方截 512）。 */
     data class Verdict(val verdict: RuleVerdict, val reason: String)
 
-    /** 对单个候选求值（纯函数；candidate.simpleLanguage 可能被现场推断填充）。 */
-    fun evaluate(candidate: GalleryInfo, params: SubscriptionRuleParams): Verdict {
+    /**
+     * 对单个候选求值（纯函数；candidate.simpleLanguage 可能被现场推断填充）。
+     *
+     * @param blocked 用户在移动端拉黑过的标题/上传者/标签/命名空间快照
+     *   （[BlockFilterService]）；第一个谓词、最高优先级——拉黑是显式意图，
+     *   不该被规则的正向条件翻盘。
+     */
+    fun evaluate(
+        candidate: GalleryInfo,
+        params: SubscriptionRuleParams,
+        blocked: BlockedFilters = BlockedFilters.NONE,
+    ): Verdict {
         val accepts = mutableListOf<String>()
         val notes = mutableListOf<String>()
         var ambiguous = false
+
+        // ── 移动端拉黑（最高优先级硬拒）──
+        // Android SiteFilter 的四类过滤在这里逐条复刻；命中即定，不再看规则。
+        if (!blocked.isEmpty()) {
+            val reason = blockReason(candidate, blocked)
+            if (reason != null) return Verdict(RuleVerdict.REJECT, reason)
+            accepts += "not blocked"
+        }
 
         // ── REJECT 类谓词（先硬拒，命中即定）；通过项同步收集进 accepts ──
         // category 位掩码：params.category 是排除位掩码（前端语义），候选
@@ -70,8 +88,8 @@ class SubscriptionRuleEngine {
             accepts += "uploader '$uploader'"
         }
         // excludeTags：任一命中即拒；全不中则是正向通过项。
-        val tags = candidate.simpleTags?.toSet() ?: emptySet()
-        val excluded = params.excludeTags.firstOrNull { it.isNotBlank() && tags.contains(it) }
+        val tags: List<String> = candidate.simpleTags?.toList().orEmpty()
+        val excluded = params.excludeTags.firstOrNull { matchesTag(tags, it) }
         if (excluded != null) {
             return Verdict(RuleVerdict.REJECT, "excluded tag '$excluded' present")
         }
@@ -86,7 +104,7 @@ class SubscriptionRuleEngine {
 
         // ── ACCEPT 类谓词（收集通过项与信息不足项） ──
         // includeTags：须全含。缺任一 → 信息不足（AMBIGUOUS）而非 REJECT。
-        val missing = params.includeTags.filter { it.isNotBlank() && !tags.contains(it) }
+        val missing = params.includeTags.filter { it.isNotBlank() && !matchesTag(tags, it) }
         if (missing.isNotEmpty()) {
             ambiguous = true
             notes += "missing required tags ${missing.joinToString(",")}"
@@ -110,7 +128,8 @@ class SubscriptionRuleEngine {
         }
         // language：generateSLang() 从标签/标题推断 simpleLanguage；推断得出
         // 且不等于规则语言 → REJECT（明确不符）；推断不出 → AMBIGUOUS。
-        val language = params.language?.takeIf { it.isNotBlank() }?.uppercase()
+        // 规则语言接受两种写法：ISO 码 "ZH" 或可读名 "chinese"（归一化到码）。
+        val language = normalizeLanguage(params.language)
         if (language != null) {
             val detected = detectLanguage(candidate)
             if (detected != null) {
@@ -135,6 +154,66 @@ class SubscriptionRuleEngine {
     private fun contains(text: String?, keyword: String): Boolean =
         text != null && text.contains(keyword, ignoreCase = true)
 
+    /**
+     * 逐条复刻 Android `SiteFilter` 的四类过滤，命中返回短理由（null = 未拉黑）。
+     *
+     * 与 Android 的差别只有一处：那边标签还没解析时 `simpleTags` 为 null 就放行，
+     * 这里同样放行——列表解析器缺标签属信息不足，不是拉黑命中。
+     */
+    private fun blockReason(candidate: GalleryInfo, blocked: BlockedFilters): String? {
+        val title = candidate.title?.lowercase()
+        if (title != null) {
+            val hit = blocked.titles.firstOrNull { title.contains(it) }
+            if (hit != null) return "blocked title contains '$hit'"
+        }
+        val uploader = candidate.uploader
+        if (!uploader.isNullOrBlank() && blocked.uploaders.any { it.equals(uploader, ignoreCase = true) }) {
+            return "blocked uploader '$uploader'"
+        }
+        val tags: List<String> = candidate.simpleTags?.toList().orEmpty()
+        val blockedTag = blocked.tags.firstOrNull { matchesTag(tags, it) }
+        if (blockedTag != null) return "blocked tag '$blockedTag' present"
+        if (blocked.tagNamespaces.isNotEmpty()) {
+            // 任一标签的命名空间落在拉黑集合即拒（不是只看第一个带冒号的标签）。
+            val namespace = tags.firstNotNullOfOrNull { tag ->
+                val colon = tag.indexOf(':')
+                if (colon <= 0) return null
+                tag.substring(0, colon).lowercase().takeIf { it in blocked.tagNamespaces }
+            }
+            if (namespace != null) return "blocked tag namespace '$namespace'"
+        }
+        return null
+    }
+
+    /**
+     * 标签谓词匹配。列表解析器把标签拼成 `namespace:tag`（[GalleryListParser]
+     * 第 320 行 `groupName + ":" + tag`），所以规则里既可以写全称
+     * `female:yuri`，也可以只写 `yuri`——后者按「任一命名空间命中即算」匹配。
+     * 只写裸名是主要用法：用户不会记得 netorare 挂在 misc 下。
+     *
+     * 带冒号的写法必须全串相等，避免 `misc:ntr` 之类的误配。
+     */
+    private fun matchesTag(tags: List<String>, wanted: String): Boolean {
+        if (wanted.isBlank()) return false
+        val needle = wanted.trim().lowercase()
+        if (needle.contains(':')) return tags.any { it.equals(needle, ignoreCase = true) }
+        return tags.any { tag ->
+            val colon = tag.indexOf(':')
+            val bare = if (colon >= 0) tag.substring(colon + 1) else tag
+            bare.equals(needle, ignoreCase = true)
+        }
+    }
+
+    /**
+     * 规则语言归一化到 [GalleryInfo.S_LANG_TAGS] / [GalleryInfo.generateSLang]
+     * 用的两字母码。表单给的是可读名（`chinese`），站点参数和推断结果用的是
+     * `ZH` 这种缩写，直接大写比较会永不相等，两种写法都收。
+     */
+    private fun normalizeLanguage(raw: String?): String? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return LANGUAGE_ALIASES[value.lowercase()] ?: value.uppercase()
+    }
+
     /** 非法正则不静默放行：抛出由调用方按 REJECT 处理（配置错误可见）。 */
     private fun compileRegex(pattern: String): Pattern =
         Pattern.compile(pattern, Pattern.CASE_INSENSITIVE)
@@ -152,3 +231,25 @@ private fun SubscriptionRuleParams.hasNoPredicate(): Boolean =
         language.isNullOrBlank() && uploader.isNullOrBlank() &&
         includeTags.none { it.isNotBlank() } && excludeTags.none { it.isNotBlank() } &&
         titleRegex.isNullOrBlank()
+
+/**
+ * 可读语言名 → [GalleryInfo.generateSLang] 缩写。只列表单会提供的那些；
+ * 大小写不敏感，命中后取缩写，未命中则原样大写（用户直接填 `ZH` 也成立）。
+ */
+private val LANGUAGE_ALIASES: Map<String, String> = mapOf(
+    "english" to "EN",
+    "chinese" to "ZH",
+    "japanese" to "JP",
+    "spanish" to "ES",
+    "korean" to "KO",
+    "russian" to "RU",
+    "french" to "FR",
+    "portuguese" to "PT",
+    "thai" to "TH",
+    "german" to "DE",
+    "italian" to "IT",
+    "vietnamese" to "VI",
+    "polish" to "PL",
+    "hungarian" to "HU",
+    "dutch" to "NL",
+)

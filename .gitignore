@@ -19,19 +19,19 @@ gradle/*
 .idea/
 *.iml
 .vscode/
-.codewhale/
-.deepseek/
 
-# AI 工具运行目录
+# AI 编码 harness 的工作目录（各工具各自生成，不进仓库）
 .claude/
 .mimocode/
+.commandcode/
+.zcode/
+.codewhale/
+.deepseek/
+.qwen/
 
 # Android
 local.properties
 app/.cxx/
-
-# Qwen Code
-.qwen/
 
 # Node
 node_modules/

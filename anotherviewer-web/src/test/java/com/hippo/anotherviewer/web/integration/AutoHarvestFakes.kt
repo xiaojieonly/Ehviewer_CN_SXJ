@@ -2,10 +2,12 @@ package com.hippo.anotherviewer.web.integration
 
 import com.hippo.anotherviewer.web.dto.DownloadAddRequest
 import com.hippo.anotherviewer.web.entity.DownloadInfoEntity
+import com.hippo.anotherviewer.web.entity.FilterEntity
 import com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity
 import com.hippo.anotherviewer.web.entity.SubscriptionSeenEntity
 import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
+import com.hippo.anotherviewer.web.repository.FilterRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionSeenRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
@@ -384,6 +386,136 @@ internal class FakeTriageDecisionRepository : TriageDecisionRepository {
     ): R? = null
 }
 
+/** 内存过滤器仓库：移动端拉黑经 sync 上行落这里（`type` = Android SiteFilter.MODE_*）。 */
+internal class FakeFilterRepository : FilterRepository {
+    private val store = InMemoryStore<FilterEntity>({ it.id }, { e, id -> e.id = id })
+
+    /** 造一行过滤器（默认启用、未删除）。 */
+    fun insert(type: Int, text: String, enabled: Boolean = true, deleted: Boolean = false) =
+        save(
+            FilterEntity().apply {
+                this.type = type
+                this.text = text
+                this.enabled = enabled
+                this.deleted = deleted
+            },
+        )
+
+    override fun findByText(text: String): FilterEntity? = store.snapshot().firstOrNull { it.text == text }
+
+    override fun findByType(type: Int): List<FilterEntity> = store.snapshot().filter { it.type == type }
+
+    override fun findByTypeAndText(type: Int, text: String): FilterEntity? =
+        store.snapshot().firstOrNull { it.type == type && it.text == text }
+
+    override fun findByTypeAndTextIgnoreCaseOrderByLastModifiedDesc(type: Int, text: String): List<FilterEntity> =
+        store.snapshot()
+            .filter { it.type == type && it.text.equals(text, ignoreCase = true) }
+            .sortedByDescending { it.lastModified }
+
+    override fun findByTypeAndEnabled(type: Int, enabled: Boolean): List<FilterEntity> =
+        store.snapshot().filter { it.type == type && it.enabled == enabled }
+
+    override fun findAllByUsernameIsNull(): List<FilterEntity> = store.snapshot().filter { it.username == null }
+
+    override fun countByUsername(username: String): Long = store.snapshot().count { it.username == username }.toLong()
+
+    override fun findByUsernameAndLastModifiedGreaterThan(
+        username: String,
+        lastModified: Long,
+    ): List<FilterEntity> = store.snapshot().filter { it.username == username && it.lastModified > lastModified }
+
+    override fun findByUsername(username: String): List<FilterEntity> =
+        store.snapshot().filter { it.username == username }
+
+    override fun findByUsernameAndDeletedTrueOrderById(username: String): List<FilterEntity> =
+        store.snapshot().filter { it.username == username && it.deleted }.sortedBy { it.id }
+
+    override fun findByDeletedTrueAndLastModifiedBefore(lastModified: Long): List<FilterEntity> =
+        store.snapshot().filter { it.deleted && it.lastModified < lastModified }
+
+    override fun countByUsernameAndDeletedFalse(username: String): Long =
+        store.snapshot().count { it.username == username && !it.deleted }.toLong()
+
+    override fun maxLastModified(): Long = store.snapshot().maxOfOrNull { it.lastModified } ?: 0L
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <S : FilterEntity> save(entity: S): S = store.put(entity) as S
+
+    override fun <S : FilterEntity> saveAll(entities: Iterable<S>): MutableList<S> =
+        entities.map { save(it) }.toMutableList()
+
+    override fun findById(id: Long): Optional<FilterEntity> = Optional.ofNullable(store.byId(id))
+
+    override fun existsById(id: Long): Boolean = store.byId(id) != null
+
+    override fun findAll(): MutableList<FilterEntity> = store.snapshot().toMutableList()
+
+    override fun findAllById(ids: Iterable<Long>): MutableList<FilterEntity> {
+        val wanted = ids.toSet()
+        return store.snapshot().filter { it.id in wanted }.toMutableList()
+    }
+
+    override fun count(): Long = store.snapshot().size.toLong()
+
+    override fun deleteById(id: Long) = store.remove { it.id == id }
+
+    override fun delete(entity: FilterEntity) = deleteById(entity.id)
+
+    override fun deleteAllById(ids: Iterable<Long>) = ids.forEach { deleteById(it) }
+
+    override fun deleteAll(entities: Iterable<FilterEntity>) = entities.forEach { delete(it) }
+
+    override fun deleteAll() = store.clear()
+
+    override fun deleteAllInBatch(entities: Iterable<FilterEntity>) = deleteAll(entities)
+
+    override fun deleteAllInBatch() = deleteAll()
+
+    override fun deleteAllByIdInBatch(ids: Iterable<Long>) = deleteAllById(ids)
+
+    override fun flush() = Unit
+
+    override fun <S : FilterEntity> saveAndFlush(entity: S): S = save(entity)
+
+    override fun <S : FilterEntity> saveAllAndFlush(entities: Iterable<S>): MutableList<S> = saveAll(entities)
+
+    override fun getById(id: Long): FilterEntity = store.byId(id)!!
+
+    @Deprecated("deprecated in Spring Data 3")
+    override fun getOne(id: Long): FilterEntity = getById(id)
+
+    @Deprecated("deprecated in Spring Data 3")
+    override fun getReferenceById(id: Long): FilterEntity = getById(id)
+
+    override fun findAll(sort: Sort): MutableList<FilterEntity> = findAll()
+
+    override fun findAll(pageable: Pageable): Page<FilterEntity> = PageImpl(findAll(), pageable, count())
+
+    override fun <S : FilterEntity> findAll(example: Example<S>): MutableList<S> =
+        @Suppress("UNCHECKED_CAST")
+        findAll() as MutableList<S>
+
+    override fun <S : FilterEntity> findAll(example: Example<S>, sort: Sort): MutableList<S> = findAll(example)
+
+    override fun <S : FilterEntity> findAll(example: Example<S>, pageable: Pageable): Page<S> =
+        @Suppress("UNCHECKED_CAST")
+        PageImpl(findAll() as MutableList<S>, pageable, count())
+
+    override fun <S : FilterEntity> findOne(example: Example<S>): Optional<S> =
+        @Suppress("UNCHECKED_CAST")
+        Optional.ofNullable((findAll() as List<S>).firstOrNull())
+
+    override fun <S : FilterEntity> count(example: Example<S>): Long = count()
+
+    override fun <S : FilterEntity> exists(example: Example<S>): Boolean = count() > 0
+
+    override fun <S : FilterEntity, R : Any> findBy(
+        example: Example<S>,
+        queryFunction: Function<FluentQuery.FetchableFluentQuery<S>, R>,
+    ): R? = null
+}
+
 /** 内存下载行仓库：gid 幂等是这里的主要职责（[findAllByGid] 供服务复活查重）。 */
 internal class FakeDownloadInfoRepository : DownloadInfoRepository {
     private val store = InMemoryStore<DownloadInfoEntity>({ it.id }, { e, id -> e.id = id })
@@ -527,6 +659,7 @@ internal class FakeDownloadInfoRepository : DownloadInfoRepository {
         override val id: Long get() = row.id
         override val title: String? get() = row.title
         override val titleJpn: String? get() = row.titleJpn
+        override val simpleTags: String? get() = row.simpleTags
         override val time: Long get() = row.time
     }
 

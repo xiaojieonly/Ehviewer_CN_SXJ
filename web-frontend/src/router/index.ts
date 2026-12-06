@@ -48,7 +48,8 @@ export const routes: RouteRecordRaw[] = [
       name: 'Recycle',
       component: () => import('@/views/RecycleView.vue'),
     },
-    // autoharvest（plan-2026-11-29 §5）：订阅收件箱——规则命中/LLM 甄别候选流。
+    // autoharvest（plan-2026-11-29 §5）：订阅收件箱。规则命中的作品现在直接进下载
+    // 目录，收件箱没有独立入口了；路由保留，供旧书签/深链回落到候选流视图。
     {
       path: '/subscription-inbox',
       name: 'SubscriptionInbox',

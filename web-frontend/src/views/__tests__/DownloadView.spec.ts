@@ -965,19 +965,38 @@ describe('DownloadView (虚拟滚动 + 分页加载, plan-2026-08-06 A5/A7 + 202
       return mountView()
     }
 
-    it('shows the jpn subtitle when showJpnTitle is on (mask off)', async () => {
+    it('shows the jpn TITLE (not just the subtitle) when showJpnTitle is on (mask off)', async () => {
       mockRows([richDownload(1)])
       const w = await mountWithPrefs({ showJpnTitle: true })
+      // 主标题切日文（用户报告：开了开关主标题仍是英文）；副题换到原文一侧。
+      expect(w.find('.app-list-row__title').text()).toBe('日本語タイトル')
+      expect(w.find('.app-list-row__subtitle').text()).toBe('Dl 1')
+    })
+
+    it('keeps the original title when showJpnTitle is off (subtitle carries the jpn one)', async () => {
+      mockRows([richDownload(1)])
+      const w = await mountWithPrefs({})
+      expect(w.find('.app-list-row__title').text()).toBe('Dl 1')
       expect(w.find('.app-list-row__subtitle').text()).toBe('日本語タイトル')
     })
 
-    it('hides the jpn subtitle when showJpnTitle is off (protocol default)', async () => {
-      mockRows([richDownload(1)])
-      const w = await mountWithPrefs({})
+    it('falls back to the original title when the row has no japanese title', async () => {
+      mockRows([makeDownload(1, { titleJpn: null })])
+      const w = await mountWithPrefs({ showJpnTitle: true })
+      expect(w.find('.app-list-row__title').text()).toBe('Dl 1')
+      // 无日文标题 → 副题没有互补内容。
       expect(w.find('.app-list-row__subtitle').exists()).toBe(false)
     })
 
-    it('hides the jpn subtitle and masks the title when privacy mask is on', async () => {
+    it('keeps the original title and the jpn one in the subtitle when showJpnTitle is off', async () => {
+      mockRows([richDownload(1)])
+      const w = await mountWithPrefs({})
+      expect(w.find('.app-list-row__title').text()).toBe('Dl 1')
+      // 副题 = 主标题之外的另一条标题（此处主标题是原文 → 副题给日文）。
+      expect(w.find('.app-list-row__subtitle').text()).toBe('日本語タイトル')
+    })
+
+    it('masks the title and hides the subtitle when privacy mask is on', async () => {
       mockRows([richDownload(1)])
       const w = await mountWithPrefs({ showJpnTitle: true }, true)
       expect(w.find('.app-list-row__subtitle').exists()).toBe(false)

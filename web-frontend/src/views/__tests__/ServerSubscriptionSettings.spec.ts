@@ -1,0 +1,283 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { mount, type VueWrapper } from '@vue/test-utils'
+import ServerSubscriptionSettings from '../settings/ServerSubscriptionSettings.vue'
+import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } from '@/api/subscription'
+import { subscriptionRulesApi, feedbackStatsApi, type SubscriptionRuleRow } from '@/api/subscriptionRules'
+import CategoryTable from '@/components/search/CategoryTable.vue'
+import TagInput from '@/components/form/TagInput.vue'
+import { maskToIncluded, includedToMask } from '@/components/search/searchFilters'
+import { CATEGORY_BIT_VALUES, CATEGORY_LABELS, CATEGORY_ORDER } from '@/types/components'
+
+vi.mock('@/api/subscription', () => ({
+  subscriptionApi: {
+    list: vi.fn(),
+    save: vi.fn(),
+    delete: vi.fn(),
+    run: vi.fn(),
+    tagSuggest: vi.fn(),
+    blocks: vi.fn(),
+  },
+}))
+
+vi.mock('@/api/subscriptionRules', async () => {
+  const actual = await vi.importActual<typeof import('@/api/subscriptionRules')>('@/api/subscriptionRules')
+  return {
+    ...actual,
+    subscriptionRulesApi: { list: vi.fn() },
+    feedbackStatsApi: { stats: vi.fn() },
+  }
+})
+
+vi.mock('@/composables/useWebSocket', () => ({ subscribeJob: vi.fn() }))
+
+/**
+ * 规则页（2026-12 改版）的回归面：
+ *  - 表单只留「规则 / 筛选 / 运行」三段，页码、LLM 甄别提示、下载标签三个输入框已撤；
+ *  - 筛选面对**所有规则类型**开放（订阅标签流也一样会被 NTR/女同污染）；
+ *  - 分类用正向的 CategoryTable 编辑，提交时仍折算回后端的排除位掩码；
+ *  - 标签用 TagInput（chip + 站点补全），列表行给出人话摘要而非位掩码数字。
+ */
+
+function ruleFixture(overrides: Partial<SubscriptionRuleRow> = {}): SubscriptionRuleRow {
+  return {
+    id: 1,
+    name: '东方',
+    kind: 1,
+    params: { keyword: 'touhou', category: 0, advanceSearch: 0, sort: 0 },
+    llmHint: null,
+    label: 0,
+    intervalOverride: null,
+    enabled: true,
+    cursor: null,
+    lastRunAt: 1_760_000_000_000,
+    lastResult: 'new=3 accept=1 reject=2 ambiguous=0',
+    time: 1_760_000_000_000,
+    lastModified: 1_760_000_000_000,
+    ...overrides,
+  }
+}
+
+let wrapper: VueWrapper | null = null
+
+async function mountView(rules: SubscriptionRuleRow[] = [], blocks: BlockedFilterDto[] = []): Promise<VueWrapper> {
+  vi.mocked(subscriptionRulesApi.list).mockResolvedValue(rules)
+  vi.mocked(feedbackStatsApi.stats).mockResolvedValue([])
+  vi.mocked(subscriptionApi.blocks).mockResolvedValue(blocks)
+  wrapper = mount(ServerSubscriptionSettings, { global: { stubs: { RouterLink: true } } })
+  await Promise.resolve()
+  await Promise.resolve()
+  return wrapper
+}
+
+/** 打开「添加规则」对话框（新建态：提交即保存，无 600ms 防抖）。 */
+async function openCreateDialog(w: VueWrapper): Promise<void> {
+  const add = w.findAll('button').find((b) => b.text().trim() === '添加规则')
+  expect(add).toBeTruthy()
+  await add!.trigger('click')
+}
+
+function draftDialog(w: VueWrapper) {
+  const dialog = w.find('.dialog[role="dialog"]')
+  expect(dialog.exists()).toBe(true)
+  return dialog
+}
+
+/** 按 placeholder 定位输入框（标签是浮动层，不参与选择器）。 */
+async function fillRequired(w: VueWrapper, name = '测试规则', keyword = 'touhou'): Promise<void> {
+  await w.find('input[placeholder="例如：东方 Project"]').setValue(name)
+  await w.find('input[placeholder*="标题/日文标题包含"]').setValue(keyword)
+  await Promise.resolve()
+}
+
+beforeEach(() => {
+  vi.mocked(subscriptionApi.save).mockResolvedValue(true as never)
+  vi.mocked(subscriptionApi.delete).mockResolvedValue(true as never)
+})
+
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = null
+  vi.clearAllMocks()
+})
+
+describe('ServerSubscriptionSettings 表单结构', () => {
+  it('只渲染「规则 / 筛选 / 运行」三段，且不再有页码/LLM 提示/下载标签输入框', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    const groups = draftDialog(w).findAll('.dialog__group-title').map((g) => g.text())
+    expect(groups).toEqual(['规则', '筛选', '运行'])
+
+    const labels = draftDialog(w).findAll('.app-text-field__label, label').map((l) => l.text())
+    const joined = labels.join('|')
+    expect(joined).not.toContain('页码')
+    expect(joined).not.toContain('LLM')
+    expect(joined).not.toContain('下载标签')
+    expect(joined).toContain('刷新间隔')
+  })
+
+  it('关键词规则的筛选面用 CategoryTable 正向编辑，排序等收进折叠的高级条件', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    const table = draftDialog(w).findComponent(CategoryTable)
+    expect(table.exists()).toBe(true)
+    expect(table.props('selected')).toEqual([...CATEGORY_ORDER])
+
+    // 高级条件默认收起，展开后才出现排序/语言/上传者/正则。
+    expect(draftDialog(w).find('.dialog__advanced').exists()).toBe(false)
+    await draftDialog(w).find('.dialog__toggle').trigger('click')
+    const advanced = draftDialog(w).find('.dialog__advanced')
+    expect(advanced.exists()).toBe(true)
+    expect(advanced.text()).toContain('标题正则')
+  })
+
+  it('订阅标签规则同样展开筛选面（订阅流也会混进不要的标签）', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    await w.findAllComponents({ name: 'AppSelect' })[0].vm.$emit('update:modelValue', 0)
+    await Promise.resolve()
+
+    expect(draftDialog(w).text()).toContain('订阅标签名')
+    expect(draftDialog(w).findComponent(CategoryTable).exists()).toBe(true)
+    expect(draftDialog(w).findComponent(TagInput).exists()).toBe(true)
+  })
+})
+
+describe('ServerSubscriptionSettings 标签输入', () => {
+  it('必含/排除标签各一个 chip 输入框，候选来自站点补全', async () => {
+    vi.mocked(subscriptionApi.tagSuggest).mockResolvedValue([])
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    const inputs = draftDialog(w).findAllComponents(TagInput)
+    expect(inputs).toHaveLength(2)
+    expect(inputs[0].props('label')).toBe('必含标签')
+    expect(inputs[1].props('label')).toBe('排除标签')
+  })
+
+  it('排除标签提交成字符串数组（裸名由引擎按命名空间匹配）', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    await fillRequired(w)
+    const exclude = draftDialog(w).findAllComponents(TagInput)[1]
+    exclude.vm.$emit('update:modelValue', ['netorare', 'female:yuri'])
+    await Promise.resolve()
+    await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
+    await Promise.resolve()
+
+    const payload = vi.mocked(subscriptionApi.save).mock.calls[0][0] as SubscriptionSaveRequest
+    expect(payload.excludeTags).toEqual(['netorare', 'female:yuri'])
+  })
+
+  it('资料不全的策略默认照下，可切到先不下载', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+    await fillRequired(w)
+
+    await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
+    await Promise.resolve()
+    expect(vi.mocked(subscriptionApi.save).mock.calls[0][0].ambiguousPolicy).toBe('DOWNLOAD')
+
+    vi.mocked(subscriptionApi.save).mockClear()
+    const policySelect = draftDialog(w)
+      .findAllComponents({ name: 'AppSelect' })
+      .find((s: { props: (key: string) => unknown }) => s.props('label') === '资料不全时')
+    expect(policySelect).toBeTruthy()
+    policySelect!.vm.$emit('update:modelValue', 'SKIP')
+    await Promise.resolve()
+    await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
+    await Promise.resolve()
+    expect(vi.mocked(subscriptionApi.save).mock.calls[0][0].ambiguousPolicy).toBe('SKIP')
+  })
+})
+
+describe('ServerSubscriptionSettings 提交载荷', () => {
+  it('分类：全选提交 0，只留一类时提交其余类的排除位', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    await w.find('input[placeholder="例如：东方 Project"]').setValue('测试规则')
+    await w.find('input[placeholder*="标题/日文标题包含"]').setValue('touhou')
+    await Promise.resolve()
+
+    await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
+
+    const allSelected = vi.mocked(subscriptionApi.save).mock.calls[0][0]
+    expect(allSelected.category).toBe(0)
+
+    // 只保留 doujinshi 一类 → 其余位的或。
+    const onlyDoujinshi = Object.entries(CATEGORY_BIT_VALUES)
+      .filter(([category]) => category !== 'doujinshi')
+      .reduce((mask, [, bit]) => mask | bit, 0)
+    expect(includedToMask(['doujinshi'])).toBe(onlyDoujinshi)
+  })
+
+  it('撤掉的字段仍按后端契约补齐默认值（advanceSearch/pageFrom/pageTo/llmHint/label）', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    await fillRequired(w)
+    await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
+    await Promise.resolve()
+
+    const payload = vi.mocked(subscriptionApi.save).mock.calls[0][0] as SubscriptionSaveRequest
+    expect(payload.advanceSearch).toBe(0)
+    expect(payload.pageFrom).toBe(0)
+    expect(payload.pageTo).toBe(0)
+    expect(payload.llmHint).toBeNull()
+    expect(payload.label).toBe(0)
+    expect(payload.keyword).toBe('touhou')
+  })
+})
+
+describe('ServerSubscriptionSettings 列表摘要', () => {
+  it('把位掩码翻译成人话，全选分类时省略分类描述', async () => {
+    const w = await mountView([ruleFixture()])
+    const summary = w.find('.rule-row__summary').text()
+    expect(summary).toContain('关键词「touhou」')
+    expect(summary).not.toContain(`只收`)
+    expect(summary).not.toContain('1023')
+  })
+
+  it('限定了分类时列出保留的分类名', async () => {
+    const w = await mountView([
+      ruleFixture({ params: { keyword: 'touhou', category: includedToMask(['doujinshi']), sort: 0 } }),
+    ])
+    const summary = w.find('.rule-row__summary').text()
+    expect(summary).toContain(`只收 ${CATEGORY_LABELS.doujinshi}`)
+    expect(maskToIncluded(includedToMask(['doujinshi']))).toEqual(['doujinshi'])
+  })
+
+  it('没有任何条件时给出诚实提示', async () => {
+    const w = await mountView([ruleFixture({ params: { keyword: null, category: 0, sort: 0 } })])
+    expect(w.find('.rule-row__summary').text()).toBe('未设筛选条件，拉到的全部下载')
+  })
+})
+
+describe('ServerSubscriptionSettings 手机端拉黑', () => {
+  it('按 Android SiteFilter 四模式分组展示同步上来的拉黑项', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 1, text: 'bad-artist', enabled: true },
+      { id: 2, type: 2, text: 'female:yuri', enabled: true },
+      { id: 3, type: 3, text: 'male', enabled: true },
+    ])
+
+    const labels = w.findAll('.block-group__label').map((l) => l.text())
+    expect(labels).toEqual(['上传者', '标签', '标签命名空间'])
+    expect(w.find('.block-group__chips').text()).toContain('bad-artist')
+  })
+
+  it('没有拉黑项时给出空态，且不渲染任何分组', async () => {
+    const w = await mountView([], [])
+    expect(w.find('.block-empty').text()).toContain('还没有拉黑')
+    expect(w.findAll('.block-group').length).toBe(0)
+  })
+
+  it('未出现的类型不渲染空分组', async () => {
+    const w = await mountView([], [{ id: 1, type: 0, text: 'ugly', enabled: true }])
+    expect(w.findAll('.block-group__label').map((l) => l.text())).toEqual(['标题'])
+  })
+})

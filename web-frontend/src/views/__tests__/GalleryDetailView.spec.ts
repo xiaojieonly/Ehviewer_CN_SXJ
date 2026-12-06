@@ -9,6 +9,7 @@ import { commentApi } from '@/api/comment'
 import { favoriteApi } from '@/api/favorite'
 import { downloadApi } from '@/api/download'
 import { preferencesApi } from '@/api/preferences'
+import { subscriptionApi } from '@/api/subscription'
 import { usePreferencesStore } from '@/stores/preferences'
 import type { Preferences } from '@/api/preferences'
 import { setPrivacyMaskEnabled } from '@/utils/privacyMask'
@@ -48,6 +49,10 @@ vi.mock('@/api/preferences', () => ({
 
 vi.mock('@/api/site', () => ({
   siteApi: { getAvailability: vi.fn(), probeAvailability: vi.fn() },
+}))
+
+vi.mock('@/api/subscription', () => ({
+  subscriptionApi: { addBlock: vi.fn(), removeBlock: vi.fn() },
 }))
 
 function makeDetail(overrides: Partial<GalleryDetail> = {}): GalleryDetail {
@@ -545,6 +550,61 @@ describe('GalleryDetailView (T-F2) — tag tap navigation', () => {
   })
 })
 
+describe('GalleryDetailView — 右键拉黑（与搜索结果页同一入口）', () => {
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = undefined
+    vi.clearAllMocks()
+    document.querySelectorAll('.card-context-menu').forEach((n) => n.remove())
+  })
+
+  it('right-clicking the uploader blocks that uploader with MODE_UPLOADER', async () => {
+    vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+    wrapper = await mountDetail({ uploader: 'someone' })
+
+    await wrapper.find('.detail-header__uploader').trigger('contextmenu')
+
+    const menu = document.querySelector('.card-context-menu')
+    expect(menu).toBeTruthy()
+    expect(menu!.textContent).toContain('拉黑上传者「someone」')
+    ;(menu!.querySelector('.card-context-menu__item') as HTMLButtonElement).click()
+    await flushPromises()
+
+    expect(vi.mocked(subscriptionApi.addBlock)).toHaveBeenCalledWith(1, 'someone')
+    // 右键不该顺带触发左键的上传者搜索。
+    expect(pushMock).not.toHaveBeenCalled()
+  })
+
+  it('right-clicking a tag chip blocks the namespace-qualified tag', async () => {
+    vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+    wrapper = await mountDetail({
+      tags: [{ namespace: 'female', tag: 'big breasts' }],
+    })
+
+    await wrapper.find('.tag-chip--clickable').trigger('contextmenu')
+
+    const menu = document.querySelector('.card-context-menu')
+    expect(menu).toBeTruthy()
+    expect(menu!.textContent).toContain('拉黑标签「female:big breasts」')
+    ;(menu!.querySelector('.card-context-menu__item') as HTMLButtonElement).click()
+    await flushPromises()
+
+    expect(vi.mocked(subscriptionApi.addBlock)).toHaveBeenCalledWith(2, 'female:big breasts')
+  })
+
+  it('does not block anything when the menu is dismissed', async () => {
+    wrapper = await mountDetail({ uploader: 'someone' })
+    await wrapper.find('.detail-header__uploader').trigger('contextmenu')
+    expect(document.querySelector('.card-context-menu')).toBeTruthy()
+
+    // Escape 关闭：不写任何拉黑。
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+
+    expect(vi.mocked(subscriptionApi.addBlock)).not.toHaveBeenCalled()
+  })
+})
+
 describe('GalleryDetailView (T-F2) — route param change reuses the component', () => {
   beforeEach(() => {
     pushMock.mockClear()
@@ -758,20 +818,43 @@ describe('GalleryDetailView — 详情页偏好开关（T1/T2）', () => {
     expect(w.find('.detail-tags').exists()).toBe(true)
   })
 
-  it('showJpnTitle=false（协议默认）加载后隐藏日文副题，true 恢复（T2）', async () => {
-    seedGeneral({ showJpnTitle: false })
-    const hidden = await mountDetail({ titleJpn: '日本語のタイトル' })
-    expect(hidden.find('.detail-header__title-jpn').exists()).toBe(false)
-
+  it('showJpnTitle=true 时主标题切日文，副题让到原文一侧（用户报告修复）', async () => {
     seedGeneral({ showJpnTitle: true })
-    const shown = await mountDetail({ titleJpn: '日本語のタイトル' })
-    expect(shown.find('.detail-header__title-jpn').exists()).toBe(true)
+    const w = await mountDetail({ title: 'English Title', titleJpn: '日本語のタイトル' })
+    expect(w.find('.detail-header__title').text()).toBe('日本語のタイトル')
+    expect(w.find('.detail-header__title-jpn').text()).toBe('English Title')
+  })
+
+  it('showJpnTitle=true 但无日文标题时主标题退回原文', async () => {
+    seedGeneral({ showJpnTitle: true })
+    const w = await mountDetail({ title: 'Only English', titleJpn: '' })
+    expect(w.find('.detail-header__title').text()).toBe('Only English')
+  })
+
+  it('showJpnTitle=false 时主标题原文、副题日文；true 时两者换边（T2）', async () => {
+    seedGeneral({ showJpnTitle: false })
+    const off = await mountDetail({ title: 'English Title', titleJpn: '日本語のタイトル' })
+    expect(off.find('.detail-header__title').text()).toBe('English Title')
+    expect(off.find('.detail-header__title-jpn').text()).toBe('日本語のタイトル')
+
+    // 打开后主标题即日文，副题承载原文——两条标题都保留且互不重复。
+    seedGeneral({ showJpnTitle: true })
+    const on = await mountDetail({ title: 'English Title', titleJpn: '日本語のタイトル' })
+    expect(on.find('.detail-header__title').text()).toBe('日本語のタイトル')
+    expect(on.find('.detail-header__title-jpn').text()).toBe('English Title')
   })
 
   it('打码开启时日文副题无论偏好如何都隐藏（T2）', async () => {
     setPrivacyMaskEnabled(true)
     seedGeneral({ showJpnTitle: true })
     const w = await mountDetail({ titleJpn: '日本語のタイトル' })
+    expect(w.find('.detail-header__title').text()).toBe('#42')
     expect(w.find('.detail-header__title-jpn').exists()).toBe(false)
+  })
+
+  it('prefs 未加载时日文标题仍作为副题渲染（防闪失）', async () => {
+    const w = await mountDetail({ title: 'English Title', titleJpn: '日本語のタイトル' })
+    expect(w.find('.detail-header__title').text()).toBe('English Title')
+    expect(w.find('.detail-header__title-jpn').text()).toBe('日本語のタイトル')
   })
 })

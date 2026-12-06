@@ -239,8 +239,8 @@ class ServerConfigService(
             KEY_SYNC_AUTO_SYNC_INTERVAL_SEC to "10",
             KEY_SITE_GALLERY to "0",
             KEY_PRIVACY_MASK to "false",
-            // EntryPoint 副武器（同机 141:9800）；token 默认空=未配置。
-            KEY_ENTRYPOINT_URL to "http://<server-host>:9800",
+            // EntryPoint 副武器（同机 9800）；token 默认空=未配置。部署地址由用户在设置页填写。
+            KEY_ENTRYPOINT_URL to "http://127.0.0.1:9800",
             KEY_AUTOMATION_ENABLED to "false",
             KEY_PERIODIC_ENABLED to "false",
             KEY_PERIODIC_INTERVAL to "60",

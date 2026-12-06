@@ -36,7 +36,6 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
     label: '服务器',
     items: [
       { path: '/settings/server/download', label: '下载', icon: 'download-dark' },
-      { path: '/subscription-inbox', label: '订阅收件箱', icon: 'archive-hh-primary' },
       { path: '/settings/server/integrity', label: '完整性', icon: 'check-all-dark' },
       { path: '/settings/server/filter-slots', label: '筛选槽位', icon: 'magnify-dark' },
       { path: '/settings/server/server', label: '缓存与存储', icon: 'settings-dark' },

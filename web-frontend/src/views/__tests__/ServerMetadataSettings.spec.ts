@@ -35,7 +35,7 @@ function settingsWithMetadata(overrides: Partial<NonNullable<Settings['metadata'
       defaultType: 'UPSCALE_2X',
       outputFormat: 'png',
       outputQuality: 90,
-      entrypointUrl: 'http://<server-host>:9800',
+      entrypointUrl: 'http://127.0.0.1:9800',
       entrypointTokenSet: false,
       automationEnabled: false,
       periodicEnabled: false,

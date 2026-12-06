@@ -62,14 +62,18 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
     // ── 服务端搜索 + 过滤（label 空/0 → 全部；q 空 → 不过滤）──────────
 
     private companion object {
-        // 标题/标题日文大小写不敏感模糊匹配；label 可空过滤。q 由调用方预转义
-        // （%/_/\\ → 带 ESCAPE），避免通配符注入。
+        // 标题/标题日文/简单标签大小写不敏感模糊匹配；label 可空过滤。q 由调用方
+        // 预转义（%/_/\\ → 带 ESCAPE），避免通配符注入。
+        // simpleTags 是 `namespace:tag,...` 汇总串（GalleryInfoBase.kt:42），所以
+        // `female:futanari` 这类带命名空间的写法直接按整串命中；多标签（双空格
+        // 分隔、须全部命中）在服务层内存判定（DownloadService.keywordPage）。
         // A7-2（D1/D3）: 搜索/计数/全集 id 投影一律仅存活行。
         const val SEARCH_WHERE = """
             (:label IS NULL OR d.label = :label)
             AND (:q IS NULL OR :q = ''
                  OR LOWER(COALESCE(d.title, '')) LIKE LOWER(CONCAT('%', :q, '%')) ESCAPE '\'
-                 OR LOWER(COALESCE(d.titleJpn, '')) LIKE LOWER(CONCAT('%', :q, '%')) ESCAPE '\')
+                 OR LOWER(COALESCE(d.titleJpn, '')) LIKE LOWER(CONCAT('%', :q, '%')) ESCAPE '\'
+                 OR LOWER(COALESCE(d.simpleTags, '')) LIKE LOWER(CONCAT('%', :q, '%')) ESCAPE '\')
             AND d.deleted = false
         """
     }
@@ -93,16 +97,18 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
         pageable: Pageable
     ): Page<Long>
 
-    /** 正则筛选用的轻量投影（id/title/titleJpn/time，SQL 层仅按 label 过滤，
-        正则匹配与排序在服务端内存完成——SQLite 无 REGEXP）。A7-2（D2）: 仅存活行。 */
+    /** 正则/多标签筛选用的轻量投影（id/title/titleJpn/simpleTags/time，SQL 层仅
+        按 label 过滤，匹配与排序在服务端内存完成——SQLite 无 REGEXP、也无
+        namespace 相等谓词）。A7-2（D2）: 仅存活行。 */
     interface TitleProjection {
         val id: Long
         val title: String?
         val titleJpn: String?
+        val simpleTags: String?
         val time: Long
     }
 
-    @Query("SELECT d.id AS id, d.title AS title, d.titleJpn AS titleJpn, d.time AS time FROM DownloadInfoEntity d WHERE (:label IS NULL OR d.label = :label) AND d.deleted = false")
+    @Query("SELECT d.id AS id, d.title AS title, d.titleJpn AS titleJpn, d.simpleTags AS simpleTags, d.time AS time FROM DownloadInfoEntity d WHERE (:label IS NULL OR d.label = :label) AND d.deleted = false")
     fun findTitlesByLabel(@Param("label") label: Int?): List<TitleProjection>
 
     /**

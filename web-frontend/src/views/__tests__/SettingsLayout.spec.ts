@@ -1,4 +1,4 @@
-﻿import { describe, expect, it, vi, afterEach } from 'vitest'
+import { describe, expect, it, vi, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createRouter, createMemoryHistory, RouterView } from 'vue-router'
 import { h, defineComponent } from 'vue'
@@ -102,14 +102,14 @@ describe('SettingsLayout (A5-1 合并 + A5-3 层级导航)', () => {
     return router
   }
 
-  it('renders the grouped two-pane sidebar with 22 links in 2 groups', async () => {
+  it('renders the grouped two-pane sidebar with 20 links in 2 groups', async () => {
     await mountAt('/settings/general')
     expect(wrapper.find('[data-testid="settings-sidebar"]').exists()).toBe(true)
     expect(wrapper.findAll('.settings-layout__group-label').map((g) => g.text())).toEqual([
       '偏好',
       '服务器',
     ])
-    expect(wrapper.findAll('.settings-layout__link')).toHaveLength(21)
+    expect(wrapper.findAll('.settings-layout__link')).toHaveLength(20)
   })
 
   it('marks the link matching the current route as active (server group)', async () => {
@@ -132,7 +132,7 @@ describe('SettingsLayout (A5-1 合并 + A5-3 层级导航)', () => {
       await mountAt('/settings')
       const index = wrapper.find('[data-testid="settings-index"]')
       expect(index.exists()).toBe(true)
-      expect(wrapper.findAll('[data-testid="settings-index-row"]')).toHaveLength(21)
+      expect(wrapper.findAll('[data-testid="settings-index-row"]')).toHaveLength(20)
       expect(wrapper.findAll('.settings-index__group-label').map((g) => g.text())).toEqual([
         '偏好',
         '服务器',

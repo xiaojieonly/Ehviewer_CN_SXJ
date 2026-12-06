@@ -669,6 +669,29 @@ class IntegrityControllerTest {
         }
     }
 
+    /**
+     * 终态与单飞护栏的可见性顺序：轮询方看到 COMPLETED 的同一刻，活跃表必须
+     * 已经空出——否则紧接着的提交会吃一个毫无意义的 409（旧实现先置 COMPLETED、
+     * 再在 finally 里释放，中间那几毫秒窗口里下次提交必被拒）。
+     */
+    @Test
+    fun `a job that just completed never blocks the next submit`() {
+        seedDownload(gid = 6205)
+        stub.verifyBehavior = { _, _ -> ReverifyStats(1, 0, 0, 0, interrupted = false) }
+
+        repeat(5) {
+            val first = postJson("/api/v1/integrity/reverify/6205", null)
+                .andExpect(status().isAccepted)
+                .andReturn()
+            val jobId = ObjectMapper().readTree(first.response.contentAsString).get("jobId").asText()
+            awaitJobCompleted(jobId)
+            // 一点不歇：COMPLETED 已经可见，下一次提交必须立刻能进。
+            postJson("/api/v1/integrity/reverify/6205", null)
+                .andExpect(status().isAccepted)
+                .andReturn()
+        }
+    }
+
     @Test
     fun `reverify unknown gid returns 404 INTEGRITY_NOT_FOUND`() {
         seedDownload(gid = 6204)
