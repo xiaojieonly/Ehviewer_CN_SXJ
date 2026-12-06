@@ -1933,25 +1933,29 @@ public final class SpiderQueen implements Runnable {
 
                 Image image = null;
                 String error = null;
-                InputStream is;
+                InputStream is = null;
 
                 pipe.obtain();
                 try {
-                    is = pipe.open();
-                } catch (IOException e) {
-                    // Can't open pipe
-                    error = GetText.getString(R.string.error_reading_failed);
-                    is = null;
-                    pipe.close();
-                    pipe.release();
-                }
-
-                if (is != null) {
                     try {
-                        image = Image.decode((FileInputStream) is, false);
-                    } catch (OutOfMemoryError e){
-                        Analytics.recordException(e);
-                    } finally {
+                        is = pipe.open();
+                    } catch (IOException e) {
+                        // Can't open pipe
+                        error = GetText.getString(R.string.error_reading_failed);
+                    }
+
+                    if (is != null) {
+                        try {
+                            image = Image.decode((FileInputStream) is, false);
+                        } catch (OutOfMemoryError e) {
+                            Analytics.recordException(e);
+                        }
+                        if (image == null) {
+                            error = GetText.getString(R.string.error_decoding_failed);
+                        }
+                    }
+                } finally {
+                    if (is != null) {
                         try {
                             is.close();
                         } catch (IOException e) {
@@ -1959,9 +1963,11 @@ public final class SpiderQueen implements Runnable {
                             Analytics.recordException(e);
                         }
                     }
-                    if (image == null) {
-                        error = GetText.getString(R.string.error_decoding_failed);
-                    }
+                    // 必须成对关闭与释放。漏掉 release() 会让 SimpleDiskCache 中
+                    // 该 key 的读锁被永久持有，之后同一页重新下载时
+                    // CacheOutputStreamPipe.obtain() 的 writeLock() 会一直阻塞。
+                    pipe.close();
+                    pipe.release();
                 }
 
                 // Notify
