@@ -3727,6 +3727,73 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorEnvelope'
 
+  /api/v1/subscription/tag-suggest:
+    get:
+      tags: [Subscription]
+      operationId: suggestSubscriptionTag
+      summary: Tag autocomplete for the rule form
+      description: |
+        Returns the real namespaced tag instead of making the user guess
+        (`futanari` → `female:futanari`), at most 20 rows already split into
+        `namespace`/`tag`.
+
+        **Local dictionary first.** Since 2026-12-06 the primary source is the
+        server-side `tag_dictionary` built from EhTagTranslation
+        (`namespace:tag` → Chinese name), so a keystroke costs no network round
+        trip and a Chinese needle works too (`百合` → `female:yuri`). Rows are
+        ranked: exact match, then tag-name prefix, then Chinese-name prefix,
+        then tag namespaces (`female`/`male`/`mixed`/`other`/`language`/`misc`)
+        ahead of `character`/`artist`/…, then length, then alphabetical — so
+        `yuri` returns `female:yuri` first rather than a character named Yuri.
+        The site's `tagsuggest` API is only the fallback when the dictionary has
+        no hit, and it never carries a `translated` name. Either way a failure
+        degrades to `success: true` with an empty `data` array — the input keeps
+        working, it just stops suggesting.
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+          description: Text typed so far; empty returns no rows. `ns:prefix` narrows to that namespace, a bare `ns:` browses it.
+      responses:
+        '200':
+          description: Suggestions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagSuggestResponse'
+
+  /api/v1/subscription/tag-dictionary/refresh:
+    post:
+      tags: [Subscription]
+      operationId: refreshSubscriptionTagDictionary
+      summary: Pull the tag dictionary from upstream now
+      description: |
+        Synchronous on-demand refresh of the local tag dictionary (the automatic
+        schedule is every 24 h). `imported` is the number of rows written; `0`
+        means upstream was unchanged (same `head.sha`) or the pull failed — in
+        both cases the previous dictionary stays in place.
+
+        `raw.githubusercontent.com` is unreachable from many Chinese networks
+        (blackholed timeout rather than an error), so the pull retries fallback
+        mirrors in order and only reports failure once all of them fail; it
+        prefers the proxy configured in the admin panel, then `HTTPS_PROXY`, then
+        a direct connection.
+      responses:
+        '200':
+          description: Refresh outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, imported]
+                properties:
+                  success:
+                    type: boolean
+                  imported:
+                    type: integer
+
   /api/v1/subscription/candidates:
     get:
       tags: [Subscription]
@@ -3736,6 +3803,12 @@ paths:
         Paged by **offset/limit** (unlike the page-numbered gallery lists). The
         `state` filter accepts all/pending/accepted/rejected/skip; the response
         is the usual `{success, data, total}` envelope.
+
+        Since 2026-12-06 this is a **read-only ledger**, not a staging queue: the
+        refresh service downloads every non-REJECT candidate itself, so an
+        `accepted` row already has a corresponding download and `pending` rows
+        (verdict AMBIGUOUS — a predicate could not be decided from list data)
+        were downloaded too, awaiting a later LLM re-judgement.
       parameters:
         - name: state
           in: query
@@ -7070,9 +7143,15 @@ components:
         pageFrom:
           type: integer
           default: 0
+          description: >
+            First result page. Dead in practice: ListUrlBuilder only emits f_spf
+            when advanceSearch != -1 while the WebUI always sends
+            advanceSearch=0, so the subscription form stopped exposing it on
+            2026-12-06 and always posts 0.
         pageTo:
           type: integer
           default: 0
+          description: Last result page; same dead path as pageFrom (posted as 0).
         sort:
           type: integer
           default: 0
@@ -7080,7 +7159,11 @@ components:
         language:
           type: string
           nullable: true
-          description: Language predicate, uppercase ISO 639-1 (e.g. EN, ZH); null = unset
+          description: >
+            Language predicate. Accepts either the uppercase ISO 639-1 code
+            (EN, ZH) or the readable name the form shows (chinese); the engine
+            normalizes names to the code before comparing, since the inferred
+            gallery language is the code. null = unset.
         uploader:
           type: string
           nullable: true
@@ -7089,16 +7172,33 @@ components:
           type: array
           items:
             type: string
-          description: simpleTags must contain every entry
+          description: >
+            Every entry must be present. Entries may be bare names (`yuri`) or
+            namespaced (`female:yuri`); a bare name matches under any namespace,
+            a namespaced one must match exactly.
         excludeTags:
           type: array
           items:
             type: string
-          description: simpleTags must contain none of the entries
+          description: >
+            None of the entries may be present; same bare/namespaced matching as
+            includeTags. This is what makes "latest Chinese releases but no
+            yuri/yaoi/netorare/guro" expressible.
         titleRegex:
           type: string
           nullable: true
           description: Optional case-insensitive title regex; null = unset
+        ambiguousPolicy:
+          type: string
+          enum: [DOWNLOAD, SKIP]
+          default: DOWNLOAD
+          description: >
+            What to do when a predicate cannot be decided from list data
+            (verdict AMBIGUOUS — e.g. a language predicate against a gallery
+            with no language tag). DOWNLOAD keeps the old behaviour and queues
+            the gallery anyway; SKIP leaves it for the candidate ledger. The
+            verdict stays PENDING either way. Unknown values fall back to
+            DOWNLOAD.
 
     SubscriptionRuleDto:
       type: object
@@ -7118,12 +7218,20 @@ components:
         llmHint:
           type: string
           nullable: true
-          description: One-line LLM triage hint attached to this rule
+          description: >
+            One-line LLM triage hint. Carried through storage/DTO but currently
+            unread: LlmTriageService.complete() passes an empty system prompt and
+            buildUserPrompt() ignores it, so the WebUI stopped showing the field
+            on 2026-12-06 (always posted as null).
         enabled:
           type: boolean
         label:
           type: integer
-          description: Download label enum value applied to accepted galleries
+          description: >
+            Download label applied to accepted galleries. Still honored by the
+            refresh service but no longer exposed in the rule form since
+            2026-12-06 — gallery Tags already cover the grouping need; rules
+            post 0.
         intervalOverride:
           type: integer
           nullable: true
@@ -7152,7 +7260,12 @@ components:
     SubscriptionSaveRequest:
       type: object
       required: [name, kind]
-      description: Save body — search params are flat here, not nested under `params`.
+      description: >
+        Save body — search params are flat here, not nested under `params`.
+        Since 2026-12-06 the WebUI posts category/advanceSearch/minRating/
+        pageFrom/pageTo/sort/label at their defaults for every rule kind: the
+        form only surfaces what a rule actually needs, and the server keeps
+        accepting the full set for API clients.
       properties:
         id:
           type: integer
@@ -7206,6 +7319,9 @@ components:
         titleRegex:
           type: string
           nullable: true
+        ambiguousPolicy:
+          type: string
+          enum: [DOWNLOAD, SKIP]
         llmHint:
           type: string
           nullable: true
@@ -7220,6 +7336,41 @@ components:
           type: integer
           nullable: true
           minimum: 15
+
+    TagSuggestionDto:
+      type: object
+      required: [tag]
+      description: >
+        One tag suggestion. `id` is a stable key for lists: the site's tag id
+        when the fallback API answered, `namespace:tag` when it came from the
+        local dictionary. `namespace` and `translated` are null when absent.
+      properties:
+        namespace:
+          type: string
+          nullable: true
+          description: Tag namespace, e.g. `female`, `misc`, `parody`
+        tag:
+          type: string
+          description: Bare tag name, e.g. `futanari`
+        id:
+          type: string
+          nullable: true
+          description: Stable list key (site tag id, or `namespace:tag` locally)
+        translated:
+          type: string
+          nullable: true
+          description: Chinese display name; only the local dictionary has one, the site fallback never does
+
+    TagSuggestResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/TagSuggestionDto'
 
     CandidateDto:
       type: object

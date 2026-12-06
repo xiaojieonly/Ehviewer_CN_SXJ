@@ -81,7 +81,7 @@
               class="processing__field"
               :model-value="processing.entrypointUrl"
               type="url"
-              placeholder="http://<server-host>:9800"
+              placeholder="http://127.0.0.1:9800"
               aria-label="EntryPoint 服务地址"
               @update:model-value="onEntrypointUrlInput"
             />
@@ -345,7 +345,7 @@ const DEFAULT_PROCESSING: ProcessingSettings = {
   defaultType: 'UPSCALE_2X',
   outputFormat: 'png',
   outputQuality: 90,
-  entrypointUrl: 'http://<server-host>:9800',
+  entrypointUrl: 'http://127.0.0.1:9800',
   entrypointTokenSet: false,
   automationEnabled: false,
   periodicEnabled: false,

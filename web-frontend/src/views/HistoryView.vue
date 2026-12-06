@@ -253,8 +253,7 @@ import { useFilterSlots } from '@/composables/useFilterSlots'
 import { usePagedList } from '@/composables/usePagedList'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { syncInvalidation } from '@/stores/syncInvalidation'
-import { maskedTitle, privacyMaskEnabled } from '@/utils/privacyMask'
-import { isJpnSubtitleVisible } from '@/utils/jpnSubtitle'
+import { displayTitle as displayTitleOf, otherTitle } from '@/utils/displayTitle'
 import { usePreferencesStore } from '@/stores/preferences'
 import FilterSlotBar from '@/components/FilterSlotBar.vue'
 import {
@@ -465,21 +464,22 @@ function onRetry(): void {
 
 /* --------------------------------------------------- row presentation --- */
 
-/** 行展示标题——脱敏在本视图完成（隐私红线：标题必经 maskedTitle）。 */
+/**
+ * 行展示标题——先按 showJpnTitle 选标题（日文优先，对齐 Android
+ * `SiteUtils.getSuitableTitle`），再脱敏（隐私红线：标题必经 maskedTitle）。
+ */
 function displayTitle(item: HistoryItem): string {
-  return maskedTitle(item.title || item.titleJpn || `#${item.gid}`, item.gid)
+  return displayTitleOf(item, item.gid, preferences.prefs?.general, `#${item.gid}`)
 }
 
 /**
- * 日文副题：打码开启时一并隐藏（同 GalleryCard 的标题日文行守卫）；
- * showJpnTitle 加载后为 false 也隐藏（协议默认 false，prefs 未加载按显示
- * 渲染防闪失——T2 定案，判定收敛在 utils/jpnSubtitle）。本视图刻意不自发
- * preferences load（只读不 load 的既有约定），副题可能在 load 完成前短暂
- * 显示后按 false 收起，可接受。
+ * 日文副题：打码开启/无日文标题/主标题已是日文时隐藏（同 GalleryCard 的
+ * 标题日文行守卫；prefs 未加载按显示渲染防闪失——T2 定案，判定收敛在
+ * utils/displayTitle）。本视图刻意不自发 preferences load（只读不 load 的
+ * 既有约定），副题可能在 load 完成前短暂显示后按 false 收起，可接受。
  */
 function displaySubtitle(item: HistoryItem): string | null {
-  if (privacyMaskEnabled.value || !item.titleJpn) return null
-  return isJpnSubtitleVisible(preferences.prefs?.general) ? item.titleJpn : null
+  return otherTitle(item, preferences.prefs?.general)
 }
 
 /** Numeric category bit → `GalleryCategory` key (undefined when unknown). */

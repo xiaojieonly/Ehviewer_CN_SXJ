@@ -24,6 +24,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Pageable
 import org.springframework.data.domain.Sort
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -203,9 +204,7 @@ class DownloadService(
         // A7-2（D1）：列表与 total 一律仅存活行（墓碑行是同步删除的传播载体，
         // 不列进 REST 列表、不计入 total——内容/total 在有墓碑时变小是修复）。
         val (rows, totalCount) = when {
-            qFilter != null && regex -> regexPage(labelFilter, qFilter, offset.coerceAtLeast(0), size, sortObj)
-            qFilter != null -> downloadRepository.searchDownloads(labelFilter, escapeLike(qFilter), pageable).content to
-                downloadRepository.countSearchDownloads(labelFilter, escapeLike(qFilter))
+            qFilter != null -> keywordPage(labelFilter, qFilter, regex, offset.coerceAtLeast(0), size, sortObj, pageable)
             labelFilter != null -> downloadRepository.findByLabelAndDeletedFalse(labelFilter, pageable).content to
                 downloadRepository.countByLabelAndDeletedFalse(labelFilter)
             else -> downloadRepository.findAllByDeletedFalse(pageable).content to downloadRepository.countByDeletedFalse()
@@ -221,18 +220,36 @@ class DownloadService(
     }
 
     /**
-     * 正则筛选页：SQL 层按 label 轻量投影 → 内存正则匹配（title/titleJpn）→
-     * 按 sort 排序 → 行偏移分页 → 按页内 id 顺序回查完整实体。
+     * 关键词页：标题、日文标题、标签统一可搜（对齐 Android
+     * DownloadListInfosExecutor.searchingInBackground 的 title-or-tag 语义）。
+     *
+     * 三条路径：
+     * - 普通单词/短语（无命名空间、无双空格）→ SQL LIKE（含 simpleTags 列），
+     *   分页/排序/计数全交给数据库。
+     * - 带命名空间的 `female:futanari` 或多标签（双空格分隔，须全部命中）→
+     *   SQLite 无法表达 namespace 相等，走内存谓词页。
+     * - regex=true → q 按正则解释，SQLite 无 REGEXP，同样走内存谓词页
+     *   （SQL 层仅按 label 轻量投影，匹配+排序在服务端完成）。
+     *
      * @throws IllegalArgumentException 正则非法（控制器转 400）
      */
-    private fun regexPage(
+    private fun keywordPage(
         label: Int?,
-        pattern: String,
+        q: String,
+        regex: Boolean,
         offset: Int,
         size: Int,
         sort: Sort,
+        pageable: Pageable,
     ): Pair<List<DownloadInfoEntity>, Long> {
-        val matched = regexMatched(label, pattern).sortedWith(comparatorOf(sort))
+        val predicate = keywordPredicate(q, regex) ?: run {
+            val like = escapeLike(q)
+            return downloadRepository.searchDownloads(label, like, pageable).content to
+                downloadRepository.countSearchDownloads(label, like)
+        }
+        val matched = downloadRepository.findTitlesByLabel(label)
+            .filter(predicate)
+            .sortedWith(comparatorOf(sort))
         val pageIds = matched.drop(offset).take(size).map { it.id }
         val entities = if (pageIds.isEmpty()) emptyList() else downloadRepository.findAllById(pageIds)
         val byId = entities.associateBy { it.id }
@@ -240,28 +257,68 @@ class DownloadService(
     }
 
     /**
-     * 正则匹配 id 集（批量 all 模式与正则分页共用）：label 投影 →
-     * 内存正则匹配 title/titleJpn。
+     * 关键词匹配 id 集（批量 all 模式用）。
      * @throws IllegalArgumentException 正则非法（控制器转 400）
      */
-    private fun regexMatchedIds(label: Int?, pattern: String): List<Long> =
-        regexMatched(label, pattern).map { it.id }
-
-    private fun regexMatched(label: Int?, pattern: String): List<TitleProjection> {
-        val matcher = try {
-            Regex(pattern)
-        } catch (e: Exception) {
-            throw IllegalArgumentException("正则表达式无效: ${e.message}")
-        }
-        return downloadRepository.findTitlesByLabel(label)
-            .filter { proj ->
-                val t = proj.title ?: ""
-                val tj = proj.titleJpn ?: ""
-                matcher.containsMatchIn(t) || matcher.containsMatchIn(tj)
-            }
+    private fun keywordMatchedIds(label: Int?, q: String, regex: Boolean): List<Long> {
+        val predicate = keywordPredicate(q, regex) ?: return downloadRepository
+            .findAllIdsBy(label, escapeLike(q), PageRequest.of(0, MAX_BATCH_IDS))
+            .content
+        return downloadRepository.findTitlesByLabel(label).filter(predicate).map { it.id }
     }
 
-    /** sort → 内存比较器（正则页排序，与 SQL 层 Sort 语义一致）。 */
+    /**
+     * 关键词谓词：`null` 表示 SQL LIKE 足够（调用方走数据库）；
+     * 非空表示需内存判定（正则 / 命名空间 / 多标签）。
+     * @throws IllegalArgumentException 正则非法（控制器转 400）
+     */
+    private fun keywordPredicate(q: String, regex: Boolean): ((TitleProjection) -> Boolean)? {
+        if (regex) {
+            val matcher = try {
+                Regex(q)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("正则表达式无效: ${e.message}")
+            }
+            return { proj -> MATCH_FIELDS(proj).any { matcher.containsMatchIn(it) } }
+        }
+        val tokens = splitSearchTags(q)
+        // 单个无命名空间词：SQL LIKE 的 %word% 与命名空间无关，语义与内存一致。
+        if (tokens.size <= 1 && (tokens.firstOrNull()?.contains(':') != true)) return null
+        return { proj -> tokens.all { token -> matchesKeyword(proj, token) } }
+    }
+
+    /** 双空格分隔的多标签（Android `splitSearchTags` 兼容：单空格属标签名的一部分）。 */
+    private fun splitSearchTags(key: String): List<String> =
+        key.trim().split(MULTI_TAG_SEPARATOR).map { it.trim() }.filter { it.isNotEmpty() }
+
+    /** 单词谓词：标题/日文标题包含，或命中某个标签。 */
+    private fun matchesKeyword(proj: TitleProjection, token: String): Boolean {
+        val needle = token.lowercase()
+        return MATCH_FIELDS(proj).any { it.lowercase().contains(needle) } ||
+            matchesTag(proj.simpleTags, needle)
+    }
+
+    /**
+     * 单标签匹配（Android `matchSingleTag`）：`namespace:name` 要求命名空间相等、
+     * name 包含；无冒号则只比 name（此时等价于 LIKE 的裸子串）。
+     */
+    private fun matchesTag(simpleTags: String?, needle: String): Boolean {
+        if (simpleTags.isNullOrBlank()) return false
+        val sep = needle.indexOf(':')
+        val namespace = if (sep >= 0) needle.substring(0, sep) else null
+        val name = if (sep >= 0) needle.substring(sep + 1) else needle
+        if (name.isEmpty()) return false
+        return simpleTags.split(',').any { raw ->
+            val tag = raw.trim().lowercase()
+            if (tag.isEmpty()) return@any false
+            val i = tag.indexOf(':')
+            val tagNamespace = if (i >= 0) tag.substring(0, i) else null
+            val tagName = if (i >= 0) tag.substring(i + 1) else tag
+            (namespace == null || namespace == tagNamespace) && tagName.contains(name)
+        }
+    }
+
+    /** sort → 内存比较器（内存页排序，与 SQL 层 Sort 语义一致）。 */
     private fun comparatorOf(sort: Sort): Comparator<DownloadInfoRepository.TitleProjection> {
         val order = sort.getOrderFor("title") ?: sort.getOrderFor("time")
         val byTitle = order?.property == "title"
@@ -726,11 +783,11 @@ class DownloadService(
         if (!all) return ids.orEmpty()
         val labelFilter = label?.takeIf { it != 0 }
         val qFilter = q?.takeIf { it.isNotBlank() }
-        return if (qFilter != null && regex) {
-            regexMatchedIds(labelFilter, qFilter)
+        return if (qFilter != null) {
+            keywordMatchedIds(labelFilter, qFilter, regex)
         } else {
             downloadRepository
-                .findAllIdsBy(labelFilter, qFilter?.let(::escapeLike), PageRequest.of(0, MAX_BATCH_IDS))
+                .findAllIdsBy(labelFilter, null, PageRequest.of(0, MAX_BATCH_IDS))
                 .content
         }
     }
@@ -1589,6 +1646,14 @@ class DownloadService(
     private companion object {
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000
+
+        /** 多标签分隔（Android `splitSearchTags` 兼容：双空格起算，单空格属标签名）。 */
+        private val MULTI_TAG_SEPARATOR = Regex("\\s{2,}")
+
+        /** 关键词命中字段（标题/日文标题/标签串），正则与单词路径共用。 */
+        private val MATCH_FIELDS: (TitleProjection) -> List<String> = {
+            listOf(it.title ?: "", it.titleJpn ?: "", it.simpleTags ?: "")
+        }
 
         /** 评论补抓单线程：串行，不与下载/巡检抢连接。 */
         private val COMMENT_EXECUTOR: ExecutorService = Executors.newSingleThreadExecutor { r ->

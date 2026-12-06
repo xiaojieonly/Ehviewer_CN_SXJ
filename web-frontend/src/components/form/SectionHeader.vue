@@ -2,6 +2,10 @@
   <h2 class="section-header">
     <AppIcon v-if="icon" :name="icon" class="section-header__icon" :size="size" />
     <span>{{ title }}</span>
+    <!-- 标题右侧的零散动作（如「更新标签词库」）。 -->
+    <span v-if="$slots.trailing" class="section-header__trailing">
+      <slot name="trailing" />
+    </span>
   </h2>
 </template>
 
@@ -43,5 +47,13 @@ withDefaults(
 
 .section-header__icon {
   flex-shrink: 0;
+}
+
+/* 右侧动作：不参与大写/字距，保持可读。 */
+.section-header__trailing {
+  margin-left: auto;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 400;
 }
 </style>

@@ -231,16 +231,33 @@ describe('FavoriteView (W3-F4 A4 单列密信息行 + 服务端分页)', () => {
     expect(sub.text()).toBe('日本語')
   })
 
-  it('hides the jpn subtitle when seeded prefs keep showJpnTitle=false (T2 — protocol default)', async () => {
-    seedPrefs({ showJpnTitle: false })
-    await mountFavorites([makeFavorite(3, { title: 'T', titleJpn: '日本語' })])
+  it('hides the jpn subtitle when the jpn title is the main one and the original is missing', async () => {
+    seedPrefs({ showJpnTitle: true })
+    await mountFavorites([makeFavorite(3, { title: '', titleJpn: '日本語' })])
+    // 主标题已用日文（原文侧为空）→ 无可互补内容，副题不渲染。
+    expect(wrapper.find('.app-list-row__title').text()).toBe('日本語')
     expect(wrapper.find('.app-list-row__subtitle').exists()).toBe(false)
   })
 
-  it('keeps the jpn subtitle when seeded prefs set showJpnTitle=true (T2)', async () => {
+  it('keeps the jpn subtitle when showJpnTitle=false (subtitle carries the jpn title)', async () => {
+    seedPrefs({ showJpnTitle: false })
+    await mountFavorites([makeFavorite(3, { title: 'T', titleJpn: '日本語' })])
+    expect(wrapper.find('.app-list-row__title').text()).toBe('T')
+    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('日本語')
+  })
+
+  it('makes the jpn title the MAIN title when seeded prefs set showJpnTitle=true (subtitle flips to the original)', async () => {
     seedPrefs({ showJpnTitle: true })
     await mountFavorites([makeFavorite(3, { title: 'T', titleJpn: '日本語' })])
-    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('日本語')
+    // 用户报告：开启日文优先后主标题仍是英文 → 现在主标题即日文，副题让到原文。
+    expect(wrapper.find('.app-list-row__title').text()).toBe('日本語')
+    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('T')
+  })
+
+  it('falls back to the original title when showJpnTitle=true but titleJpn is empty', async () => {
+    seedPrefs({ showJpnTitle: true })
+    await mountFavorites([makeFavorite(3, { title: 'Only English', titleJpn: '' })])
+    expect(wrapper.find('.app-list-row__title').text()).toBe('Only English')
   })
 
   it('falls back to #<gid> for title-less rows (R4-6)', async () => {

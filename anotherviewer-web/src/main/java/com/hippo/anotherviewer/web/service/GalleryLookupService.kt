@@ -53,7 +53,9 @@ class GalleryLookupService(
     fun init() {
         // SiteEngine.getGalleryList applies the shared filter; make sure the
         // filter singleton exists before any list call (web process never
-        // goes through the Android initializer).
+        // goes through the Android initializer). This is a no-op when
+        // BlockFilterService already installed rules — it only seeds the
+        // default empty instance.
         SiteEngine.initialize()
     }
 

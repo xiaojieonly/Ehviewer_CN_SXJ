@@ -3,6 +3,8 @@ package com.hippo.anotherviewer.web.service
 import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
@@ -187,6 +189,46 @@ class SubscriptionRuleEngineTest {
         assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
     }
 
+    // ── 标签的命名空间写法（列表解析器输出 `female:yuri` 这种带前缀的串） ──
+
+    @Test
+    fun `bare excludeTags matches namespaced tag`() {
+        // 用户只会写 netorare，站点给的是 misc:netorare——必须命中。
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese", "misc:netorare")),
+            SubscriptionRuleParams(excludeTags = listOf("netorare")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `bare excludeTags is case insensitive`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("female:yuri")),
+            SubscriptionRuleParams(excludeTags = listOf("YURI")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `namespaced excludeTags does not match other namespace`() {
+        // `character:yuri` 与 `female:yuri` 同名不同义，带冒号的写法必须全串相等。
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("character:yuri")),
+            SubscriptionRuleParams(excludeTags = listOf("female:yuri")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+    }
+
+    @Test
+    fun `bare includeTags matches namespaced tag`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese", "female:futanari")),
+            SubscriptionRuleParams(includeTags = listOf("futanari")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+    }
+
     // ── titleRegex ──
 
     @Test
@@ -237,6 +279,25 @@ class SubscriptionRuleEngineTest {
     }
 
     @Test
+    fun `language accepts readable name and matches`() {
+        // 表单以前给的是可读名（chinese），必须归一化到 ZH 再比，否则永不等。
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese")),
+            SubscriptionRuleParams(language = "chinese"),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+    }
+
+    @Test
+    fun `language readable name mismatch still rejects`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese")),
+            SubscriptionRuleParams(language = "english"),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
     fun `language tag outside S_LANG_TAGS is ambiguous`() {
         // S_LANG_TAGS 只覆盖 14 种语言（无日语）；language:japanese 推断不出
         // → 信息不足 → AMBIGUOUS（而非 REJECT）。
@@ -248,8 +309,7 @@ class SubscriptionRuleEngineTest {
     }
 
     @Test
-    fun `language from title inference match accepts`() {
-        // 无语言标签，标题含 (English) 推断 → EN。
+    fun `language from title inference match accepts`() {        // 无语言标签，标题含 (English) 推断 → EN。
         val verdict = engine.evaluate(
             gallery(title = "Some Gallery (English)"),
             SubscriptionRuleParams(language = "EN"),
@@ -309,5 +369,109 @@ class SubscriptionRuleEngineTest {
             SubscriptionRuleParams(keyword = "vocaloid", minRating = 4),
         )
         assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `chinese only plus four exclusions rejects every unwanted case`() {
+        // 用户的原场景：「每天要最新的中文本子，但不想看女同、男同、NTR、R18G」。
+        val params = SubscriptionRuleParams(
+            language = "chinese",
+            excludeTags = listOf("yuri", "yaoi", "netorare", "guro"),
+        )
+        val wanted = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese", "misc:full color")),
+            params,
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, wanted.verdict, "wanted")
+        for (bad in listOf("female:yuri", "male:yaoi", "misc:netorare", "misc:guro")) {
+            val verdict = engine.evaluate(
+                gallery(simpleTags = arrayOf("language:chinese", bad)),
+                params,
+            )
+            assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict, bad)
+        }
+    }
+
+    // ── 移动端拉黑（Android SiteFilter 四模式，经 sync 上行到 filter 表）──
+
+    @Test
+    fun `blocked uploader rejects even when the rule has no predicates`() {
+        val verdict = engine.evaluate(
+            gallery(uploader = "Bad Artist"),
+            SubscriptionRuleParams(),
+            BlockedFilters(uploaders = listOf("bad artist")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+        assertTrue(verdict.reason.contains("blocked uploader"))
+    }
+
+    @Test
+    fun `blocked uploader matches case-insensitively`() {
+        val verdict = engine.evaluate(
+            gallery(uploader = "BAD ARTIST"),
+            SubscriptionRuleParams(),
+            BlockedFilters(uploaders = listOf("bad artist")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `blocked title matches as a substring like Android MODE_TITLE`() {
+        // Android 侧是 title.toLowerCase().contains(filter) —— 不是全串相等。
+        val verdict = engine.evaluate(
+            gallery(title = "Some Ugly Compilation"),
+            SubscriptionRuleParams(),
+            BlockedFilters(titles = listOf("ugly")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `blocked bare tag matches any namespace`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("female:yuri")),
+            SubscriptionRuleParams(),
+            BlockedFilters(tags = listOf("yuri")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `blocked namespaced tag does not hit a different namespace`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("character:yuri")),
+            SubscriptionRuleParams(),
+            BlockedFilters(tags = listOf("female:yuri")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+    }
+
+    @Test
+    fun `blocked tag namespace rejects every tag under it`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("language:chinese", "female:futanari")),
+            SubscriptionRuleParams(),
+            BlockedFilters(tagNamespaces = listOf("female")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+        assertTrue(verdict.reason.contains("namespace 'female'"))
+    }
+
+    @Test
+    fun `block wins over an otherwise accepting rule`() {
+        // 规则的全部正向谓词都过，拉黑仍须硬拒：拉黑是比规则更高的优先级。
+        val verdict = engine.evaluate(
+            gallery(title = "Vocaloid Album (English)", uploader = "bad", simpleTags = arrayOf("language:english")),
+            SubscriptionRuleParams(keyword = "vocaloid", language = "EN"),
+            BlockedFilters(uploaders = listOf("bad")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    @Test
+    fun `empty block snapshot leaves everything unchanged`() {
+        val verdict = engine.evaluate(gallery(), SubscriptionRuleParams(), BlockedFilters.NONE)
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+        assertFalse(verdict.reason.contains("not blocked"), "无拉黑时不该出现拉黑通过项")
     }
 }

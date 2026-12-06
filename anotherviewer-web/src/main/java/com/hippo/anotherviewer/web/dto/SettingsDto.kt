@@ -225,7 +225,7 @@ data class ProcessingSettings(
     val outputQuality: Int = 90,
     // EntryPoint（图像处理管线副武器）接线；token 永不回传，只报是否已配置。
     @field:Size(max = 255, message = "entrypointUrl must be at most 255 characters")
-    val entrypointUrl: String = "http://<server-host>:9800",
+    val entrypointUrl: String = "http://127.0.0.1:9800",
     val entrypointTokenSet: Boolean = false,
     val automationEnabled: Boolean = false,
     val periodicEnabled: Boolean = false,

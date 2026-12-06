@@ -2,15 +2,21 @@
   ServerSubscriptionSettings.vue — 设置面板「订阅规则」页（autoharvest 功能①，plan-2026-11-29 §5）。
 
   订阅规则 = 服务器周期拉取 EH 流（订阅标签/关键词/排行榜）→ 规则引擎布尔分流
-  → LLM 甄别（功能②）→ 候选收件箱（功能③）。本页负责规则管理面：
+  → 命中的作品**直接进下载目录**（2026-12 起收件箱不再是必经中转）。本页：
 
     ① 规则列表：name/kind/enabled/lastRunAt/lastResult + 转化率徽标
-       （GET /feedback/stats，RuleFeedbackStatsDto.conversionRate）。
-    ② 添加/编辑规则对话框：name、kind 选择、按 kind 展开的 params 字段
-       （SUB_TAG→标签名；KEYWORD→keyword/category 排除位/minRating/pageFrom/
-       pageTo/sort；TORRENT/TOPLIST→基础流参数）、llmHint、label、enabled、
-       intervalOverride。600ms 防抖提交（编辑态即时保存，同 AdminProcessing
-       的 pendingPayload 模式），失败回滚 + snackbar。
+       （GET /feedback/stats，RuleFeedbackStatsDto.conversionRate），
+       外加一行 `describeRule()` 人话摘要——后端 params 是位掩码和英文字段名，
+       列表里必须翻译过来才能读懂。
+    ② 添加/编辑规则对话框：分「规则 / 筛选 / 运行」三组，宽屏双列、窄屏单列；
+       SUB_TAG 只要标签名，KEYWORD 只要关键词，其余字段所有类型共有——订阅标签
+       流同样会混进不要的东西（「只要中文、不要 NTR」就是拿它筛的）。筛选面里
+       分类复用搜索页的 CategoryTable（正向"要哪些"，提交时才折算回后端的排除
+       位掩码），标签用 TagInput（空格/逗号分隔，带站点补全，裸名对任意命名空间
+       生效），排序/语言/上传者/正则收进「高级条件」折叠区。
+       **页码起点/终点、LLM 甄别提示、下载标签三项不在表单里**：页码是死参数
+       （advanceSearch 恒 0 时 ListUrlBuilder 根本不发 f_spf/f_spt），llmHint 尚无
+       消费方，label 固定 0（标签机制整体留给下载页）。
     ③ 删除：确认对话框 → POST /subscription/delete/{id}（后端墓碑化，幂等）。
     ④ 立即刷新：POST /subscription/run/{id} → 202 {jobId} →
        useWebSocket subscribeJob(jobId) 跟踪 SUBSCRIPTION_REFRESH 进度
@@ -30,15 +36,29 @@
         <span class="sub-rules__status" role="status">
           {{ rules.length ? `${enabledCount}/${rules.length} 启用` : '暂无规则' }}
         </span>
+        <RouterLink class="sub-rules__link" to="/subscription-inbox">候选记录</RouterLink>
       </header>
 
       <p class="sub-rules__desc">
-        服务器周期拉取 EH 流并按规则分流候选；watched tags 与 Android 端共用同一 EH 账号（见「EH 订阅标签」页）。
+        服务器周期拉取 EH 流，命中的作品直接进下载目录，不再经过收件箱中转。watched tags 与 Android 端共用同一 EH 账号（见「EH 订阅标签」页）。
       </p>
 
       <!-- ═══ 规则列表 ═════════════════════════════════════════════════ -->
       <section>
-        <SectionHeader title="规则列表" />
+        <SectionHeader title="规则列表">
+          <template #trailing>
+            <button
+              type="button"
+              class="sub-rules__dict"
+              :disabled="dictRefreshing"
+              :title="'标签补全用的本地词库，来自 EhTagTranslation，每 24 小时自动更新'"
+              @click="refreshTagDictionary"
+            >
+              <AppIcon name="refresh-dark" size="16px" />
+              <span>{{ dictRefreshing ? '更新中…' : '更新标签词库' }}</span>
+            </button>
+          </template>
+        </SectionHeader>
         <PrefCard>
           <p v-if="rules.length === 0" class="sub-rules__empty">还没有订阅规则，点击下方按钮添加</p>
           <div v-for="rule in rules" :key="rule.id" class="rule-row">
@@ -60,6 +80,7 @@
                   转化 {{ (conversionOf(rule.id)! * 100).toFixed(0) }}%
                 </span>
               </div>
+              <p class="rule-row__summary">{{ describeRule(rule) }}</p>
               <div class="rule-row__meta">
                 <span>最近运行 {{ formatTime(rule.lastRunAt) }}</span>
                 <span v-if="rule.intervalOverride" class="rule-row__meta-item">间隔覆盖 {{ rule.intervalOverride }} 分钟</span>
@@ -105,6 +126,32 @@
         </PrefCard>
       </section>
 
+      <!-- ═══ 手机端拉黑（只读） ═══════════════════════════════════════ -->
+      <section>
+        <SectionHeader title="手机端拉黑">
+          <template #trailing>
+            <span class="sub-rules__status" role="status">{{ blocks.length }} 条生效</span>
+          </template>
+        </SectionHeader>
+        <PrefCard>
+          <p class="sub-rules__desc">
+            在 Android 端「Block the uploader / Block the tag」拉黑的条目，经同步上传到这里。
+            订阅刷新会先按它们硬性排除——规则再符合也不会自动下载。增删请回到手机端操作。
+          </p>
+          <p v-if="blocks.length === 0" class="block-empty">
+            手机端还没有拉黑任何标题、上传者或标签
+          </p>
+          <div v-else class="block-group-list">
+            <div v-for="group in blockGroups" :key="group.type" class="block-group">
+              <span class="block-group__label">{{ group.label }}</span>
+              <div class="block-group__chips">
+                <span v-for="item in group.items" :key="item.id" class="block-group__chip">{{ item.text }}</span>
+              </div>
+            </div>
+          </div>
+        </PrefCard>
+      </section>
+
       <!-- ═══ 操作 ═══════════════════════════════════════════════════ -->
       <section>
         <PrefCard>
@@ -119,146 +166,156 @@
     <Transition name="dialog">
       <div v-if="dialogOpen" class="dialog-scrim" @click.self="closeDialog">
         <div class="dialog" role="dialog" aria-modal="true" :aria-label="dialogTitle">
-          <h2 class="dialog__title">{{ dialogTitle }}</h2>
+          <header class="dialog__head">
+            <h2 class="dialog__title">{{ dialogTitle }}</h2>
+            <p class="dialog__lead">规则命中什么就下载什么；筛选条件留空即不筛。</p>
+          </header>
 
           <div class="dialog__form">
-            <AppTextField
-              v-model="draft.name"
-              label="规则名称"
-              placeholder="例如：东方 Project"
-              :maxlength="256"
-              :error-text="draftErrors.name"
-              @update:model-value="draftErrors.name = ''"
-            />
-            <AppSelect
-              :model-value="draft.kind"
-              :options="KIND_OPTIONS"
-              label="规则类型"
-              @update:model-value="(v) => (draft.kind = normalizeKindValue(v))"
-            />
-            <AppTextField
-              v-model="draft.llmHint"
-              label="LLM 甄别提示（可选）"
-              type="text"
-              placeholder="给 LLM 的一句话判定依据，例如：只要官方中文版本"
-              :maxlength="512"
-            />
+            <!-- ── 1. 这条规则要拉什么 ─────────────────────────────── -->
+            <section class="dialog__group">
+              <h3 class="dialog__group-title">规则</h3>
+              <div class="dialog__row">
+                <AppTextField
+                  v-model="draft.name"
+                  label="规则名称"
+                  placeholder="例如：东方 Project"
+                  :maxlength="256"
+                  :error-text="draftErrors.name"
+                  @update:model-value="draftErrors.name = ''"
+                />
+                <AppSelect
+                  :model-value="draft.kind"
+                  :options="KIND_OPTIONS"
+                  label="规则类型"
+                  @update:model-value="(v) => (draft.kind = normalizeKindValue(v))"
+                />
+              </div>
+              <p class="dialog__hint">{{ KIND_HINTS[draft.kind] }}</p>
 
-            <!-- 按 kind 展开的参数区 -->
-            <div v-if="draft.kind === 0" class="dialog__params">
               <AppTextField
+                v-if="draft.kind === 0"
                 v-model="draft.tagName"
                 label="订阅标签名"
                 placeholder="例如：original"
                 :error-text="draftErrors.tagName"
                 @update:model-value="draftErrors.tagName = ''"
               />
-            </div>
-            <template v-else-if="draft.kind === 1">
-              <div class="dialog__params dialog__params--grid">
-                <AppTextField
-                  v-model="draft.keyword"
-                  label="关键词"
-                  placeholder="标题/日文标题包含"
-                  :error-text="draftErrors.keyword"
-                  @update:model-value="draftErrors.keyword = ''"
-                />
-                <AppTextField
-                  :model-value="numericText(draft.minRating)"
-                  label="最低评分"
-                  type="number"
-                  placeholder="0"
-                  @update:model-value="(v) => onNumericInput('minRating', v)"
-                />
-              </div>
-              <div class="dialog__params dialog__params--grid">
-                <AppTextField
-                  :model-value="numericText(draft.pageFrom)"
-                  label="页码起点"
-                  type="number"
-                  placeholder="0"
-                  @update:model-value="(v) => onNumericInput('pageFrom', v)"
-                />
-                <AppTextField
-                  :model-value="numericText(draft.pageTo)"
-                  label="页码终点"
-                  type="number"
-                  placeholder="0"
-                  @update:model-value="(v) => onNumericInput('pageTo', v)"
-                />
-              </div>
-              <AppSelect
-                :model-value="draft.sort"
-                :options="SORT_OPTIONS"
-                label="排序"
-                @update:model-value="(v) => (draft.sort = Number(v))"
-              />
               <AppTextField
-                v-model="draft.includeTagsText"
-                label="必含标签（逗号分隔）"
-                placeholder="例如：original,大帝国"
+                v-else-if="draft.kind === 1"
+                v-model="draft.keyword"
+                label="关键词"
+                placeholder="标题/日文标题包含这个词即命中"
+                :error-text="draftErrors.keyword"
+                @update:model-value="draftErrors.keyword = ''"
               />
-              <AppTextField
-                v-model="draft.excludeTagsText"
-                label="排除标签（逗号分隔）"
-                placeholder="例如：all-hentai"
-              />
-              <AppTextField
-                :model-value="numericText(draft.excludeCategory)"
-                label="排除分类位掩码"
-                type="number"
-                placeholder="0 = 不筛"
-                @update:model-value="(v) => onNumericInput('excludeCategory', v)"
-              />
-              <div class="dialog__params dialog__params--grid">
-                <AppTextField
-                  v-model="draft.language"
-                  label="语言（可选）"
-                  placeholder="english / chinese"
-                />
-                <AppTextField
-                  v-model="draft.uploader"
-                  label="上传者（可选）"
-                  placeholder="完全匹配，留空不筛"
-                />
-              </div>
-              <AppTextField
-                v-model="draft.titleRegex"
-                label="标题正则（可选）"
-                placeholder="例如：^\s*\[中文\]"
-              />
-              <p class="dialog__hint">
-                语言/上传者/正则是服务器侧后置判定（不进 EH 查询串，命中才下载）；留空即不启用该谓词。
-              </p>
-            </template>
-            <template v-else>
-              <p class="dialog__hint">
-                {{ draft.kind === 2 ? 'Torrent 类规则按 EH torrent 流拉取。' : '排行榜类规则按 EH top list 流拉取。' }}
-              </p>
-            </template>
+            </section>
 
-            <div class="dialog__params dialog__params--grid">
-              <AppTextField
-                :model-value="numericText(draft.label)"
-                label="下载标签（后端枚举值）"
-                type="number"
-                placeholder="0"
-                @update:model-value="(v) => onNumericInput('label', v)"
-              />
-              <AppTextField
-                :model-value="numericText(draft.intervalOverride)"
-                label="刷新间隔覆盖（分钟，可留空）"
-                type="number"
-                placeholder="留空 = 跟随全局"
-                @update:model-value="(v) => onNumericInput('intervalOverride', v)"
-              />
-            </div>
-            <AppSwitch
-              :model-value="draft.enabled"
-              aria-label="启用规则"
-              @update:model-value="(v) => (draft.enabled = v)"
-            />
-            <p class="dialog__hint">启用规则将在下一个调度周期参与自动刷新。</p>
+            <!-- ── 2. 筛掉什么（所有类型共享：订阅标签流同样会混进不要的东西） ── -->
+            <section class="dialog__group">
+              <h3 class="dialog__group-title">筛选</h3>
+
+              <div class="dialog__field">
+                <span class="dialog__field-label">只要这些分类</span>
+                <p class="dialog__hint">
+                  点亮的分类才会被下载。长按可「只看这一类」或「只排除这一类」。
+                </p>
+                <CategoryTable v-model:selected="draftCategories" />
+              </div>
+
+              <div class="dialog__row">
+                <AppSelect
+                  :model-value="draft.minRating"
+                  :options="MIN_RATING_OPTIONS"
+                  label="最低评分"
+                  @update:model-value="(v) => (draft.minRating = Number(v))"
+                />
+                <TagInput
+                  v-model="draft.includeTags"
+                  label="必含标签"
+                  hint="须含全部这些标签才下载。"
+                  :taken-tags="draft.excludeTags"
+                />
+                <TagInput
+                  v-model="draft.excludeTags"
+                  label="排除标签"
+                  hint="含任一就不下载——女同、男同、NTR、R18G 排除在这。"
+                  :taken-tags="draft.includeTags"
+                />
+              </div>
+
+              <button
+                type="button"
+                class="dialog__toggle"
+                :aria-expanded="advancedOpen"
+                @click="advancedOpen = !advancedOpen"
+              >
+                <AppIcon :name="advancedOpen ? 'chevron-up' : 'chevron-down'" size="20px" />
+                <span>{{ advancedOpen ? '收起高级条件' : '高级条件（排序 / 语言 / 上传者 / 正则）' }}</span>
+              </button>
+
+              <div v-if="advancedOpen" class="dialog__advanced">
+                <div class="dialog__row">
+                  <AppSelect
+                    :model-value="draft.sort"
+                    :options="SORT_OPTIONS"
+                    label="排序"
+                    @update:model-value="(v) => (draft.sort = Number(v))"
+                  />
+                  <AppSelect
+                    :model-value="draft.language"
+                    :options="LANGUAGE_OPTIONS"
+                    label="语言"
+                    @update:model-value="(v) => (draft.language = String(v))"
+                  />
+                  <AppTextField
+                    v-model="draft.uploader"
+                    label="上传者"
+                    placeholder="完全匹配"
+                  />
+                </div>
+                <AppTextField
+                  v-model="draft.titleRegex"
+                  label="标题正则"
+                  placeholder="例如：^\s*\[中文\]"
+                />
+                <p class="dialog__hint">
+                  语言与上传者由服务器在拉回之后判定：明确不符的挡掉，信息不足的交给下面的「吃不准怎么办」。
+                </p>
+              </div>
+            </section>
+
+            <!-- ── 3. 怎么跑 ───────────────────────────────────────── -->
+            <section class="dialog__group">
+              <h3 class="dialog__group-title">运行</h3>
+              <div class="dialog__row">
+                <AppTextField
+                  :model-value="numericText(draft.intervalOverride)"
+                  label="刷新间隔（分钟）"
+                  type="number"
+                  placeholder="留空 = 跟随全局"
+                  @update:model-value="(v) => onNumericInput('intervalOverride', v)"
+                />
+                <AppSelect
+                  :model-value="draft.ambiguousPolicy"
+                  :options="AMBIGUOUS_POLICY_OPTIONS"
+                  label="资料不全时"
+                  @update:model-value="(v) => (draft.ambiguousPolicy = String(v))"
+                />
+                <div class="dialog__field dialog__field--inline">
+                  <span class="dialog__field-label">启用</span>
+                  <AppSwitch
+                    :model-value="draft.enabled"
+                    aria-label="启用规则"
+                    @update:model-value="(v) => (draft.enabled = v)"
+                  />
+                </div>
+              </div>
+              <p class="dialog__hint">
+                资料不全 = 作品缺语言/上传者/标签，判不出该不该要。选「照下」宁可多收，选「先不下载」只留判得准的（会记在候选记录里）。
+              </p>
+              <p class="dialog__hint">启用的规则会在下一个调度周期参与自动刷新。</p>
+            </section>
           </div>
 
           <div class="dialog__actions">
@@ -301,7 +358,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { subscriptionApi, type SubscriptionSaveRequest } from '@/api/subscription'
+import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } from '@/api/subscription'
 import {
   subscriptionRulesApi,
   feedbackStatsApi,
@@ -313,12 +370,16 @@ import {
 import { subscribeJob } from '@/composables/useWebSocket'
 import type { JobWsEnvelope } from '@/composables/useWebSocket'
 import AppIcon from '@/components/atoms/AppIcon.vue'
+import CategoryTable from '@/components/search/CategoryTable.vue'
+import { includedToMask, maskToIncluded } from '@/components/search/searchFilters'
+import { CATEGORY_LABELS, CATEGORY_ORDER, type GalleryCategory } from '@/types/components'
 import {
   AppSelect,
   AppSwitch,
   AppTextField,
   PrefCard,
   SectionHeader,
+  TagInput,
 } from '@/components/form'
 
 /* ------------------------------ option lists ----------------------------- */
@@ -330,15 +391,84 @@ const KIND_OPTIONS: Array<{ value: SubscriptionRuleKind; label: string }> = [
   { value: 3, label: '排行榜' },
 ]
 
+/** 每种规则的拉取流：写清楚"它到底在刷什么"，避免只靠类型名猜。 */
+const KIND_HINTS: Record<SubscriptionRuleKind, string> = {
+  0: '刷 EH 上某个订阅标签的最新作品。',
+  1: '每轮按关键词搜一次 EH，再按下面的筛选条件过一遍。',
+  2: '刷 EH torrent 流。',
+  3: '刷 EH 排行榜（top list）。',
+}
+
 const SORT_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 0, label: '默认' },
-  { value: 1, label: '最新' },
-  { value: 2, label: '下载数' },
-  { value: 3, label: '评分' },
+  { value: 1, label: '发布时间（新→旧）' },
+  { value: 2, label: '评分（高→低）' },
+  { value: 3, label: '标题（升序）' },
+]
+
+const MIN_RATING_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: '不限' },
+  { value: 3, label: '3 分及以上' },
+  { value: 4, label: '4 分及以上' },
+  { value: 5, label: '只收 5 分' },
+]
+
+/**
+ * 语言选项。空串 = 不限。
+ *
+ * 值是 ISO 大写码（后端推断结果就是这一套），label 写中文——早先这里是个
+ * 自由文本框、placeholder 却写 `english / chinese`（可读名），用户照着填
+ * 会被 uppercase 成 `CHINESE` 而永不等于 `ZH`。现在选就对了。
+ */
+const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '不限' },
+  { value: 'ZH', label: '中文' },
+  { value: 'EN', label: '英文' },
+  { value: 'JP', label: '日文' },
+  { value: 'KO', label: '韩文' },
+  { value: 'ES', label: '西班牙文' },
+  { value: 'RU', label: '俄文' },
+  { value: 'FR', label: '法文' },
+]
+
+/** 资料不全（判不准）时的两种处置，语义见后端 AmbiguousPolicy。 */
+const AMBIGUOUS_POLICY_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'DOWNLOAD', label: '照下（宁可多收）' },
+  { value: 'SKIP', label: '先不下载（只要对得准的）' },
 ]
 
 function kindLabel(kind: SubscriptionRuleKind): string {
   return RULE_KIND_LABELS[kind] ?? `类型 ${kind}`
+}
+
+/**
+ * 列表行的可读摘要：把 params 摊回一句人话，取代"位掩码/英文字段名"。
+ * 只列真正生效的条件；一条都没有时给出诚实提示。
+ */
+function describeRule(rule: SubscriptionRuleRow): string {
+  const p = rule.params
+  const parts: string[] = []
+  if (rule.kind === 0) {
+    if (p.keyword) parts.push(`标签 ${p.keyword}`)
+  } else if (rule.kind === 1) {
+    if (p.keyword) parts.push(`关键词「${p.keyword}」`)
+  }
+  const included = maskToIncluded(typeof p.category === 'number' ? p.category : 0)
+  if (included.length < CATEGORY_ORDER.length) {
+    if (included.length === 0) parts.push('排除全部分类')
+    else parts.push(`只收 ${included.map((c) => CATEGORY_LABELS[c]).join('/')}`)
+  }
+  if (typeof p.minRating === 'number' && p.minRating > 0) parts.push(`评分 ≥ ${p.minRating}`)
+  if (Array.isArray(p.includeTags) && p.includeTags.length) parts.push(`必含 ${p.includeTags.join('、')}`)
+  if (Array.isArray(p.excludeTags) && p.excludeTags.length) parts.push(`排除 ${p.excludeTags.join('、')}`)
+  if (p.language) parts.push(`语言 ${p.language}`)
+  if (p.uploader) parts.push(`上传者 ${p.uploader}`)
+  if (p.titleRegex) parts.push(`标题正则 ${p.titleRegex}`)
+  const sortLabel = SORT_OPTIONS.find((o) => o.value === p.sort && p.sort !== 0)?.label
+  if (sortLabel) parts.push(sortLabel)
+  if (p.ambiguousPolicy === 'SKIP') parts.push('资料不全不下')
+  if (!parts.length) return '未设筛选条件，拉到的全部下载'
+  return parts.join(' · ')
 }
 
 function normalizeKindValue(value: string | number): SubscriptionRuleKind {
@@ -389,6 +519,30 @@ let snackTimer: number | undefined
 
 const enabledCount = computed(() => rules.value.filter((r) => r.enabled).length)
 
+/**
+ * 手机端拉黑（只读）。分区按 Android `SiteFilter.MODE_*` 归类，与后端
+ * `BlockedFilterDto.type` 同值——用户看到的是"拉黑了哪些上传者/标签"，
+ * 而不是一串 mode 数字。
+ */
+const blocks = ref<BlockedFilterDto[]>([])
+
+const BLOCK_TYPE_LABELS: Record<number, string> = {
+  0: '标题',
+  1: '上传者',
+  2: '标签',
+  3: '标签命名空间',
+}
+
+const blockGroups = computed(() =>
+  Object.entries(BLOCK_TYPE_LABELS)
+    .map(([type, label]) => ({
+      type: Number(type),
+      label,
+      items: blocks.value.filter((b) => b.type === Number(type)),
+    }))
+    .filter((g) => g.items.length > 0),
+)
+
 function conversionOf(ruleId: number): number | null {
   const stat = feedback.value.get(ruleId)
   return stat ? stat.conversionRate : null
@@ -406,6 +560,26 @@ function isResultError(result: string | null | undefined): boolean {
   if (!result) return false
   const lower = result.toLowerCase()
   return lower.startsWith('error') || lower.startsWith('failed') || lower.includes('exception')
+}
+
+const dictRefreshing = ref(false)
+
+/**
+ * 手动更新标签词库。词库只在缺失/过期时才需要手动拉（正常每 24 小时自动一次）；
+ * 导入 0 条表示上游没变或拉取失败，两种都提示，免得用户以为点了没反应。
+ */
+async function refreshTagDictionary(): Promise<void> {
+  if (dictRefreshing.value) return
+  dictRefreshing.value = true
+  try {
+    const imported = await subscriptionApi.refreshTagDictionary()
+    showSnack(imported > 0 ? `词库已更新 ${imported} 条` : '上游没有变化，或拉取失败')
+  } catch (error) {
+    console.error('[ServerSubscriptionSettings] tag dictionary refresh failed', error)
+    showSnack('词库更新失败')
+  } finally {
+    dictRefreshing.value = false
+  }
 }
 
 function showSnack(message: string): void {
@@ -437,9 +611,14 @@ async function loadFeedback(): Promise<void> {
   }
 }
 
+async function loadBlocks(): Promise<void> {
+  blocks.value = await subscriptionApi.blocks()
+}
+
 onMounted(() => {
   void loadRules()
   void loadFeedback()
+  void loadBlocks()
 })
 
 onBeforeUnmount(() => {
@@ -538,24 +717,25 @@ interface RuleDraft {
   kind: SubscriptionRuleKind
   tagName: string
   keyword: string
-  minRating: number | null
-  pageFrom: number | null
-  pageTo: number | null
+  minRating: number
+  /** 分类一律用「包含」语义在 UI 上编辑，提交时才折算回后端的排除位掩码。 */
+  includedCategories: GalleryCategory[]
   sort: number
-  includeTagsText: string
-  excludeTagsText: string
-  excludeCategory: number | null
+  includeTags: string[]
+  excludeTags: string[]
   language: string
   uploader: string
   titleRegex: string
-  llmHint: string
-  label: number | null
+  /** AMBIGUOUS 处置：DOWNLOAD（缺省）| SKIP。 */
+  ambiguousPolicy: string
+  /** 后端仍是 Int（0 = 默认），表单里不暴露。 */
+  label: number
   intervalOverride: number | null
   enabled: boolean
 }
 
 /** RuleDraft 中走数值输入（v-model.number）的字段。 */
-type NumericDraftKey = 'minRating' | 'pageFrom' | 'pageTo' | 'excludeCategory' | 'label' | 'intervalOverride'
+type NumericDraftKey = 'intervalOverride'
 
 const draftErrors = reactive<{ name: string; keyword: string; tagName: string }>({
   name: '',
@@ -569,24 +749,33 @@ function emptyDraft(): RuleDraft {
     kind: 1,
     tagName: '',
     keyword: '',
-    minRating: null,
-    pageFrom: null,
-    pageTo: null,
+    minRating: 0,
+    includedCategories: [...CATEGORY_ORDER],
     sort: 0,
-    includeTagsText: '',
-    excludeTagsText: '',
-    excludeCategory: null,
+    includeTags: [],
+    excludeTags: [],
     language: '',
     uploader: '',
     titleRegex: '',
-    llmHint: '',
-    label: null,
+    ambiguousPolicy: 'DOWNLOAD',
+    label: 0,
     intervalOverride: null,
     enabled: true,
   }
 }
 
 const draft = reactive<RuleDraft>(emptyDraft())
+
+/** CategoryTable 的 v-model（正向语义：点亮的才要）。 */
+const draftCategories = computed<GalleryCategory[]>({
+  get: () => draft.includedCategories,
+  set: (next) => {
+    draft.includedCategories = [...next]
+  },
+})
+
+/** 高级条件默认收起：绝大部分规则只填关键词 + 筛选。 */
+const advancedOpen = ref(false)
 
 const dialogTitle = computed(() => (dialogMode.value === 'create' ? '添加规则' : '编辑规则'))
 
@@ -602,6 +791,7 @@ function openCreate(): void {
   draftErrors.name = ''
   draftErrors.keyword = ''
   draftErrors.tagName = ''
+  advancedOpen.value = false
   dialogMode.value = 'create'
   dialogOpen.value = true
 }
@@ -611,23 +801,26 @@ function openEdit(rule: SubscriptionRuleRow): void {
   draft.id = rule.id
   draft.name = rule.name
   draft.kind = rule.kind
-  draft.llmHint = rule.llmHint ?? ''
   draft.enabled = rule.enabled
   if (typeof rule.label === 'number') draft.label = rule.label
   if (typeof rule.intervalOverride === 'number') draft.intervalOverride = rule.intervalOverride
   const p = rule.params
   if (p.keyword) draft.keyword = p.keyword
   if (typeof p.minRating === 'number' && p.minRating > 0) draft.minRating = p.minRating
-  if (typeof p.pageFrom === 'number' && p.pageFrom !== 0) draft.pageFrom = p.pageFrom
-  if (typeof p.pageTo === 'number' && p.pageTo !== 0) draft.pageTo = p.pageTo
   if (typeof p.sort === 'number') draft.sort = p.sort
-  if (Array.isArray(p.includeTags) && p.includeTags.length) draft.includeTagsText = p.includeTags.join(', ')
-  if (Array.isArray(p.excludeTags) && p.excludeTags.length) draft.excludeTagsText = p.excludeTags.join(', ')
+  if (Array.isArray(p.includeTags) && p.includeTags.length) draft.includeTags = [...p.includeTags]
+  if (Array.isArray(p.excludeTags) && p.excludeTags.length) draft.excludeTags = [...p.excludeTags]
   if (typeof p.language === 'string') draft.language = p.language
   if (typeof p.uploader === 'string') draft.uploader = p.uploader
   if (typeof p.titleRegex === 'string') draft.titleRegex = p.titleRegex
-  if (typeof p.category === 'number' && p.category !== 0) draft.excludeCategory = p.category  // SUB_TAG 规则：标签名写入 keyword（后端 params.keyword 即拉取流键）。
+  if (p.ambiguousPolicy === 'SKIP') draft.ambiguousPolicy = 'SKIP'
+  // 后端的 category 是排除位掩码；UI 上翻成正向的"要哪些分类"。
+  draft.includedCategories = maskToIncluded(typeof p.category === 'number' ? p.category : 0)
+  // SUB_TAG 规则：标签名写入 keyword（后端 params.keyword 即拉取流键）。
   if (rule.kind === 0 && p.keyword) draft.tagName = p.keyword
+  advancedOpen.value = Boolean(
+    draft.sort || draft.language || draft.uploader || draft.titleRegex,
+  )
   draftErrors.name = ''
   draftErrors.keyword = ''
   draftErrors.tagName = ''
@@ -669,41 +862,36 @@ function flushPendingSave(): void {
 function buildPayload(): SubscriptionSaveRequest | null {
   const name = draft.name.trim()
   if (!name) return null
-  const includeTags = splitTags(draft.includeTagsText)
-  const excludeTags = splitTags(draft.excludeTagsText)
+  const includeTags = [...draft.includeTags]
+  const excludeTags = [...draft.excludeTags]
   const keyword = draft.kind === 0 ? draft.tagName.trim() : draft.keyword.trim()
   if (draft.kind === 0 && !keyword) return null
   if (draft.kind === 1 && !keyword) return null
   // 数值字段在表单里可为空（null）：除 intervalOverride（后端 Int? = 跟随全局）
   // 外，其余后端字段是非空 Int，空态归 0（= 不筛）。
+  // category 仍是后端的排除位掩码，由 UI 的"包含分类"折算而来（全选 = 0）。
   return {
     id: draft.id,
     name,
     kind: draft.kind,
     keyword,
-    category: draft.excludeCategory ?? 0,
+    category: includedToMask(draft.includedCategories),
     advanceSearch: 0,
-    minRating: draft.minRating ?? 0,
-    pageFrom: draft.pageFrom ?? 0,
-    pageTo: draft.pageTo ?? 0,
+    minRating: draft.minRating,
+    pageFrom: 0,
+    pageTo: 0,
     sort: draft.sort,
     language: draft.language.trim() || null,
     uploader: draft.uploader.trim() || null,
     includeTags,
     excludeTags,
     titleRegex: draft.titleRegex.trim() || null,
-    llmHint: draft.llmHint.trim() || null,
+    llmHint: null,
     enabled: draft.enabled,
-    label: draft.label ?? 0,
+    label: draft.label,
     intervalOverride: draft.intervalOverride,
+    ambiguousPolicy: draft.ambiguousPolicy,
   }
-}
-
-function splitTags(text: string): string[] {
-  return text
-    .split(/[,，]/)
-    .map((t) => t.trim())
-    .filter(Boolean)
 }
 
 async function submitDialog(): Promise<void> {
@@ -814,6 +1002,21 @@ onBeforeUnmount(() => {
   color: var(--text-color-secondary);
 }
 
+.sub-rules__link {
+  margin-left: auto;
+  padding: 4px 10px;
+  border-radius: var(--card-radius);
+  color: var(--color-primary-dark);
+  font-size: var(--text-small, 13px);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sub-rules__link:hover {
+  background: var(--color-surface);
+  text-decoration: underline;
+}
+
 .sub-rules__desc {
   margin: 6px var(--keyline-margin) 0;
   font-size: var(--text-small);
@@ -833,6 +1036,74 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   padding: 16px var(--keyline-margin, 16px);
+}
+
+/* 手机端拉黑：只读分组，每组一行标签 chips。 */
+.block-empty {
+  margin: 0;
+  padding: 20px var(--keyline-margin, 16px);
+  text-align: center;
+  font-size: var(--text-small);
+  color: var(--text-color-secondary);
+}
+
+.block-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px var(--keyline-margin, 16px) 16px;
+}
+
+.block-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.block-group__label {
+  font-size: var(--text-super-small, 12px);
+  font-weight: 600;
+  color: var(--text-color-secondary);
+}
+
+.block-group__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.block-group__chip {
+  padding: 3px 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 999px;
+  background: var(--color-surface);
+  font-size: var(--text-super-small, 12px);
+  color: var(--text-color-primary);
+  word-break: break-all;
+}
+
+/* 标题右侧的词库刷新：低调的描边小按钮，不抢「添加规则」的主次。 */
+.sub-rules__dict {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-color-secondary);
+  font-size: var(--text-super-small, 12px);
+  cursor: pointer;
+}
+
+.sub-rules__dict:hover:not(:disabled) {
+  color: var(--color-primary-text);
+  border-color: var(--color-primary);
+}
+
+.sub-rules__dict:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 /* --------------------------------- rule row ------------------------------- */
@@ -893,6 +1164,13 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--color-accent) 16%, transparent);
   color: var(--color-accent);
   font-weight: 700;
+}
+
+.rule-row__summary {
+  margin: 2px 0 0;
+  font-size: var(--text-small, 13px);
+  color: var(--text-color-primary);
+  overflow-wrap: anywhere;
 }
 
 .rule-row__meta {
@@ -965,7 +1243,7 @@ onBeforeUnmount(() => {
 }
 
 .dialog {
-  width: min(560px, 100%);
+  width: min(720px, 100%);
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
   padding: 20px 20px 12px;
@@ -974,11 +1252,21 @@ onBeforeUnmount(() => {
   box-shadow: 0 8px 24px var(--shadow-color);
 }
 
+.dialog__head {
+  margin-bottom: 14px;
+}
+
 .dialog__title {
-  margin: 0 0 12px;
+  margin: 0 0 4px;
   font-size: clamp(16px, 18px, 22px);
   font-weight: 700;
   color: var(--text-color-primary);
+}
+
+.dialog__lead {
+  margin: 0;
+  font-size: var(--text-super-small, 12px);
+  color: var(--text-color-secondary);
 }
 
 .dialog__body {
@@ -991,10 +1279,82 @@ onBeforeUnmount(() => {
 .dialog__form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
 }
 
-.dialog__params {
+/* 分组：每组有标题 + 分隔，字段不再平铺成一片。 */
+.dialog__group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-divider);
+}
+
+.dialog__group:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.dialog__group-title {
+  margin: 0;
+  font-size: var(--text-small, 13px);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-primary-dark);
+}
+
+/* 行：宽屏并排，窄屏自动落成单列。 */
+.dialog__row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dialog__field--inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--field-height, 48px);
+}
+
+.dialog__field-label {
+  font-size: var(--text-small, 13px);
+  font-weight: 600;
+  color: var(--text-color-primary);
+}
+
+.dialog__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 6px 12px 6px 8px;
+  border: 1px solid var(--color-divider);
+  border-radius: var(--field-radius, var(--card-radius));
+  background: transparent;
+  color: var(--text-color-secondary);
+  font-size: var(--text-small, 13px);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease-decelerate-quart);
+}
+
+.dialog__toggle:hover {
+  background: var(--color-surface);
+}
+
+.dialog__advanced {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1003,14 +1363,9 @@ onBeforeUnmount(() => {
   background: var(--color-surface);
 }
 
-.dialog__params--grid {
-  flex-direction: row;
-  flex-wrap: wrap;
-}
-
-.dialog__params--grid > * {
-  flex: 1 1 200px;
-  min-width: 0;
+/* CategoryTable 复用搜索页组件：这里只去掉它的面板外壳。 */
+.dialog__field :deep(.category-table) {
+  margin: 0;
 }
 
 .dialog__hint {

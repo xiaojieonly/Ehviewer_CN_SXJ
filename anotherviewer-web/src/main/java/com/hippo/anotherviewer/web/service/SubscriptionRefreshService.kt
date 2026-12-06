@@ -8,6 +8,7 @@ import com.hippo.anotherviewer.client.SiteUtils
 import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.hippo.anotherviewer.client.data.ListUrlBuilder
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
+import com.hippo.anotherviewer.web.dto.AmbiguousPolicy
 import com.hippo.anotherviewer.web.dto.DownloadAddRequest
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
 import com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity
@@ -54,6 +55,7 @@ class SubscriptionRefreshService(
     private val syncClock: SyncClock,
     private val usernameProvider: CurrentUsernameProvider,
     private val ruleEngine: SubscriptionRuleEngine,
+    private val blockFilterService: BlockFilterService,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionRefreshService::class.java)
@@ -107,9 +109,12 @@ class SubscriptionRefreshService(
         val due = if (ruleIdFilter != null) rules else rules.filter { isDue(it) }
         if (due.isEmpty()) return RefreshSummary(skippedReason = "NOT_DUE")
 
+        // 移动端拉黑快照：每轮取一次（同步上行落 filter 表），逐候选只做内存比对。
+        val blocked = blockFilterService.snapshot()
+
         var summary = RefreshSummary()
         for (rule in due) {
-            summary = summary + refreshRule(rule)
+            summary = summary + refreshRule(rule, blocked)
         }
         return summary
     }
@@ -142,13 +147,14 @@ class SubscriptionRefreshService(
     }
 
     /** 单规则一轮：拉页 → 判重 → 规则引擎 → 落地/记账。 */
-    private fun refreshRule(rule: SubscriptionRuleEntity): RefreshSummary {
+    private fun refreshRule(rule: SubscriptionRuleEntity, blocked: BlockedFilters): RefreshSummary {
         if (!budget.canFetch()) {
             logger.info("规则 {} 跳过：小时请求预算耗尽", rule.id)
             return RefreshSummary(skippedReason = "BUDGET_FETCH")
         }
 
         val params = parseParams(rule)
+        val policy = AmbiguousPolicy.normalize(params.ambiguousPolicy)
         val seenGids = seenRepository.findBySubscriptionId(rule.id).map { it.gid }.toSet()
         var newCandidates = 0
         var accepted = 0
@@ -177,7 +183,7 @@ class SubscriptionRefreshService(
                 if (processedThisPage >= MAX_CANDIDATES_PER_RULE) break // 单轮上限
                 processedThisPage++
                 newCandidates++
-                val verdict = ruleEngine.evaluate(info, params)
+                val verdict = ruleEngine.evaluate(info, params, blocked)
                 when (verdict.verdict) {
                     SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
                         accepted++
@@ -189,9 +195,15 @@ class SubscriptionRefreshService(
                         rejected++
                         recordDecision(rule, info, verdict, "REJECT", 1.0f, actedOn = null)
                     }
+                    // AMBIGUOUS 的处置由规则的 ambiguousPolicy 决定：DOWNLOAD（缺省）
+                    // 直接进下载目录，SKIP 只记账不下载。只在信息不足时睁一只眼，
+                    // 明确不符的 REJECT 仍然挡掉。verdict 记 PENDING 保留「模糊」这一
+                    // 信息——SKIP 档下它就是待人工复判的队列。
                     SubscriptionRuleEngine.RuleVerdict.AMBIGUOUS -> {
                         ambiguous++
-                        recordDecision(rule, info, verdict, "PENDING", 0.0f, actedOn = null)
+                        val rowId = if (policy == AmbiguousPolicy.SKIP) null else tryAutoDownload(rule, info)
+                        if (rowId != null) downloadsStarted++
+                        recordDecision(rule, info, verdict, "PENDING", 0.0f, actedOn = rowId)
                     }
                 }
                 markSeen(rule.id, info.gid)

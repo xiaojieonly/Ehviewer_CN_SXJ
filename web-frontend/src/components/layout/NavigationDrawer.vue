@@ -35,9 +35,9 @@
         </div>
       </slot>
 
-      <!-- Menu: 10-item single-select group (nav_drawer_main.xml 8 + web-only
-           回收站, WP8 + 订阅收件箱, autoharvest). A5-2: the web-only admin entry
-           (and its divider) is retired — admin merged into /settings (统一设置面板). -->
+      <!-- Menu: 9-item single-select group (nav_drawer_main.xml 8 + web-only
+           回收站, WP8). A5-2: the web-only admin entry (and its divider) is
+           retired — admin merged into /settings (统一设置面板). -->
       <nav class="navigation-drawer__menu" role="menu" aria-label="菜单">
         <template v-for="item in items" :key="item.id">
           <slot name="item" :item="item" :active="item.id === activeId">
@@ -126,9 +126,6 @@ export const DEFAULT_NAV_ITEMS: NavItem[] = [
   { id: 'history', label: '历史', icon: 'history-black' },
   { id: 'downloads', label: '下载', icon: 'download-black' },
   { id: 'recycle', label: '回收站', icon: 'delete-dark' },
-  // autoharvest §5：订阅收件箱（LLM 甄别候选流）——插在 recycle 与 settings 之间，
-  // 既有 spec 的下标断言（0–7）不受影响，settings 仍是末项。
-  { id: 'inbox', label: '订阅收件箱', icon: 'archive-hh-primary' },
   { id: 'settings', label: '设置', icon: 'settings-black' },
 ]
 
@@ -148,7 +145,6 @@ export const NAV_TARGET_PATHS: Readonly<Record<string, string>> = {
   history: '/history',
   downloads: '/downloads',
   recycle: '/recycle',
-  inbox: '/subscription-inbox',
   settings: '/settings',
 }
 </script>

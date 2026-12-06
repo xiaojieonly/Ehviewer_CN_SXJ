@@ -1,5 +1,10 @@
 <!--
-  SubscriptionInboxView.vue — 订阅收件箱（autoharvest plan-2026-11-29 §5）。
+  SubscriptionInboxView.vue — 订阅规则的候选记录（autoharvest plan-2026-11-29 §5）。
+
+  2026-12 起收件箱**不再是中转站**：规则命中的作品由 SubscriptionRefreshService
+  直接落下载目录（含 AMBIGUOUS——判定仍记 PENDING 留给后续 LLM 精判，行已经
+  在下载里了）。本页因此退化为「规则看到了什么」的可查账本，由「订阅规则」
+  页头部的「候选记录」链接进入；路由 /subscription-inbox 保留以兼容旧书签。
 
   候选画廊流（规则命中 / LLM 甄别 / 手动添加），三段：
 
@@ -19,7 +24,7 @@
   <div class="inbox">
     <div class="inbox__column">
       <header class="inbox__header">
-        <h1 class="inbox__title">订阅收件箱</h1>
+        <h1 class="inbox__title">候选记录</h1>
         <button
           type="button"
           class="inbox__refresh"
@@ -72,7 +77,7 @@
 
       <!-- 候选列表 -->
       <div v-if="loading && items.length === 0" class="inbox__empty">加载中…</div>
-      <div v-else-if="items.length === 0" class="inbox__empty">暂无候选画廊</div>
+      <div v-else-if="items.length === 0" class="inbox__empty">暂无候选记录</div>
 
       <ul v-else class="inbox__list">
         <li v-for="item in items" :key="`${item.gid}-${item.token}`" class="inbox__item">
@@ -130,7 +135,7 @@
                 :disabled="busyGids.has(item.gid)"
                 @click="downloadCandidate(item)"
               >
-                一键下载
+                加入下载
               </button>
               <button
                 type="button"
@@ -324,14 +329,17 @@ function openGallery(item: CandidateDto): void {
   void router.push({ name: 'GalleryDetail', params: { gid: String(item.gid) }, query: { token: item.token } })
 }
 
-/** 一键下载：downloadApi.add → start（与 DownloadView 同链路）。 */
+/**
+ * 加入下载：downloadApi.add（后端 addDownload 幂等——活行返回 false 不重复添加）。
+ * 规则命中时下载已经自动落了，这里主要给「手动添加/以前漏掉的」补一脚。
+ */
 async function downloadCandidate(item: CandidateDto): Promise<void> {
   if (busyGids.value.has(item.gid)) return
   busyGids.value.add(item.gid)
   try {
-    await downloadApi.add(item.gid, item.token, item.title ?? null, item.thumb ?? null)
+    const added = await downloadApi.add(item.gid, item.token, item.title ?? null, item.thumb ?? null)
     // add 成功后不立即 start——服务器排队即够，避免并发风暴。
-    showSnack('已加入下载队列')
+    showSnack(added ? '已加入下载队列' : '已经在下载里了')
     void refresh()
   } catch (err) {
     console.error('[SubscriptionInbox] failed to queue download', err)

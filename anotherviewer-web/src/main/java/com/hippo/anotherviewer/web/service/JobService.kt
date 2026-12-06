@@ -68,22 +68,37 @@ class JobService(
                 job.state = JobState.RUNNING
                 job.startedAt = System.currentTimeMillis()
                 worker(JobHandleImpl(job))
+                // 先脱离活跃表再对外开放终态：轮询方一看到 COMPLETED 就会提交下一次，
+                // 若护栏晚一步释放，那次提交会无缘无故吃 409。
+                release(job)
                 job.state = JobState.COMPLETED
                 job.completedAt = System.currentTimeMillis()
                 publisher.publishEvent(JobEvent.Completed(job.jobId, type, job.result))
                 logger.info("Job 完成: jobId={}, type={}", job.jobId, type)
             } catch (e: Exception) {
+                release(job)
                 job.state = JobState.FAILED
                 job.completedAt = System.currentTimeMillis()
                 job.error = e.message ?: e.javaClass.simpleName
                 publisher.publishEvent(JobEvent.Failed(job.jobId, type, job.error!!))
                 logger.warn("Job 失败: jobId={}, type={}, error={}", job.jobId, type, e.message)
             } finally {
-                active.remove(type, job.jobId)
-                lastPublish.remove(job.jobId)
+                // 兜底：终态路径已释放过，这里幂等。
+                release(job)
             }
         }
         return job
+    }
+
+    /**
+     * 释放任务占用的两个登记表；幂等，重复调用无副作用。
+     *
+     * `lastPublish` 的清理与护栏释放必须同一步：终态对外可见之后，任何残留
+     * 都会让下一次提交误判「已有活跃任务」。
+     */
+    private fun release(job: Job) {
+        lastPublish.remove(job.jobId)
+        active.remove(job.type, job.jobId)
     }
 
     fun getJob(jobId: String): Job? = store.find(jobId)

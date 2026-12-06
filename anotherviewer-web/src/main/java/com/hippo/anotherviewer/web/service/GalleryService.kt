@@ -45,6 +45,9 @@ class GalleryService(
     // v4（WP2）：快搜直写路径与 sync 合并共用服务器打戳时钟。可空缺省仅为既有直构
     // 测试的源兼容保留——null 时回退墙钟。
     private val syncClock: SyncClock? = null,
+    // 手机端拉黑（2026-12-06）：榜单不走 core 列表路径，需在出口自行过滤。
+    // 可空缺省只为既有直构测试的源兼容保留——null 等价「没有拉黑」。
+    private val blockFilterService: BlockFilterService? = null,
 ) {
     private val logger = LoggerFactory.getLogger(GalleryService::class.java)
     private val client get() = sessionManager.okHttpClient
@@ -254,8 +257,8 @@ class GalleryService(
      */
     fun topListFeed(): TopListResponse {
         // P2: 缓存查询在 isBlocked() 之前——DOWN 期间命中缓存照常返回陈旧内容。
-        // 缓存存原始解析结果；打码脱敏在出口（redactTopList）做，开关即时生效。
-        topListCache.getIfPresent(TOPLIST_CACHE_KEY)?.let { return redactTopList(it) }
+        // 缓存存原始解析结果；打码脱敏与拉黑过滤都在出口做，开关即时生效。
+        topListCache.getIfPresent(TOPLIST_CACHE_KEY)?.let { return redactTopList(topListBlocked(it)) }
         if (availability.isBlocked()) {
             logger.debug("Gallery top list skipped: EH unavailable")
             return TopListResponse(success = false, data = emptyList(), total = 0, cause = EH_UNAVAILABLE_CAUSE)
@@ -270,11 +273,30 @@ class GalleryService(
             val response = TopListResponse(success = true, data = items, total = items.size)
             // P2: 只缓存 success=true 且非空的结果。
             if (items.isNotEmpty()) topListCache.put(TOPLIST_CACHE_KEY, response)
-            redactTopList(response)
+            redactTopList(topListBlocked(response))
         } catch (e: Exception) {
             logger.warn("Gallery Site top list failed: {}", e.message)
             TopListResponse(success = false, data = emptyList(), total = 0)
         }
+    }
+
+    /**
+     * 排行榜行的拉黑过滤（2026-12-06「拉黑是全局的」）。
+     *
+     * toplist 不走 [SiteEngine.getGalleryList]，也就绕过了 core 那层过滤器；而它
+     * 的行**只有标题**（解析器只填 value/href），没有上传者/标签可比。所以这里
+     * 只能按标题类拉黑判：命中即从榜单剔除。缓存存未过滤结果，过滤在出口做，
+     * 手机上新拉黑立刻生效（最多一次缓存 TTL 的延迟）。
+     */
+    private fun topListBlocked(response: TopListResponse): TopListResponse {
+        val blocked = blockFilterService?.snapshot() ?: return response
+        if (blocked.titles.isEmpty()) return response
+        val kept = response.data.filter { item ->
+            val text = item.value?.lowercase() ?: return@filter true
+            blocked.titles.none { text.contains(it) }
+        }
+        if (kept.size == response.data.size) return response
+        return response.copy(data = kept, total = kept.size)
     }
 
     /**

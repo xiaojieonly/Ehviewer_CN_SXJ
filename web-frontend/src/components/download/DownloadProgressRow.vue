@@ -150,8 +150,8 @@
 import { computed } from 'vue'
 import type { DownloadItem } from '@/api/download'
 import { usePreferencesStore } from '@/stores/preferences'
-import { maskedTitle, privacyMaskEnabled } from '@/utils/privacyMask'
-import { isJpnSubtitleVisible } from '@/utils/jpnSubtitle'
+import { privacyMaskEnabled } from '@/utils/privacyMask'
+import { displayTitle as displayTitleOf, otherTitle } from '@/utils/displayTitle'
 import { CATEGORY_BY_BIT, type GalleryCategory } from '@/types/components'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import CategoryChip from '@/components/atoms/CategoryChip.vue'
@@ -209,28 +209,27 @@ const preferencesStore = usePreferencesStore()
 /* 与原 DownloadView 逐行同源：脱敏/偏好门控/状态派生全在这里完成，宿主
    视图不再重复这些依赖（prefs 变化经 store 响应性直达本组件）。 */
 
-/** 行展示标题——脱敏在本组件完成（与原 DownloadItem 同一表达式）。 */
-const displayTitle = computed(() =>
-  maskedTitle(props.item.title || props.item.titleJpn || 'Untitled', props.item.gid),
-)
-
 /**
  * General 偏好快捷视图（W1b：showJpnTitle / showUploader / showGalleryPages，
  * SearchView 同源读取）。prefs 未加载时为 undefined——上传者/页数按防御默认
- * 隐藏；日文副题的未加载防闪失兜底在 isJpnSubtitleVisible 内部处理。
+ * 隐藏；日文副题的未加载防闪失兜底在 otherTitle 内部处理。
  */
 const generalPrefs = computed(() => preferencesStore.prefs?.general)
 
 /**
- * 行副题（日文标题）：打码开启或 showJpnTitle 关闭时隐藏（SearchView
- * displaySubtitle 同一门控；prefs 未加载按显示渲染防闪失——T2 定案）。
+ * 行展示标题：先按 showJpnTitle 选标题（日文优先，对齐 Android
+ * `SiteUtils.getSuitableTitle`），再脱敏。用户报告：只让副题跟随开关时
+ * 主标题仍是英文。
  */
-const displaySubtitle = computed(() => {
-  if (privacyMaskEnabled.value) return null
-  if (!props.item.titleJpn) return null
-  if (!isJpnSubtitleVisible(generalPrefs.value)) return null
-  return props.item.titleJpn
-})
+const displayTitle = computed(() =>
+  displayTitleOf(props.item, props.item.gid, generalPrefs.value, 'Untitled'),
+)
+
+/**
+ * 行副题（日文标题）：打码开启、无日文标题、或主标题已经是日文时隐藏
+ * （SearchView displaySubtitle 同一门控；prefs 未加载按显示渲染防闪失——T2 定案）。
+ */
+const displaySubtitle = computed(() => otherTitle(props.item, generalPrefs.value))
 
 /**
  * 上传者（B-2 信息开关）：严格 `=== true` 才显示；隐私打码开启时属敏感

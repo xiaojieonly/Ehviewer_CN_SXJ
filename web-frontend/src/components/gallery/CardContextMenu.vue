@@ -37,7 +37,7 @@ import AppIcon from '@/components/atoms/AppIcon.vue'
 
 export interface CardContextMenuItem {
   /** Stable action id the parent switches on. */
-  id: 'detail' | 'favorite' | 'download' | 'copy-link'
+  id: 'detail' | 'favorite' | 'download' | 'copy-link' | 'block-uploader' | 'block-tag'
   /** AppIcon registry name. */
   icon: string
   label: string

@@ -194,16 +194,25 @@ describe('HistoryView (W3-F3 A4 单列密信息行 + 服务端分页)', () => {
     expect(sub.text()).toBe('日本語')
   })
 
-  it('hides the jpn subtitle when seeded prefs keep showJpnTitle=false (T2 — protocol default)', async () => {
+  it('keeps the jpn subtitle when showJpnTitle=false (subtitle carries the jpn title)', async () => {
     seedPrefs({ showJpnTitle: false })
     await mountHistory([makeHistoryItem({ gid: 3, title: 'T', titleJpn: '日本語' })])
-    expect(wrapper.find('.app-list-row__subtitle').exists()).toBe(false)
+    expect(wrapper.find('.app-list-row__title').text()).toBe('T')
+    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('日本語')
   })
 
-  it('keeps the jpn subtitle when seeded prefs set showJpnTitle=true (T2)', async () => {
+  it('makes the jpn title the MAIN title when seeded prefs set showJpnTitle=true (subtitle flips to the original)', async () => {
     seedPrefs({ showJpnTitle: true })
     await mountHistory([makeHistoryItem({ gid: 3, title: 'T', titleJpn: '日本語' })])
-    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('日本語')
+    // 用户报告：开启日文优先后主标题仍是英文 → 现在主标题即日文，副题让到原文。
+    expect(wrapper.find('.app-list-row__title').text()).toBe('日本語')
+    expect(wrapper.find('.app-list-row__subtitle').text()).toBe('T')
+  })
+
+  it('falls back to the original title when showJpnTitle=true but titleJpn is empty', async () => {
+    seedPrefs({ showJpnTitle: true })
+    await mountHistory([makeHistoryItem({ gid: 3, title: 'Only English', titleJpn: '' })])
+    expect(wrapper.find('.app-list-row__title').text()).toBe('Only English')
   })
 
   it('falls back to #<gid> for title-less rows (R4-6)', async () => {

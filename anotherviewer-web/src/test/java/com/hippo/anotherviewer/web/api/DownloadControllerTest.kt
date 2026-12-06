@@ -88,11 +88,12 @@ class DownloadControllerTest {
         return e
     }
 
-    private fun titleProj(id: Long, title: String?, titleJpn: String?, time: Long): DownloadInfoRepository.TitleProjection =
+    private fun titleProj(id: Long, title: String?, titleJpn: String?, time: Long, simpleTags: String? = null): DownloadInfoRepository.TitleProjection =
         object : DownloadInfoRepository.TitleProjection {
             override val id: Long = id
             override val title: String? = title
             override val titleJpn: String? = titleJpn
+            override val simpleTags: String? = simpleTags
             override val time: Long = time
         }
 
@@ -571,6 +572,68 @@ class DownloadControllerTest {
         verify(downloadRepository).searchDownloads(nullable(Int::class.java), eq("futa"), any(Pageable::class.java))
         verify(downloadRepository).countSearchDownloads(nullable(Int::class.java), eq("futa"))
         verify(downloadRepository, never()).findAllByDeletedFalse(any(Pageable::class.java))
+    }
+
+    // ── 下载页搜索 = 标题 OR 标签（Android DownloadListInfosExecutor 口径）──
+
+    @Test
+    fun `tag namespace search matches simpleTags and not the same name of another namespace`() {
+        `when`(downloadRepository.findTitlesByLabel(nullable(Int::class.java))).thenReturn(listOf(
+            titleProj(1L, "plain title", null, 100L, "female:futanari, language:chinese"),
+            titleProj(2L, "other title", null, 200L, "male:futanari"),
+            titleProj(3L, "無関係", null, 300L, "female:stockings"),
+        ))
+        `when`(downloadRepository.findAllById(listOf(1L))).thenReturn(listOf(entity(1, 101)))
+
+        mockMvc.perform(get("/api/v1/download/list").param("q", "female:futanari"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.total").value(1))
+            .andExpect(jsonPath("$.downloads[0].gid").value(101))
+        // 命名空间相等是内存谓词，不能再落到 LIKE 查询。
+        verify(downloadRepository).findTitlesByLabel(nullable(Int::class.java))
+        verify(downloadRepository, never()).searchDownloads(any(), any(), any(Pageable::class.java))
+    }
+
+    @Test
+    fun `all ids batch resolves tag namespace search too`() {
+        `when`(downloadRepository.findTitlesByLabel(nullable(Int::class.java))).thenReturn(listOf(
+            titleProj(1L, "a", null, 100L, "female:futanari"),
+            titleProj(2L, "b", null, 200L, "male:futanari"),
+        ))
+
+        mockMvc.perform(post("/api/v1/download/delete-range").contentType(MediaType.APPLICATION_JSON)
+            .content("""{"all":true,"q":"female:futanari"}"""))
+            .andExpect(status().isOk)
+        // 只有 female:futanari 的 1 号行被删（male:futanari 是另一个命名空间）。
+        verify(downloadRepository).findById(1L)
+        verify(downloadRepository, never()).findById(2L)
+    }
+
+    @Test
+    fun `double-space keyword requires every tag and every part can also hit the title`() {
+        `when`(downloadRepository.findTitlesByLabel(nullable(Int::class.java))).thenReturn(listOf(
+            titleProj(1L, "Futanari Story", null, 100L, "female:futanari, female:stockings"),
+            titleProj(2L, "Futanari Story", null, 200L, "female:futanari"),
+        ))
+        `when`(downloadRepository.findAllById(listOf(1L))).thenReturn(listOf(entity(1, 101)))
+
+        // 引擎侧双空格 = 多标签 AND；单空格属标签名本身。
+        mockMvc.perform(get("/api/v1/download/list").param("q", "futanari  stockings"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.total").value(1))
+    }
+
+    @Test
+    fun `regex search covers simpleTags as well as titles`() {
+        `when`(downloadRepository.findTitlesByLabel(nullable(Int::class.java))).thenReturn(listOf(
+            titleProj(1L, "plain", null, 100L, "female:futanari"),
+            titleProj(2L, "plain", null, 200L, "female:stockings"),
+        ))
+        `when`(downloadRepository.findAllById(listOf(1L))).thenReturn(listOf(entity(1, 101)))
+
+        mockMvc.perform(get("/api/v1/download/list").param("q", "female:.*futa").param("regex", "true"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.total").value(1))
     }
 
     // ── filter slots（筛选槽位 CRUD）────────────────────────────

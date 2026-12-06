@@ -232,8 +232,6 @@ describe('HomeView (首页)', () => {
   /* ---------------- A4 单列密信息行（AppListRow，瀑布流出局） ---------------- */
 
   it('renders gallery rows as single-column AppListRow rows (A4 — no grid/waterfall)', async () => {
-    // T2：showJpnTitle 是副题的偏好开关（协议默认 false）——要看到副题需显式开。
-    vi.mocked(preferencesApi.get).mockResolvedValue(makePrefs({ showJpnTitle: true }))
     await mountHome([
       gallery({ gid: 1, title: 'Gallery One', titleJpn: '日本語一', pages: 10, category: 2 }),
       gallery({ gid: 2, title: 'Gallery Two', titleJpn: '', pages: 0, category: 2 }),
@@ -241,8 +239,8 @@ describe('HomeView (首页)', () => {
 
     const rows = wrapper.findAll('.app-list-row')
     expect(rows).toHaveLength(2)
+    // 默认（showJpnTitle 关闭）：主标题原文，日文标题作为副题（打码关闭）。
     expect(rows[0].find('.app-list-row__title').text()).toBe('Gallery One')
-    // 日文标题作为副题（打码关闭 + showJpnTitle=true）。
     expect(rows[0].find('.app-list-row__subtitle').text()).toBe('日本語一')
     // 元信息行：分类 chip + 页数（pages ≤ 0 不渲染页数角标）。
     expect(rows[0].find('.app-list-row__meta .category-chip').exists()).toBe(true)
@@ -264,9 +262,9 @@ describe('HomeView (首页)', () => {
     expect(row.find('.app-list-row__subtitle').exists()).toBe(false)
   })
 
-  it('hides the jpn subtitle once prefs load without showJpnTitle=true (T2 — protocol default false)', async () => {
-    // beforeEach 默认 makePrefs({})：加载完成、无该键 → 与协议默认 false 同判（隐藏）。
-    await mountHome([gallery({ gid: 1, title: 'Gallery One', titleJpn: '日本語一' })])
+  it('hides the jpn subtitle only when the row has no complementary title (T2)', async () => {
+    // 主标题与副题互补：两列都有才出副题；此处只有原文。
+    await mountHome([gallery({ gid: 1, title: 'Gallery One', titleJpn: '' })])
     expect(wrapper.find('.app-list-row__subtitle').exists()).toBe(false)
   })
 
@@ -274,6 +272,24 @@ describe('HomeView (首页)', () => {
     vi.mocked(preferencesApi.get).mockReturnValue(new Promise(() => {})) // never settles
     await mountHome([gallery({ gid: 1, title: 'Gallery One', titleJpn: '日本語一' })])
     expect(wrapper.find('.app-list-row__subtitle').text()).toBe('日本語一')
+  })
+
+  it('makes the jpn title the MAIN title when showJpnTitle=true (mask off, subtitle flips to the original)', async () => {
+    vi.mocked(preferencesApi.get).mockResolvedValue(makePrefs({ showJpnTitle: true }))
+    await mountHome([gallery({ gid: 1, title: 'Gallery One', titleJpn: '日本語一' })])
+
+    const row = wrapper.find('.app-list-row')
+    // 用户报告：开了「日文标题优先」主标题仍是英文 → 现在主标题切日文，
+    // 副题让到原文一侧（两条标题都保留）。
+    expect(row.find('.app-list-row__title').text()).toBe('日本語一')
+    expect(row.find('.app-list-row__subtitle').text()).toBe('Gallery One')
+  })
+
+  it('falls back to the original title when showJpnTitle=true but the row has no jpn title', async () => {
+    vi.mocked(preferencesApi.get).mockResolvedValue(makePrefs({ showJpnTitle: true }))
+    await mountHome([gallery({ gid: 1, title: 'Gallery One', titleJpn: '' })])
+
+    expect(wrapper.find('.app-list-row__title').text()).toBe('Gallery One')
   })
 
   it('opens the gallery detail from the thumbnail click zone (A4)', async () => {

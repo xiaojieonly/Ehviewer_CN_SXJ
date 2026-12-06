@@ -3,8 +3,8 @@
 编排者按 docs/plan-2026-09-06-pwa-multiplatform.md 执行。
 每卡一行：ID / 结论 / commit hash。
 **隔离形态**：与手册批次（另一 Agent 在飞）同仓不同 worktree——本批全部工作在
-`<home>/AnotherViewer-pwa`（分支 `pwa-multiplatform`，基于 f9ffe899），
-主树 <home>/AnotherViewer 留给手册批次；收口 rebase 回 BiLi_PC_Gamer 后统一 push。
+`<worktree>/AnotherViewer-pwa`（分支 `pwa-multiplatform`，基于 f9ffe899），
+主树 <repo-root> 留给手册批次；收口 rebase 回 BiLi_PC_Gamer 后统一 push。
 
 ## W0 自举
 
@@ -26,7 +26,7 @@
 
 | 卡 | 结论 | commit |
 |----|------|--------|
-| W0 自举 | ✅ 见上；worktree=<home>/AnotherViewer-pwa，branch=pwa-multiplatform@f9ffe899 | （无 commit） |
+| W0 自举 | ✅ 见上；worktree=<worktree>/AnotherViewer-pwa，branch=pwa-multiplatform@f9ffe899 | （无 commit） |
 | C1 server 连接核心 | ✅ 首派限流退卡，重派完成。server.ts（编排者按冻结契约预置，C1 核验零改动）+21 用例 spec；client.ts baseURL 派生+applyServerBase()，拦截器零改动；全量 1191 绿 | 41e02263 |
 | C2 URL 构造点接入 | ✅ 4 处代码命中全部改经 resolveApiUrl（复核 grep 无遗漏、无锁外命中）；4 spec +8 用例含逐字节锚点；useEnhancedImage 代次守卫未动；typecheck 绿 | 68c9276c |
 | C3 WS 端点接入 | ✅ 首派限流退卡（源码半成品留在树），重派复核源码+补 spec 2 用例（同源 '/ws'、远程 http(s)://x/ws）；仲裁时并行瞬态红已澄清 | 2234050d |

@@ -39,6 +39,13 @@ data class SubscriptionRuleParams(
     val excludeTags: List<String> = emptyList(),
     /** 可选标题正则（大小写不敏感）；null = 不设正则谓词。 */
     val titleRegex: String? = null,
+    /**
+     * 信息不足（AMBIGUOUS）时怎么办，见 [AmbiguousPolicy]：默认 DOWNLOAD。
+     *
+     * 这是「只要中文但不想要日文原版」那类需求的开关——语言推断不出来时，
+     * DOWNLOAD 会连没打语言标签的作品一起下，SKIP 则只留判得准的。
+     */
+    val ambiguousPolicy: String = AmbiguousPolicy.DOWNLOAD,
 )
 
 /** 订阅规则 JSON 视图（GET /list 与 POST /save 的响应体）。 */
@@ -100,6 +107,8 @@ data class SubscriptionSaveRequest(
     val label: Int = 0,
     @field:Min(15, message = "intervalOverride must be at least 15 minutes")
     val intervalOverride: Int? = null,
+    /** 信息不足时的策略，见 [AmbiguousPolicy]；非法值回落 DOWNLOAD。 */
+    val ambiguousPolicy: String? = null,
 )
 
 /** 候选（triage_decision 行）的收件箱视图。 */
@@ -136,3 +145,82 @@ data class CandidateListResponse(
     val data: List<CandidateDto>,
     val total: Long,
 )
+
+/**
+ * 标签补全候选（规则表单的标签输入用，见 [TagSuggestService]）。
+ *
+ * [namespace] 是 EH 命名空间（`female`/`misc`/`parody`…，无则 null），[tag] 是
+ * 去命名空间的标签名。[id] 是稳定键（站点标签 id 或本地 `namespace:tag`），
+ * 前端拿来做 `:key`——同一标签名可以在不同命名空间下重复（`female:yuri` 与
+ * `character:yuri`），名字本身不唯一。[translated] 是中文译名，只有本地词库
+ * 命中时才有，供候选行显示。
+ */
+data class TagSuggestionDto(
+    val namespace: String?,
+    val tag: String,
+    val id: String? = null,
+    val translated: String? = null,
+)
+
+data class TagSuggestResponse(
+    val success: Boolean,
+    val data: List<TagSuggestionDto>,
+)
+
+/**
+ * 手机端拉黑项的一条（GET /subscription/blocks）。
+ *
+ * Android 的 `Filter` 表经 sync 全量上行落服务端 `filter` 表，这里只做展示：
+ * 这些条目由手机上增删，WebUI 与订阅刷新都只读——写入仍走手机端，
+ * 避免两边同时改一份没有时间戳的状态。
+ */
+data class BlockedFilterDto(
+    val id: Long,
+    /** Android SiteFilter.MODE_*：0=标题 1=上传者 2=标签 3=标签命名空间。 */
+    val type: Int,
+    val text: String,
+    val enabled: Boolean,
+)
+
+data class BlockedFilterListResponse(
+    val success: Boolean,
+    val data: List<BlockedFilterDto>,
+)
+
+/**
+ * 拉黑写入请求（POST /subscription/blocks/add）。
+ *
+ * `type` 用 Android `SiteFilter.MODE_*` 同值；`text` 由服务端按类型归一化
+ * （标题/标签小写、上传者原样）。这条写入走 `filter` 表，与手机端同步链路同一份
+ * 数据，所以 WebUI 上拉黑会随 sync 回显到手机。
+ */
+data class BlockedFilterAddRequest(
+    @field:Min(0, message = "type must be within 0..3")
+    @field:Max(3, message = "type must be within 0..3")
+    val type: Int,
+    @field:NotBlank(message = "text is required")
+    @field:Size(max = 512, message = "text must be at most 512 characters")
+    val text: String,
+)
+
+/**
+ * 规则命中「信息不足」时的处置（params.ambiguousPolicy）。
+ *
+ * 规则引擎本来就分三档：ACCEPT（筛过了）、REJECT（明确不符）、AMBIGUOUS
+ * （资料不全，判不了）。前两档没有余地，第三档要用户拿主意：
+ *
+ *  - [DOWNLOAD]（默认，即 2026-12-06 之前的行为）：照下。宁可多收，漏了下
+ *    载源是实打实的损失。
+ *  - [SKIP]：只记候选不下载。适合「只要中文」这类——没打语言标签的日文原版
+ *    靠 ACCEPT 拦不住，靠这条才挡得掉。
+ */
+object AmbiguousPolicy {
+    const val DOWNLOAD = "DOWNLOAD"
+    const val SKIP = "SKIP"
+
+    /** 未知/空值回落 [DOWNLOAD]（旧规则 JSON 没有这个字段，语义必须是照旧下载）。 */
+    fun normalize(raw: String?): String {
+        val value = raw?.trim()?.uppercase() ?: return DOWNLOAD
+        return if (value == SKIP) SKIP else DOWNLOAD
+    }
+}

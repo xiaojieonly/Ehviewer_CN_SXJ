@@ -38,7 +38,7 @@ class SettingsService(
                 outputFormat = serverConfig.get("processing.output_format", "png"),
                 outputQuality = serverConfig.get("processing.output_quality", "90").toIntOrNull() ?: 90,
                 entrypointUrl = serverConfig.get(
-                    ServerConfigService.KEY_ENTRYPOINT_URL, "http://<server-host>:9800"
+                    ServerConfigService.KEY_ENTRYPOINT_URL, "http://127.0.0.1:9800"
                 ),
                 entrypointTokenSet = serverConfig.get(ServerConfigService.KEY_ENTRYPOINT_TOKEN).isNotEmpty(),
                 automationEnabled = serverConfig.getBoolean(ServerConfigService.KEY_AUTOMATION_ENABLED, false),

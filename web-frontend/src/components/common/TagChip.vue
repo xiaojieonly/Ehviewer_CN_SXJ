@@ -5,11 +5,17 @@
     class="tag-chip tag-chip--clickable"
     :title="title"
     @click="emit('click', tag, namespace)"
+    @contextmenu="emit('contextmenu', $event, tag, namespace)"
   >
     <span class="tag-chip__dot" :style="dotStyle" aria-hidden="true" />
     <span class="tag-chip__label">{{ tag }}</span>
   </button>
-  <span v-else class="tag-chip" :title="title">
+  <span
+    v-else
+    class="tag-chip"
+    :title="title"
+    @contextmenu="emit('contextmenu', $event, tag, namespace)"
+  >
     <span class="tag-chip__dot" :style="dotStyle" aria-hidden="true" />
     <span class="tag-chip__label">{{ tag }}</span>
   </span>
@@ -49,6 +55,12 @@ const props = withDefaults(
 const emit = defineEmits<{
   /** Chip tapped — parent builds a `namespace:tag` search query. */
   (e: 'click', tag: string, namespace: string | undefined): void
+  /**
+   * Chip right-clicked (desktop) / long-pressed (touch, the browser fires
+   * `contextmenu`) — parent opens the block menu. The event is passed through
+   * so the consumer can position the menu at the pointer.
+   */
+  (e: 'contextmenu', event: MouseEvent, tag: string, namespace: string | undefined): void
 }>()
 
 /**

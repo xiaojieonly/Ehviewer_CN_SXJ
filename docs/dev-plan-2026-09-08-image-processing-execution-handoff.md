@@ -21,7 +21,7 @@
 
 ## 1. 已实测的对接契约（141:9800 部署版，2026-09-08 冒烟）
 
-权威文档：`<home>/EntryPoint/docs/API_INTEGRATION_GUIDE.md`（中立五操作模型）+ `INFERENCE_API.md`（字段级）。**以下为部署版实测，与文档的差异以实测为准**：
+权威文档：`<EntryPoint-deploy-dir>/docs/API_INTEGRATION_GUIDE.md`（中立五操作模型）+ `INFERENCE_API.md`（字段级）。**以下为部署版实测，与文档的差异以实测为准**：
 
 | 操作 | 端点 | 实测 |
 |---|---|---|

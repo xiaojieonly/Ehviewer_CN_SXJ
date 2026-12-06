@@ -27,6 +27,8 @@ export interface SubscriptionRuleParams {
   includeTags?: string[]
   excludeTags?: string[]
   titleRegex?: string | null
+  /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
+  ambiguousPolicy?: string
 }
 
 /** 订阅规则 DTO（后端 SubscriptionRuleDto）。 */
@@ -77,6 +79,8 @@ export interface SubscriptionSaveRequest {
   enabled: boolean
   label?: number
   intervalOverride?: number | null
+  /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
+  ambiguousPolicy?: string
 }
 
 /** 候选画廊（后端 CandidateDto；收件箱与 /subscription/candidates 共用）。 */
@@ -130,6 +134,47 @@ export interface CandidateListResponse {
   total: number
 }
 
+/**
+ * 标签补全候选（后端 TagSuggestionDto）。
+ *
+ * 后端下发的是拆开的 [namespace]/[tag]，这里在容错解析时拼成前端唯一消费的
+ * [value]（`namespace:tag`，无命名空间则裸名）——视图只需要一个可提交的串。
+ * [translated] 是中文译名，只有本地词库命中才非空，只用于显示、不进 [value]。
+ */
+export interface TagSuggestion {
+  /** 提交给规则的形态：`female:yuri` 或裸名。 */
+  value: string
+  /** 命名空间（无则空串）。 */
+  namespace: string
+  /** 去命名空间的标签名。 */
+  tag: string
+  /** 中文译名（无则空串），只做展示。 */
+  translated: string
+  /** 列表 key（站点标签 id；重复标签名也不会撞）。 */
+  key: string
+}
+
+/**
+ * 拉黑类型 = Android `SiteFilter.MODE_*`，与后端 `BlockedFilterDto.type` 同值。
+ *
+ * 0=标题（子串） 1=上传者（精确） 2=标签（裸名跨命名空间） 3=标签命名空间。
+ */
+export type BlockedFilterType = 0 | 1 | 2 | 3
+
+/** 手机端拉黑项（后端 BlockedFilterDto）。
+ *
+ * 与 Android 的 `Filter` 表同一份数据：手机端拉黑经 sync 上行，WebUI 右键菜单
+ * 写入的也落这张表并随之回显到手机。订阅刷新会按这些条目做最高优先级硬拒——
+ * 被拉黑的上传者/标签，规则再符合也不会自动下载。
+ */
+export interface BlockedFilterDto {
+  id: number
+  /** Android SiteFilter.MODE_*：0=标题 1=上传者 2=标签 3=标签命名空间。 */
+  type: number
+  text: string
+  enabled: boolean
+}
+
 export const subscriptionApi = {
   /** 规则列表。后端信封 {success, data:[...]}。 */
   async list(): Promise<SubscriptionRuleDto[]> {
@@ -168,5 +213,93 @@ export const subscriptionApi = {
       params: { state, offset: String(page * pageSize), limit: String(pageSize) },
     })
     return data
+  },
+
+  /**
+   * 标签补全。后端先查本地词库（不打站点），查不到才回退站点 tagsuggest。
+   *
+   * 两边都空、或者后端报错，这里一律回空数组——补全只是输入辅助，不该阻断手打。
+   */
+  async tagSuggest(query: string): Promise<TagSuggestion[]> {
+    const needle = query.trim()
+    if (!needle) return []
+    try {
+      const { data } = await client.get<{ success?: boolean; data?: unknown }>(
+        '/subscription/tag-suggest',
+        { params: { q: needle } },
+      )
+      const raw = Array.isArray(data?.data) ? data.data : []
+      const rows: TagSuggestion[] = []
+      for (const item of raw) {
+        if (typeof item !== 'object' || item === null) continue
+        const s = item as Record<string, unknown>
+        const tag = typeof s.tag === 'string' ? s.tag.trim() : ''
+        if (!tag) continue
+        const namespace = typeof s.namespace === 'string' ? s.namespace.trim() : ''
+        const value = namespace ? `${namespace}:${tag}` : tag
+        rows.push({
+          value,
+          namespace,
+          tag,
+          translated: typeof s.translated === 'string' ? s.translated.trim() : '',
+          key: typeof s.id === 'string' && s.id ? s.id : value,
+        })
+      }
+      return rows
+    } catch (error) {
+      console.warn('[subscriptionApi] tag suggest failed', error)
+      return []
+    }
+  },
+
+  /**
+   * 手机端拉黑清单（只读）。失败回空数组——这区只是展示，不该阻断规则管理。
+   */
+  async blocks(): Promise<BlockedFilterDto[]> {
+    try {
+      const { data } = await client.get<{ success?: boolean; data?: BlockedFilterDto[] }>(
+        '/subscription/blocks',
+      )
+      return data.data ?? []
+    } catch (error) {
+      console.warn('[subscriptionApi] blocks failed', error)
+      return []
+    }
+  },
+
+  /**
+   * 新增一条拉黑（WebUI 右键菜单 → 与手机端「Block the uploader / Block the tag」
+   * 等价）。写的是同一张 `filter` 表，所以会随 sync 回显到手机。
+   */
+  async addBlock(type: BlockedFilterType, text: string): Promise<boolean> {
+    try {
+      await client.post('/subscription/blocks/add', { type, text })
+      return true
+    } catch (error) {
+      console.warn('[subscriptionApi] addBlock failed', error)
+      return false
+    }
+  },
+
+  /** 撤销一条拉黑（墓碑化，与手机端删除同语义）。 */
+  async removeBlock(type: BlockedFilterType, text: string): Promise<boolean> {
+    try {
+      const { data } = await client.post<{ removed?: boolean }>('/subscription/blocks/delete', {
+        type,
+        text,
+      })
+      return data.removed === true
+    } catch (error) {
+      console.warn('[subscriptionApi] removeBlock failed', error)
+      return false
+    }
+  },
+
+  /**
+   * 手动刷新本地标签词库，回导入条数（0 = 源没变或拉取失败，旧库保留）。
+   */
+  async refreshTagDictionary(): Promise<number> {
+    const { data } = await client.post<{ imported?: number }>('/subscription/tag-dictionary/refresh')
+    return typeof data?.imported === 'number' ? data.imported : 0
   },
 }

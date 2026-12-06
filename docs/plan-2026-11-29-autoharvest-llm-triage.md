@@ -1,6 +1,6 @@
 # 自动订阅下载 + LLM 内容甄别 + 行为反馈闭环 —— 可行性评估与方案设计
 
-状态：**评估稿**；**功能① 已于 2026-12-05 实施**（见 §10），②③ 代码已落地但默认关闭、未验收。
+状态：**评估稿**；**功能① 已于 2026-12-05 实施**（见 §10），②③ 代码已落地但默认关闭、未验收。**2026-12-06 收件箱降级为「候选记录」**，规则表单重排并撤掉四个字段（见 §12）。
 作者：lead agent。日期：2026-11-29；**2026-12-05 复评**（见 §9）。
 需求来源（用户原话摘意）：
 1. 定期更新 E-Hentai 列表，并根据预设规则下载对应的本子；
@@ -238,4 +238,124 @@ STOMP: 新候选/自动下载 → 复用 syncInvalidation 思路或直接 /topic
 4. **规则表单漏字段**：后端 `SubscriptionRuleParams` 早已支持 `language`/`uploader`/`titleRegex`，表单未暴露。三者作为客户端侧后置过滤补入对话框与 payload。
 
 另补 `contracts/openapi.yaml` 的 Triage / Feedback 两个 tag、8 条路径与 12 个 schema（此前只写不清契约），并新增 `triage.spec.ts` / `feedback.spec.ts` 共 10 例 API 层测试。
+
+## 12. 收件箱降级为「候选记录」（2026-12-06）
+
+用户试用后的裁决（m00003）：收件箱作为**下载前的必经中转站**不成立，订阅命中的作品应当直接落地；连带的 LLM 甄别提示、页码范围、下载标签、位掩码输入框一并从规则表单里撤掉。改动如下。
+
+**1. 收件箱不再是中转站。** 之前 AMBIGUOUS（信息不足）只记一行 `PENDING` 判定等人工在收件箱处理，实际等于"规则命中了却什么都没发生"。现改为 `SubscriptionRefreshService` 的 AMBIGUOUS 分支同样 `tryAutoDownload`，判定仍写 `PENDING`、`actedOn` 指向下载行——**verdict 保留了"这条是模糊命中"的信息**，将来 LLM 接上时 `TriageScheduler.runTriageOnPending` 捞的还是同一批行，闭环不用重做（`service/SubscriptionRefreshService.kt:192-201`）。
+
+**2. 收件箱入口从导航移除，页面保留。** 功能②③（LLM 甄别、行为反馈）代码仍在且默认关闭，页面有留存价值，改名「候选记录」并只从设置 → 服务器一项进入（`views/settings/settingsSections.ts`）；抽屉主导航删掉该项（`components/layout/NavigationDrawer.vue`、`App.vue` 的 `routeToNav` 同步）。收件箱内的「一键下载」改「加入下载」，落到后端既有的幂等 `addDownload`（已在下载里则提示"已经在下载里了"）。
+
+**3. 规则表单重排。** 原对话框把 12 个参数平铺在 560px 宽的单列里，无分组无说明；现改为 720px 三段式（规则 / 筛选 / 运行），每组带一句人话说明，列表行补 `describeRule()` 摘要。同时修掉两处既有错误：`SORT_OPTIONS` 把 `2` 标成"下载数"、`3` 标成"评分"（后端契约实为 `2`=评分降序、`3`=标题升序），以及 `advanceSearch: 0` 硬编码。
+
+**4. 撤掉的四个字段及其理由。**
+- **LLM 甄别提示**：`LlmTriageService` 的 systemPrompt 传的是空串，该字段全仓无消费点，等 LLM 接入再补（DTO 层保留，`llm.enabled=false`）。
+- **页码起点/终点**：`ListUrlBuilder` 只在 advsearch 分支发 `f_spf`/`f_spt`，而订阅侧 `buildRuleUrl` 只在 `advanceSearch > 0` 时赋值、表单又恒传 0，两处叠加后**是个死参数**。搜索页去掉，订阅侧不填，字段保留在 DTO。
+- **下载标签**：规则的 `label` 只是把命中项塞进某个下载标签页，与作品自带 Tag 重复。表单不再暴露（`label` 仍按 0 提交，下载页的标签功能原样保留，`DownloadService.moveDownloads/createLabel/deleteLabel` 未动）。
+- **排除分类位掩码**：数字输入框（`0 = 不筛`）换成可点的分类网格 `CategoryTable`（搜索页同款彩色块），提交时仍换算成同一个位掩码，**后端语义零改动**。
+
+**5. 验证。** `npm run typecheck` 0 错、`npx vitest run` 112 文件 1401 例全绿、`npm run build` 通过；后端新增 `AutoHarvestFlowTest` AMBIGUOUS 用例（断言落下载 + verdict 仍 PENDING + actedOn 非空）并通过。模块全量后端测试仍有 36 例失败，与 §10 记录的同一批 Windows 路径类既有问题同源。
+
+## 13. 标签能用了（2026-12-06）
+
+用户试用后又指出上一版仍办不到最普通的一件事 —— "每天下载最新的中文本子，但我不想看女同、男同、NTR、R18G"（m00951）。查下来不是表单排布问题，是**两个谓词从上线起就是失效的**，加上 AMBIGUOUS 无知觉地放行。
+
+**1. 标签匹配根本对不上。** 列表解析器把标签拼成 `namespace:tag`（`client/parser/GalleryListParser.java:320` 的 `group.getName() + ":" + tag`），规则引擎却用 `tags.contains(it)` 做全串相等 —— 用户按界面提示填 `yuri`，实际存的是 `female:yuri`，**永远不命中**；排除标签因此形同虚设。单测全用裸标签做 fixture，把这个缺口盖住了。现在 `SubscriptionRuleEngine.matchesTag`（`:147`）接受两种写法：裸名按「任一命名空间命中即算」，带冒号则要求全串相等（`misc:ntr` 不会误吃 `misc:ntorare`）。`includeTags`/`excludeTags` 同走该谓词。
+
+**2. 语言写可读名也不成立。** 推断结果与 `f_sl` 用的是 `GalleryInfo.S_LANG_ZH`（`ZH`），表单 placeholder 却教用户填 `english / chinese`，`uppercase()` 后变成 `CHINESE` 永不相等。现在 `normalizeLanguage`（`:163`）把可读名折成两字母码，直接填 `ZH` 也照收；表单改下拉，不用再记。
+
+**3. 语言标签缺失时静默放行。** AMBIGUOUS（列表数据判不了）此前一律 `tryAutoDownload`，于是"只要中文"把没打语言标签的日文原版也拖进来。新增规则级 `ambiguousPolicy`（`DOWNLOAD` 默认 / `SKIP` 先不下载），SKIP 下命中仍记 `PENDING` 进候选记录，等 LLM 接上再判。
+
+**4. 标签靠手打。** 站点有 `tagsuggest` API，测过可直接用（`POST api.php`，body `{"method":"tagsuggest","text":"futa"}`，回 `{"tags":{"1067":{"ns":"female","tn":"futanari"},…}}`，10 条）。新增 `service/TagSuggestService.kt` 代理它 —— 复用会话客户端以保证 cookie/指纹一致，异常降级空列表；前端新增 `components/form/TagInput.vue`（chip + 防抖补全，`role=combobox`，键盘全通），必含/排除两处都换掉，输入的裸名自动补成 `female:futanari`。
+
+**5. 筛选面不再只给关键词流。** 原先 `kind === 1` 才展开筛选段，订阅标签流同样会被 NTR/女同污染，现所有类型共享该段。
+
+**验证。** `npm run typecheck` 0 错、`npx vitest run` 114 文件 1422 例全绿；后端新增 `TagSuggestServiceTest`（10 例，MockWebServer）、`SubscriptionRuleEngineTest` 补 6 例（命名空间匹配/`character:yuri` 不误伤/可读语言名/chinese+四排除正反例）、`AutoHarvestFlowTest` 补 SKIP 用例。全量后端测试期间暴露过一次真回归：`TagSuggestService` 注入 `OkHttpClient` 而它不是 bean，`StaticAssetsServingE2ETest` 等 20 例 `Failed to load ApplicationContext`；改注 `SiteSessionManager`（沿用 `WatchedTagService` 的写法）后复跑全绿。
+
+**线上实测（141，规则 `language=chinese, excludeTags=[yuri,yaoi,netorare,guro], ambiguousPolicy=SKIP`）。** 真跑一轮 46 条候选：14 ACCEPT / 32 REJECT，0 条被下载（SKIP 生效）。ACCEPT 的 rationale 一律是 `no excluded tags; language ZH` —— 证明可读语言名在服务端确实折成了 `ZH`、排除标签确实拦得住 `male:yaoi` 与 `female:yuri`。顺带确认 `scripts/smoke-subscription.sh` 的补全代理在线可用（`futa` → `female:futanari`，`female:yur` → `female:yuri`）。
+
+## 14. 补全改吃本地词库，不打站点（2026-12-06）
+
+§13 第 4 条的补全虽然能用，但每次敲键都要打一次站点 `tagsuggest`：吃会话额度、受墙与限流影响、单次往返几百毫秒，而且**只认英文前缀**——用户脑子里是「百合」，得先知道英文拼 `yuri`（用户 m01749 也问了能不能不吃站点 API）。
+
+**词源。** 改用 [EhTagTranslation/Database](https://github.com/EhTagTranslation/Database) 的发布镜像（CC BY-NC-SA 3.0 CN）：`db.text.json` 4.28 MB、13 个命名空间、4.5 万条 `namespace:tag` → 中文译名，压缩后几百 KB。上游是单文件覆盖，`head.sha` 用来跳过无变化的重复导入。
+
+**落地。** `entity/TagDictionaryEntity.kt` + `repository/TagDictionaryRepository.kt`（`tag_dictionary` 表，`(tag_namespace, tag)` 唯一，tag/translated 建索引）+ `service/TagDictionaryService.kt`：`refresh()` 下载 → 只取 `data[].namespace` 与 `data[].data{tag:{name}}`（`rows`/`reclass` 是元信息，跳过；无 `name` 的条目跳过）→ 单事务 `delete` + `jdbc.batchUpdate` 全量替换（4.5 万条逐条比对不值得，整替换还天然处理上游删标签）。启动 30 秒后首次、之后每 24 小时一次；**任何失败都保留旧库**——词库过期一周没人察觉，清空则补全立刻瘫。
+
+**检索。** `suggest()` 剥掉 `namespace:` 前缀转成命名空间过滤（与站点同语义），裸名则**跨全部命名空间**——`yuri` 能出 `female:yuri`。中文走同一条路（`translated like '百合%'`），这是站点 API 给不了的能力。LIKE 里 `%`/`_` 预转义。
+
+**接法。** `TagSuggestService.suggest` 改为本地优先：本地有结果直接返回，**一次网络都不发**；只有本地空（词库还没拉下来或确实是冷门新标签）才回退站点，站点异常仍降级空列表。`TagSuggestionDto` 加 `translated`，前端候选行右侧淡出显示中文名。设置页「更新标签词库」按钮走 `POST /subscription/tag-dictionary/refresh`（同步，回导入条数，0 表示没变化或失败）。
+
+**坑。** JPQL 的 `escape '\'` 在三引号 Kotlin 串里只有**一个**反斜杠；写成 `'\\'` 会被 Hibernate 判成"两字符转义符"，`TagDictionaryRepository` 直接建不出 query，进而 `ApplicationContext` 加载失败、25 个 Spring 测试类连带红掉（146 例）。是这次唯一一次真回归。
+
+**取源要过两关。** `raw.githubusercontent.com` 在国内多数线路是黑洞式超时——不报错，就挂着到超时。所以：
+
+- 镜像与官方源**并行**发，第一条下完的胜出，不是串行排序。这条是在 141 上被现场纠正的：官方源那天并不是连不上，而是**连得上但只有 6.5 KB/s**（90 秒 591 KB / 全量 4.28 MB）；可没过十分钟，同一条 jsDelivr 也从 4 秒掉到 9.9 KB/s。线路速度随机性太大，怎么排序都会撞上慢的那条，并行才只需等最快的一条。
+- 除了 `readTimeout`，每条线路另加 45 秒**总时限**在循环里掐：慢速滴流对端每次都能在 30 秒内挤出几百字节，`readTimeout` 永远不触发，靠它管不住。全失败才把各自的失败原因拼起来报，免得只看到最后一条镜像的 DNS 错就误判成"上游坏了"。
+- 失败计数按**整条 url**做 key，不能按 host：`ConcurrentHashMap` 里两条同 host 的源会互相覆盖，`size` 永远差一，`CountDownLatch` 就此永远不放开（第一版就是这么挂的，jstack 看到 worker 全空转、主线程死等 latch）。
+- 代理优先用应用里配的那个（`WebProxyManager.activeProxy()`，与站点流量同一处配置）；没配才读 `HTTPS_PROXY`/`HTTP_PROXY`（Windows 上大小写两种都出现过，都认），最后直连。`NO_PROXY`/本机回环跳过。**注意 `HttpURLConnection.proxy` 只能在开连接时给**（`URL.openConnection(proxy)`），事后赋值静默无效。
+- 这一层不是为了家用机："词库能不能拉下来"取决于那台机器的国际出口，和用户用不用代理无关。
+- 刷新加 `ReentrantLock` 串行：定时任务和设置页按钮很容易撞车，撞上时后者会因为 `lastSourceSha` 已被写而只拿到 0（看着像没生效），两次全量 delete+insert 交错还会互相锁表。
+
+**验证。** 新增 `TagDictionaryServiceTest`（11 例：裸名跨命名空间、带冒号收窄、命名空间大小写、半截 `female:` 铺开、中文路径、通配转义、译名仅在有时下发、limit 上下界、主源死了走镜像、慢源被并行绕过、全死报原因）+ `TagDictionaryRefreshTest`（10 例，真起本地 HTTP server 喂样例 JSON：只导入有译名的条目、`rows` 整组跳过、整表替换、同 sha 跳过、非 200/坏 JSON/空解析/断网四种都保留旧库、并发刷新串行 + `TagSuggestServiceTest` 补 3 例（本地命中不发请求、本地空才回退、站点结果无译名）+ `TagInput.spec.ts` 补 3 例（显示译名、无译名不渲染、中文照样触发补全）。`vue-tsc` 0 错、`vitest` 114 文件 1425 例全绿。后端全量失败 40 例，与 `fail-after.txt` 基线逐类一致（11 个类，全是 Windows 路径类既有问题），`anotherviewer-core` 0 失败。
+
+**实测。** 起真进程跑两轮：有系统代理时导 45108 条；**摘掉全部代理变量**时两秒内经镜像导入同样 45108 条。141 上线后：首次自动拉取在 jsDelivr 上 257 秒内完成、库内 45108 行，`百合` 与 `yuri` 都首发 `female:yuri`。`yuri`/`百合` 的排序列依次是完全相等、标签名前缀、其余中文名前缀、命名空间优先级（female/male/mixed/other/language/misc 优先）、长度、字母序。
+
+## 15. 移动端拉黑沿用（2026-12-06）
+
+用户提出「我在移动端做的拉黑、block 操作需要能够沿用到这套预设中」。查下来不是缺同步——是**同步早就有、服务端却从没读**。
+
+**1. 拉黑的真实载体是 `Filter`，不是 `Black_List`。** Android 的「Block the uploader」「Block the tag」走 `SiteFilter.addFilter`（`client/SiteFilter.java`），写本地 `FILTER` 表，四个模式 `MODE_TITLE/UPLOADER/TAG/TAG_NAMESPACE`（0..3）。这张表经 `WebUiSyncEngine.fillFilters`（全量推）→ `SyncService.applyFilterFields`（`type = dto.mode`）落服务端 `filter` 实体——链路完整，`FilterRepository` 也一直有 `findByTypeAndEnabled` 之类的查询。而 `Black_List` 是评论区用户名单，纯本地、不上行、与本需求无关。
+
+**2. 缺口在消费侧。** 服务端 `filter` 表此前**没有任何执行侧读者**：订阅刷新拉到的作品完全无视用户拉黑过的上传者/标签，「排除分类位掩码」之外的一切负向偏好都只存在于手机本地。这是本轮唯一的实质缺口。
+
+**3. 接线（最高优先级硬拒）。** 新增 `service/BlockFilterService.kt`：每轮刷新取一次快照（只读、墓碑与停用行不参与），折成 `BlockedFilters{titles,uploaders,tags,tagNamespaces}`。`SubscriptionRuleEngine.evaluate` 增加第三个参数 `blocked`，**排在所有规则谓词之前**——拉黑是显式意图，不该被规则的正向条件翻盘（含"规则本无谓词"的纯拉取流）。四类语义逐条对齐 Android `SiteFilter`：标题按子串（`title.toLowerCase().contains`）、上传者大小写不敏感精确、标签裸名跨命名空间/带冒号全串、命名空间命中该前缀任一标签。命中即 `REJECT`，理由写进 `triage_decision.rationale`（`blocked uploader '...'` / `blocked tag '...' present` / `blocked tag namespace '...'`）。
+
+**4. WebUI 可见。** 新增只读 `GET /api/v1/subscription/blocks`（`BlockedFilterDto`）与订阅规则页的「手机端拉黑」分区，按四模式分组展示 chips，并写明"增删请回到手机端"——`filter` 行没有时间戳，双端同时改会互相覆盖，所以服务端不提供编辑入口。
+
+**5. 验证。** 后端 `SubscriptionRuleEngineTest` 补 8 例（上传者大小写/无谓词规则仍拦/标题子串/裸标签跨命名空间/带冒号不误伤/命名空间/拉黑优先于全部正向谓词/空快照不出现拉黑通过项）+ `AutoHarvestFlowTest` 补 5 例（上传者拦截不下载、标签拦截压过无谓词规则、命名空间拦截只拦该命名空间、标题拦截、停用与墓碑过滤器不生效），连同既有用例 66 例全绿（`JAVA_HOME=/usr/lib/jvm/java-27-openjdk`，141 上编译通过；该机只有 JDK 27，项目语言级别 21 由 `sourceCompatibility` 约束，无需 toolchain）。前端 `vue-tsc` 0 错，`ServerSubscriptionSettings.spec.ts` 新增 3 例拉黑分区用例通过。测试期间被自己写出的真 bug 拦下一次：命名空间判断最初只看第一个带冒号的标签（`firstNotNullOfOrNull` 返回首个非 null 值，`language:` 先命中就停了），已改为在谓词内部逐标签判 `in blocked.tagNamespaces`。
+
+**仍缺（明确不做）。** 评论层用户黑名单（`Black_List`）与"跳过/完读"信号不在本轮范围。
+
+### 15.1 升级为全局过滤（2026-12-06，同日追加）
+
+用户裁决：「用户手动进行的 block 应当具有最高优先级且是全局性的，唯一的例外是用户手动通过链接等方式访问具体的画廊或主页」。**两处边界当场对齐**：WebUI 首页（最新列表）也是站点列表，**同样过滤**；本地库（下载/收藏/历史）里的存量条目**不隐藏**——否则列表里看不见、文件却还占着磁盘，管理入口会凭空消失。
+
+**1. core 那个 `SiteFilter` 是恒真桩。** `anotherviewer-core/.../client/SiteFilter.java` 原本 17 行、每个谓词无条件 `return true`，而 `SiteEngine.getGalleryList` 末尾**固定**调 `fillGalleryList(..., filter = true)`，逐条调它的 `filterTitle/filterUploader/filterTag/filterTagNamespace`（`SiteEngine.java:215` 与 `:250`）。也就是说：所有站点列表早就"过了一遍过滤器"，只是那个过滤器什么都不筛。真正的实现在 `app/.../client/SiteFilter.java`（281 行），但依赖 `android.util.Log`、`SiteDB`、生成的 `dao.Filter` 三样 Android 专有物，纯 JVM 的 `anotherviewer-web` 引不到。`app` 模块**不依赖** `anotherviewer-core`（`settings.gradle` 三个平级模块），所以改写 core 那份不影响手机端。
+
+**2. 把桩换成真实现。** `SiteFilter` 重写为可注入的规则集：`Rule{mode,text}` + `install(List<Rule>)` / `reset()`，默认空实例（= 恒真，任何未接线的调用方行为不变）。四类语义逐条对齐 Android：标题子串、上传者精确（大小写不敏感）、标签裸名跨命名空间/带冒号全串相等、命名空间前缀。`Rule` 构造器内统一归一化（上传者保留原串、其余小写），调用方传什么都行。`needTags()` 只在存在标签/命名空间规则时为真——沿用 core 既有的"要不要补拉 gdata 标签"开关。
+
+**3. 唯一真相是 `SiteEngine.sSiteFilter`。** 列表路径读的是这个静态字段，所以 `SiteFilter.install()` 同时刷新它；`SiteEngine.initialize()` 改为**只在 null 时**播种，否则 web 启动时先装规则、后被 `GalleryLookupService.init()` 覆盖，拉黑会静默清空。
+
+**4. 生效链路。** `BlockFilterService` 新增 `install()`：读 `filter` 表（墓碑与停用行除外）→ 整表替换注入 core。触发点三个：启动 `@PostConstruct`、`SyncUpdateEvent` 中 `counts["filters"]` 非空时（`@TransactionalEventListener(AFTER_COMMIT)`，回滚不装；回收站恢复/清除也走这条，因为它同样广播 `filters` 计数）、以及单测里手动调用。**整表替换而非增量合并**——用户在手机上删掉一条拉黑，下一次安装必须让它消失。
+
+**5. 榜单单独处理。** `topListFeed` 走的是 `SiteEngine.getTopList`，不经过 `fillGalleryList`，因此绕开了 core 过滤。而它的行**只有标题**（`TopListParser` 只填 `value`/`href`，`gid`/`token`/`tag` 恒空），没有上传者/标签可比。所以出口处按标题类拉黑过滤（`GalleryService.topListBlocked`），缓存存未过滤结果、过滤在出口做——手机上新拉黑最多延迟一个缓存 TTL（5 min）。
+
+**6. 详情页照旧放行。** 详情、图片页、阅读器都不经过 `fillGalleryList`，所以"通过链接直接打开某部作品"天然不受影响，无需额外例外开关。
+
+**7. 双层判定的取舍。** core 已过滤一遍，`SubscriptionRuleEngine` 仍保留自己的拉黑谓词。原因：规则引擎是纯函数、可单测、也是"这条为什么被拒"的可追溯点（理由写进 `triage_decision.rationale`）；代价只是几个字符串比较，换来不依赖"调用方一定走过列表路径"这个隐含前提。
+
+**验证。** 新增 `SiteFilterTest`（16 例：空规则恒真、`reset` 清空、上传者大小写/精确非子串/缺失不命中、标题子串/大小写/缺失不命中、裸标签跨命名空间、带冒号不误伤 `character:yuri`、命名空间前缀非子串、`needTags` 仅在标签类规则时、四谓词任一命中即整体拒）+ `BlockFilterServiceTest`（9 例：安装后列表拦截上传者、安装后拦截标签与命名空间、整表替换让删除生效、墓碑与停用不安装、空文本跳过、快照分组、启动失败不抛保持空）。全量后端 1691 例、core 全绿（4 个 `IntegrityControllerTest` 409 失败为会话前 `JobService` 未提交改动所致，与本次无关）；前端 `vue-tsc` 0 错、114 文件 1428 例全绿。
+
+**实现期间被单测拦下的真 bug。** `Rule` 最初不自带归一化、只靠注释要求调用方归一化，于是 `filterTitle` 的 `contains` 对小写规则与大写标题不匹配（`UGLY` 规则匹配不到 `ugly thing`）。改为在 `Rule` 构造器里统一归一化后修复——这条正好说明为什么"注释约定"不如类型/构造器强制。
+
+### 15.2 WebUI 右键拉黑（2026-12-06，同日追加）
+
+用户反馈：「web 端无法通过右键（或长按）点击上传者或 tag 进入二级菜单」。查下来有两层原因：`CardContextMenu.vue` 组件其实**早就存在**且功能完整（Teleport + 视口钳制 + Escape/外部点击/滚动关闭），但**全仓零使用者**；搜索页那条「搜索无多选，menu 不接线」的注释更把入口明确关掉了。
+
+**1. 服务端写入。** 之前 `/subscription/blocks` 是只读的，WebUI 无法拉黑。新增 `POST /subscription/blocks/add|delete`（`BlockedFilterAddRequest{type,text}`）→ `BlockFilterService.add/remove`：写同一张 `filter` 表，来源标记 `stampServerProvenance(..., PROVENANCE_FALLBACK_DEVICE="server")`（`platformOf` 归 web 侧），因此**手机端会随 sync 看到同一条**。已存在同 `(type,text)` 的行走**复活**而非新增——同步合并按业务键去重，重复行会让以后所有派生查询都要容错。写入后立刻 `install()`，`remove` 走墓碑化（与手机端删除同语义）。
+
+**2. 前端入口（两处，同一套语义）。** 搜索结果行与详情页的**上传者 / 标签**都支持右键（桌面）= 长按（触屏，浏览器派发 `contextmenu`）→ `CardContextMenu` 弹出「拉黑上传者「x」」/「拉黑标签「ns:tag」」。左键行为保持原样（上传者 → `uploader:` 搜索，标签 → `namespace:tag` 搜索），与右键互补：左键想看更多，右键不想再看。`TagChip` 增加 `contextmenu` 事件透传（带原始事件用于定位）；`AppListRow` 行级 `preventDefault` 被内部元素的 `.stop` 拦下，不会顺带触发多选。
+
+**3. 详情页也放行。** 详情页本身不参与过滤（用户显式打开 = 显式意图），所以详情页拉黑只影响"以后是否自动下载 / 是否出现在列表里"，不改变当前这一页——与 15.1 的例外条款一致。
+
+**验证。** `SearchView.spec.ts` +3 例（右键上传者→菜单→`addBlock(1,'artist_x')`、右键标签→`addBlock(2,'tag one')`、左键上传者→走搜不拉黑不进详情）；`GalleryDetailView.spec.ts` +3 例（右键上传者→`addBlock(1,'someone')` 且不触发左键搜索、右键标签→`addBlock(2,'female:big breasts')`、Escape 关闭不写任何行）；`BlockFilterServiceTest` +5 例（写入归一化并立刻生效、标题/标签小写、墓碑复活不新增重复、删除墓碑化后立刻不再拦、未命中幂等）。前端 `vue-tsc` 0 错、114 文件 1434 例全绿；后端 1696 例（4 个 `IntegrityControllerTest` 409 仍为会话前 `JobService` 未提交改动所致）。
+
+**测试替身的选择。** `BlockFilterServiceTest` 第一版用 Mockito 打桩仓储，被 `any()` 在 Kotlin 重载上的 null 行为绊住（`NullPointerException: any(...) must not be null` + `InvalidUseOfMatchersException` 连锁）。改用内存 `FilterRepository` 替身后反而更准——被测的正是「同键去重 / 墓碑复活 / 整表替换」这些仓储语义，打桩等于把待验证行为自己写一遍。
+
+
+
+
+
 

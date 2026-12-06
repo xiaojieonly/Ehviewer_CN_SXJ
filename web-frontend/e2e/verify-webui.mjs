@@ -1,18 +1,25 @@
 #!/usr/bin/env node
 /**
- * verify-webui.mjs — 对生产 WebUI（<server-host>:8081）做端到端验证：
+ * verify-webui.mjs — 对运行中的 WebUI 做端到端验证：
  *  1. 首页加载（记录加载资源哈希，确认新前端 bundle）
  *  2. 打开 /reader/{gid} 阅读器，等待图片出现
  *  3. 读取当前页 + 派发翻页事件，验证翻到第 2 帧图片加载
  *  4. 输出 SW 缓存状态与资源版本
  * 退出码：0 = 通过；1 = 失败
+ *
+ * 目标实例与画廊都由环境变量给（不写死任何部署地址/内容标识）：
+ *   BASE=http://localhost:8081 GID=<gallery id> node e2e/verify-webui.mjs
  */
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const { chromium } = require('@playwright/test')
 
-const BASE = process.env.BASE || 'http://<server-host>:8081'
-const GID = process.env.GID || '4046591'
+const BASE = process.env.BASE || 'http://localhost:8081'
+const GID = process.env.GID || ''
+if (!GID) {
+  console.error('GID is required (e.g. GID=12345 node e2e/verify-webui.mjs)')
+  process.exit(1)
+}
 
 const browser = await chromium.launch()
 const context = await browser.newContext({ locale: 'zh-CN' })

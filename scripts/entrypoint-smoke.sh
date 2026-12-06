@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # entrypoint-smoke.sh — EntryPoint（图像处理副武器）部署后冒烟。
 #
-# 用法（141 本机或任何能达 9800 的机器）：
+# 用法（部署机本机或任何能达 9800 的机器）：
 #   EP_TOKEN=$(sudo sed -n 's/^token = "\(.*\)"$/\1/p' /server/EntryPoint/config/app.toml) \
-#     EP_BASE=http://<server-host>:9800 scripts/entrypoint-smoke.sh
+#     EP_BASE=http://<entrypoint-host>:9800 scripts/entrypoint-smoke.sh
 #
 # token 只经环境变量注入——严禁写进任何文件/仓库（手册 D20）。
 # 全链：capabilities → 合成 PNG 上传提交 remove_bg → 轮询终态 → 产物下载校验 PNG 签名。

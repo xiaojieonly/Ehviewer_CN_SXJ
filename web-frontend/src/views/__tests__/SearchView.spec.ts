@@ -15,6 +15,7 @@ import ContentLayout from '@/components/layout/ContentLayout.vue'
 import { galleryApi } from '@/api/gallery'
 import { commentApi } from '@/api/comment'
 import { preferencesApi } from '@/api/preferences'
+import { subscriptionApi } from '@/api/subscription'
 import type { SearchFilters } from '@/api/gallery'
 import type { Preferences } from '@/api/preferences'
 import type { GalleryDetail, GalleryInfo } from '@/types'
@@ -47,6 +48,10 @@ vi.mock('@/api/comment', () => ({
 
 vi.mock('@/api/preferences', () => ({
   preferencesApi: { get: vi.fn(), update: vi.fn() },
+}))
+
+vi.mock('@/api/subscription', () => ({
+  subscriptionApi: { addBlock: vi.fn(), removeBlock: vi.fn() },
 }))
 
 function prefsFixture(general: Record<string, unknown> = {}): Preferences {
@@ -658,12 +663,10 @@ describe('SearchView — Wave-1 1a search filter wiring (A5)', () => {
 
     it('renders one shared AppListRow per result (A4 — legacy card rows are gone)', async () => {
       mockResults([galleryFixture(), galleryFixture({ gid: 2 })])
-      // T2：showJpnTitle 是副题的偏好开关（fixture 默认 false）——要看到副题需显式开。
-      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showJpnTitle: true }))
       await mountView()
 
       expect(wrapper.findAll('.app-list-row')).toHaveLength(2)
-      // 打码关闭 + showJpnTitle=true → 标题原文，副题 = 日文标题。
+      // 打码关闭 + showJpnTitle 默认 false → 标题原文，副题 = 日文标题。
       expect(wrapper.find('.app-list-row__title').text()).toBe('Test Gallery')
       expect(wrapper.find('.app-list-row__subtitle').text()).toBe('テストギャラリー')
       // meta 行：页数 + 评分星。
@@ -671,13 +674,23 @@ describe('SearchView — Wave-1 1a search filter wiring (A5)', () => {
       expect(wrapper.find('.app-list-row__meta').exists()).toBe(true)
     })
 
-    it('hides the jpn subtitle when loaded prefs keep showJpnTitle=false (T2 — protocol default)', async () => {
+    it('makes the jpn title the main title when showJpnTitle=true (subtitle flips to the original)', async () => {
       mockResults([galleryFixture()])
-      // beforeEach 默认 prefsFixture()：showJpnTitle: false → 副题不渲染。
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showJpnTitle: true }))
+      await mountView()
+
+      // 主标题切日文；副题让到原文一侧（两条标题都保留）。
+      expect(wrapper.find('.app-list-row__title').text()).toBe('テストギャラリー')
+      expect(wrapper.find('.app-list-row__subtitle').text()).toBe('Test Gallery')
+    })
+
+    it('keeps the jpn subtitle when loaded prefs keep showJpnTitle=false (T2 — protocol default)', async () => {
+      mockResults([galleryFixture()])
+      // beforeEach 默认 prefsFixture()：showJpnTitle: false → 主标题原文、副题日文。
       await mountView()
 
       expect(wrapper.find('.app-list-row__title').text()).toBe('Test Gallery')
-      expect(wrapper.find('.app-list-row__subtitle').exists()).toBe(false)
+      expect(wrapper.find('.app-list-row__subtitle').text()).toBe('テストギャラリー')
     })
 
     it('shows the jpn subtitle while prefs are still loading (anti-flash fallback, T2)', async () => {
@@ -701,6 +714,70 @@ describe('SearchView — Wave-1 1a search filter wiring (A5)', () => {
       } finally {
         setPrivacyMaskEnabled(false)
       }
+    })
+
+    it('falls back to the original title when the jpn title is missing', async () => {
+      mockResults([galleryFixture({ titleJpn: '' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showJpnTitle: true }))
+      await mountView()
+
+      expect(wrapper.find('.app-list-row__title').text()).toBe('Test Gallery')
+    })
+
+    it('right-clicking the uploader opens the block menu and blocks that uploader', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      await mountView()
+
+      const uploader = wrapper.find('.search-item__uploader')
+      expect(uploader.exists()).toBe(true)
+      // 右键 → 菜单（不能让冒泡到整行触发多选/原生菜单）。
+      await uploader.trigger('contextmenu')
+
+      const menu = document.querySelector('.card-context-menu')
+      expect(menu).toBeTruthy()
+      expect(menu!.textContent).toContain('拉黑上传者「artist_x」')
+
+      const item = menu!.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      // 上传者拉黑：type=1（Android SiteFilter.MODE_UPLOADER）。
+      expect(vi.mocked(subscriptionApi.addBlock)).toHaveBeenCalledWith(1, 'artist_x')
+    })
+
+    it('right-clicking a tag blocks the tag with its namespace-qualified name', async () => {
+      mockResults([galleryFixture()])
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      await mountView()
+
+      const tag = wrapper.find('.search-item__tag')
+      expect(tag.exists()).toBe(true)
+      await tag.trigger('contextmenu')
+
+      const menu = document.querySelector('.card-context-menu')
+      expect(menu).toBeTruthy()
+      const item = menu!.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      // 标签拉黑：type=2（Android SiteFilter.MODE_TAG）。
+      expect(vi.mocked(subscriptionApi.addBlock)).toHaveBeenCalledWith(2, 'tag one')
+    })
+
+    it('left-clicking the uploader searches by uploader instead of opening the row', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      await mountView()
+
+      await wrapper.find('.search-item__uploader').trigger('click')
+
+      // 左键 = 看更多（搜这个上传者），不是拉黑，也不是进详情。
+      expect(vi.mocked(subscriptionApi.addBlock)).not.toHaveBeenCalled()
+      const lastCall = vi.mocked(galleryApi.search).mock.calls.at(-1)
+      expect(lastCall?.[0]).toBe('uploader:artist_x')
+      expect(pushMock).not.toHaveBeenLastCalledWith('/gallery/1')
     })
 
     it('routes both click zones to the gallery detail（用户定案：主体直达阅读仅下载页）', async () => {

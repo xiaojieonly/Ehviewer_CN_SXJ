@@ -45,20 +45,19 @@
 
           <div class="detail-header__info">
             <h1 class="detail-header__title">{{ displayTitle }}</h1>
-            <p
-              v-if="gallery.titleJpn && !privacyMaskEnabled && showJpnSubtitle"
-              class="detail-header__title-jpn"
-            >
-              {{ gallery.titleJpn }}
+            <p v-if="subtitleTitle" class="detail-header__title-jpn">
+              {{ subtitleTitle }}
             </p>
 
-            <!-- 隐私打码：上传者属敏感内容，一律隐藏。 -->
+            <!-- 隐私打码：上传者属敏感内容，一律隐藏。
+                 左键 = 搜该上传者；右键（长按）= 拉黑（写同一张 filter 表）。 -->
             <button
               v-if="gallery.uploader && !privacyMaskEnabled"
               type="button"
               class="detail-header__uploader"
-              :title="`Galleries by ${gallery.uploader}`"
+              :title="`Galleries by ${gallery.uploader}（右键拉黑）`"
               @click="searchUploader"
+              @contextmenu.prevent="openBlockMenu($event, 1, gallery.uploader)"
             >
               {{ gallery.uploader }}
             </button>
@@ -163,6 +162,7 @@
                   :tag="tag"
                   :namespace="group.namespace"
                   @click="onTagClick"
+                  @contextmenu="(event: MouseEvent, t: string, ns: string | undefined) => openBlockMenu(event, 2, ns ? `${ns}:${t}` : t)"
                 />
               </div>
             </div>
@@ -211,6 +211,16 @@
         {{ toastMessage }}
       </div>
     </Transition>
+
+    <!-- 右键/长按上传者或标签 → 拉黑菜单（与搜索结果页同一入口）。 -->
+    <CardContextMenu
+      v-if="blockMenu"
+      :x="blockMenu.x"
+      :y="blockMenu.y"
+      :items="blockMenuItems"
+      @action="onBlockMenuAction"
+      @close="blockMenu = null"
+    />
   </div>
 </template>
 
@@ -257,18 +267,22 @@ import { availability, loadAvailability, markDown } from '@/stores/availability'
 import { galleryApi } from '@/api/gallery'
 import { commentApi, type CommentItem } from '@/api/comment'
 import { favoriteApi } from '@/api/favorite'
+import { subscriptionApi, type BlockedFilterType } from '@/api/subscription'
 import { downloadApi } from '@/api/download'
 import { CATEGORY_BY_BIT } from '@/types/components'
 import type { GalleryDetail } from '@/types'
 import { rewriteSiteAssetUrl } from '@/utils/siteAsset'
 import { maskedTitle, privacyMaskEnabled } from '@/utils/privacyMask'
-import { isJpnSubtitleVisible } from '@/utils/jpnSubtitle'
+import { suitableTitle, otherTitle } from '@/utils/displayTitle'
 import { usePreferencesStore } from '@/stores/preferences'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import ProgressSpinner from '@/components/atoms/ProgressSpinner.vue'
 import RatingStars from '@/components/atoms/RatingStars.vue'
 import CategoryChip from '@/components/atoms/CategoryChip.vue'
 import TagChip from '@/components/common/TagChip.vue'
+import CardContextMenu, {
+  type CardContextMenuItem,
+} from '@/components/gallery/CardContextMenu.vue'
 import CommentList from '@/components/common/CommentList.vue'
 
 const props = withDefaults(
@@ -344,8 +358,10 @@ const showCommentsSection = computed(() =>
   generalPrefs.value ? generalPrefs.value.showGalleryComment === true : true,
 )
 
-/** 日文标题副题（general.showJpnTitle，打码守卫在模板里另判）。 */
-const showJpnSubtitle = computed(() => isJpnSubtitleVisible(generalPrefs.value))
+/** 详情页副题（另一条标题）——主标题之外的互补标题，判定全部收敛在 util。 */
+const subtitleTitle = computed(() =>
+  gallery.value ? otherTitle(gallery.value, generalPrefs.value) : null,
+)
 
 /**
  * R4-9: the cover `thumb` may point at the unresolvable Gallery Site host
@@ -359,7 +375,12 @@ const coverSrc = computed(() =>
 
 /** 隐私打码：标题 → 内容序列号（alt 文本同步打码，坏图不泄题）。 */
 const displayTitle = computed(() =>
-  gallery.value ? maskedTitle(gallery.value.title, gallery.value.gid) : '',
+  gallery.value
+    ? maskedTitle(
+        suitableTitle(gallery.value, generalPrefs.value, `#${gallery.value.gid}`),
+        gallery.value.gid,
+      )
+    : '',
 )
 
 /** Numeric `SiteConfig` category bit → `GalleryCategory` key. */
@@ -605,6 +626,50 @@ function searchUploader() {
   const uploader = gallery.value?.uploader
   if (!uploader) return
   router.push({ path: '/', query: { keyword: `uploader:${uploader}` } })
+}
+
+/* ------------------------------------------------------- block menu --- */
+
+/**
+ * 上传者/标签右键（桌面）与长按（触屏）→ 拉黑菜单。
+ *
+ * 与搜索结果页同一入口：写入服务端 `filter` 表，订阅刷新立刻按它硬拒，手机端
+ * 随 sync 看到同一条。详情页本身**不**被过滤（用户显式打开 = 显式意图），所以
+ * 这里拉黑只影响"以后是否自动下载/是否出现在列表里"。
+ */
+const blockMenu = ref<{ x: number; y: number; type: BlockedFilterType; text: string } | null>(null)
+
+const blockMenuItems = computed<CardContextMenuItem[]>(() => {
+  if (!blockMenu.value) return []
+  const isUploader = blockMenu.value.type === 1
+  return [
+    {
+      id: isUploader ? 'block-uploader' : 'block-tag',
+      icon: 'sec-primary',
+      label: isUploader
+        ? `拉黑上传者「${blockMenu.value.text}」`
+        : `拉黑标签「${blockMenu.value.text}」`,
+    },
+  ]
+})
+
+function openBlockMenu(event: MouseEvent, type: BlockedFilterType, text: string): void {
+  event.preventDefault()
+  event.stopPropagation()
+  blockMenu.value = { x: event.clientX, y: event.clientY, type, text }
+}
+
+async function onBlockMenuAction(id: CardContextMenuItem['id']): Promise<void> {
+  const pending = blockMenu.value
+  blockMenu.value = null
+  if (!pending) return
+  if (id !== 'block-uploader' && id !== 'block-tag') return
+  const ok = await subscriptionApi.addBlock(pending.type, pending.text)
+  showToast(
+    ok
+      ? `已拉黑${pending.type === 1 ? '上传者' : '标签'}「${pending.text}」`
+      : '拉黑失败，请重试',
+  )
 }
 
 /* ---------------------------------------------------------- comments --- */

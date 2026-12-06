@@ -229,20 +229,40 @@
                 </template>
 
                 <!-- Preference-gated info switches (B-2) + tags, mirroring the
-                     GalleryCard list form；打码开启时 uploader/tags 一律隐藏。 -->
+                     GalleryCard list form；打码开启时 uploader/tags 一律隐藏。
+                     上传者/标签支持右键（长按）→ 拉黑菜单。 -->
                 <div
                   v-if="
                     showUploader(gallery) || showPostedTime(gallery) || rowTags(gallery).length > 0
                   "
                   class="search-item__extra"
                 >
-                  <span v-if="showUploader(gallery)" class="search-item__uploader">
+                  <span
+                    v-if="showUploader(gallery)"
+                    class="search-item__uploader"
+                    role="button"
+                    tabindex="0"
+                    :title="`右键拉黑上传者 ${gallery.uploader}`"
+                    @click.stop="searchByUploader(gallery.uploader!)"
+                    @keydown.enter.stop="searchByUploader(gallery.uploader!)"
+                    @contextmenu.stop.prevent="openBlockMenu($event, 1, gallery.uploader!)"
+                  >
                     {{ gallery.uploader }}
                   </span>
                   <span v-if="showPostedTime(gallery)" class="search-item__posted">
                     {{ gallery.posted }}
                   </span>
-                  <span v-for="tag in rowTags(gallery)" :key="tag" class="search-item__tag">
+                  <span
+                    v-for="tag in rowTags(gallery)"
+                    :key="tag"
+                    class="search-item__tag"
+                    role="button"
+                    tabindex="0"
+                    :title="`右键拉黑标签 ${tag}`"
+                    @click.stop="searchByTag(tag)"
+                    @keydown.enter.stop="searchByTag(tag)"
+                    @contextmenu.stop.prevent="openBlockMenu($event, 2, tag)"
+                  >
                     {{ tag }}
                   </span>
                 </div>
@@ -351,6 +371,16 @@
     <Transition name="snack">
       <div v-if="snack" class="snackbar" role="status">{{ snack }}</div>
     </Transition>
+
+    <!-- 右键/长按上传者或标签 → 拉黑菜单（与手机端「Block the uploader / Tag」等价）。 -->
+    <CardContextMenu
+      v-if="blockMenu"
+      :x="blockMenu.x"
+      :y="blockMenu.y"
+      :items="blockMenuItems"
+      @action="onBlockMenuAction"
+      @close="blockMenu = null"
+    />
   </div>
 </template>
 
@@ -371,19 +401,26 @@ import { CATEGORY_BY_BIT, CATEGORY_ORDER } from '@/types/components'
 import type { QuickSearch } from '@/types'
 import { galleryApi } from '@/api/gallery'
 import type { SearchFilters, SearchSortOrder } from '@/api/gallery'
+import { subscriptionApi, type BlockedFilterType } from '@/api/subscription'
 import type { GeneralPreferences } from '@/api/preferences'
 import { useAuthStore } from '@/stores/auth'
 import { useThemeStore } from '@/stores/theme'
 import { usePreferencesStore } from '@/stores/preferences'
 import { usePagedList } from '@/composables/usePagedList'
-import { maskedTitle, privacyMaskEnabled } from '@/utils/privacyMask'
-import { isJpnSubtitleVisible } from '@/utils/jpnSubtitle'
+import { privacyMaskEnabled } from '@/utils/privacyMask'
+import {
+  displayTitle as displayTitleOf,
+  otherTitle,
+} from '@/utils/displayTitle'
 import NavigationDrawer, { DEFAULT_NAV_ITEMS } from '@/components/layout/NavigationDrawer.vue'
 import SearchBar from '@/components/search/SearchBar.vue'
 import FilterPanel from '@/components/search/FilterPanel.vue'
 import ContentLayout from '@/components/layout/ContentLayout.vue'
 import TwoPaneLayout from '@/components/layout/TwoPaneLayout.vue'
 import AppListRow from '@/components/gallery/AppListRow.vue'
+import CardContextMenu, {
+  type CardContextMenuItem,
+} from '@/components/gallery/CardContextMenu.vue'
 import GalleryDetailPane from '@/components/gallery/GalleryDetailPane.vue'
 import CategoryChip from '@/components/atoms/CategoryChip.vue'
 import RatingStars from '@/components/atoms/RatingStars.vue'
@@ -737,6 +774,61 @@ function openGallery(gid: number, wide: boolean): void {
   router.push(`/gallery/${gid}`)
 }
 
+/* ------------------------------ block menu ------------------------------ */
+
+/**
+ * 列表行的上传者/标签右键（桌面）与长按（触屏）→ 拉黑菜单。
+ *
+ * 这是「用户手动 block 具有最高优先级且是全局性的」约定的**入口**：写入与服务端
+ * 订阅刷新的硬拒是同一张 `filter` 表，所以这里拉黑之后，自动下载立刻不再收它，
+ * 手机端也会随 sync 看到同一条。
+ */
+const blockMenu = ref<{ x: number; y: number; type: BlockedFilterType; text: string } | null>(null)
+
+const blockMenuItems = computed<CardContextMenuItem[]>(() => {
+  if (!blockMenu.value) return []
+  const isUploader = blockMenu.value.type === 1
+  return [
+    {
+      id: isUploader ? 'block-uploader' : 'block-tag',
+      icon: 'sec-primary',
+      label: isUploader
+        ? `拉黑上传者「${blockMenu.value.text}」`
+        : `拉黑标签「${blockMenu.value.text}」`,
+    },
+  ]
+})
+
+/** 右键进入菜单；坐标用于 fixed 定位（Teleport 到 body，不受滚动容器裁剪）。 */
+function openBlockMenu(event: MouseEvent, type: BlockedFilterType, text: string): void {
+  blockMenu.value = { x: event.clientX, y: event.clientY, type, text }
+}
+
+/**
+ * 点击上传者/标签 = 以它作为关键词重搜（Android 同款行为；与右键拉黑互补——
+ * 左键想看更多，右键不想再看）。
+ */
+function searchByUploader(uploader: string): void {
+  commitSearch(`uploader:${uploader}`)
+}
+
+function searchByTag(tag: string): void {
+  commitSearch(tag)
+}
+
+async function onBlockMenuAction(id: CardContextMenuItem['id']): Promise<void> {
+  const pending = blockMenu.value
+  blockMenu.value = null
+  if (!pending) return
+  if (id !== 'block-uploader' && id !== 'block-tag') return
+  const ok = await subscriptionApi.addBlock(pending.type, pending.text)
+  showSnack(
+    ok
+      ? `已拉黑${pending.type === 1 ? '上传者' : '标签'}「${pending.text}」，相关作品不再自动下载`
+      : '拉黑失败，请重试',
+  )
+}
+
 /* ----------------------------- row presentation -------------------------- */
 
 /** 行视图模型：画廊行 + 类目 chip（未知 bit 不渲染 chip，与 GalleryCard 同）。 */
@@ -748,23 +840,20 @@ const rows = computed(() =>
 )
 
 /**
- * 行展示标题——脱敏在本视图完成（AppListRow 契约：消费方传入
- * `maskedTitle(title‖titleJpn‖'Untitled')`，组件本体不碰隐私逻辑）。
+ * 行展示标题——先按 showJpnTitle 选标题（日文优先，对齐 Android
+ * `SiteUtils.getSuitableTitle`），再脱敏（AppListRow 契约：消费方传入
+ * 脱敏后的字符串，组件本体不碰隐私逻辑）。
  */
 function displayTitle(gallery: GalleryInfo): string {
-  return maskedTitle(gallery.title || gallery.titleJpn || 'Untitled', gallery.gid)
+  return displayTitleOf(gallery, gallery.gid, generalPrefs.value, 'Untitled')
 }
 
 /**
- * 副题（日文标题）：打码开启时隐藏（GalleryCard title-jpn 同一门控）；
- * showJpnTitle 加载后为 false 同样隐藏（协议默认 false，prefs 未加载按
- * 显示渲染防闪失——T2 定案）。
+ * 副题（日文标题）：打码开启/无日文标题/主标题已是日文时隐藏（GalleryCard
+ * title-jpn 同一门控；prefs 未加载按显示渲染防闪失——T2 定案）。
  */
 function displaySubtitle(gallery: GalleryInfo): string | null {
-  if (privacyMaskEnabled.value) return null
-  if (!gallery.titleJpn) return null
-  if (!isJpnSubtitleVisible(generalPrefs.value)) return null
-  return gallery.titleJpn
+  return otherTitle(gallery, generalPrefs.value)
 }
 
 /**
@@ -1217,6 +1306,22 @@ onBeforeUnmount(() => {
 }
 
 .search-item__uploader,
+.search-item__tag {
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.search-item__uploader:hover,
+.search-item__tag:hover {
+  color: var(--color-primary-text);
+  text-decoration: underline;
+}
+
+.search-item__uploader:focus-visible,
+.search-item__tag:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 1px;
+}
 .search-item__posted {
   white-space: nowrap;
 }

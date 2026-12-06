@@ -319,8 +319,7 @@ import { availability, loadAvailability, markDown } from '@/stores/availability'
 import { usePagedList } from '@/composables/usePagedList'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { syncInvalidation } from '@/stores/syncInvalidation'
-import { maskedTitle, privacyMaskEnabled } from '@/utils/privacyMask'
-import { isJpnSubtitleVisible } from '@/utils/jpnSubtitle'
+import { displayTitle as displayTitleOf, otherTitle } from '@/utils/displayTitle'
 import AvailabilityBanner from '@/components/common/AvailabilityBanner.vue'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import CategoryChip from '@/components/atoms/CategoryChip.vue'
@@ -812,19 +811,21 @@ function onSecondaryFab(action: FabAction): void {
 
 /* ----------------------------- row presentation -------------------------- */
 
-/** 行展示标题——脱敏在本视图完成（隐私红线：标题必经 maskedTitle）。 */
+/**
+ * 行展示标题——先按 showJpnTitle 选标题（日文优先，对齐 Android
+ * `SiteUtils.getSuitableTitle`），再脱敏（隐私红线：标题必经 maskedTitle）。
+ */
 function displayTitle(gallery: GalleryInfo): string {
-  return maskedTitle(gallery.title || gallery.titleJpn || `#${gallery.gid}`, gallery.gid)
+  return displayTitleOf(gallery, gallery.gid, preferencesStore.prefs?.general, `#${gallery.gid}`)
 }
 
 /**
- * 日文副题：打码开启时一并隐藏（同 GalleryCard 的标题日文行守卫）；
- * showJpnTitle 加载后为 false 也隐藏（协议默认 false，prefs 未加载按显示
- * 渲染防闪失——T2 定案，判定收敛在 utils/jpnSubtitle）。
+ * 日文副题：打码开启/无日文标题/主标题已是日文时隐藏（同 GalleryCard 的
+ * 标题日文行守卫；prefs 未加载按显示渲染防闪失——T2 定案，判定收敛在
+ * utils/displayTitle）。
  */
 function displaySubtitle(gallery: GalleryInfo): string | null {
-  if (privacyMaskEnabled.value || !gallery.titleJpn) return null
-  return isJpnSubtitleVisible(preferencesStore.prefs?.general) ? gallery.titleJpn : null
+  return otherTitle(gallery, preferencesStore.prefs?.general)
 }
 
 /* -------------------------------- category ------------------------------ */

@@ -15,12 +15,12 @@
 | `service/SubscriptionBudgetServiceTest.kt` | 配额窗口状态机：小时取数上限、日自动下载上限、`noteRateLimited()` 冷却（`canFetch()` 置 false、`isRateLimited()` 为 true、冷却到期后放行）、窗口滚动重置计数、KV 往返（字面 key）、默认值/坏值回落、冷却分钟数的可配置下限。15 个用例。 |
 | `integration/AutoHarvestFlowTest.kt` | 刷新编排链路（`SubscriptionRefreshService.refresh()`）。19 个用例：新 gid 进候选；ACCEPT → `addDownload`+`startDownload` 各一次且判定行 `actedOn` 指向下载行；REJECT → 落 `REJECT` 判定行、不下载、第二轮不重判不重写；判定缓存（清掉水位后同 gid 也不重记）；已见 gid 第二轮跳过；gid 已有判定行时抑制重记；`availability.isBlocked()` → 整轮静默跳过（`skippedReason=EH_UNAVAILABLE`）且零上游请求、不动规则水位；取数预算耗尽 → `BUDGET_FETCH`；日下载预算耗尽 → 仍记 ACCEPT 但不启动下载；翻页上限、空首屏、禁用规则、ruleId 过滤、509 开冷却、非限流错误不开冷却、`lastResult` 计数器埋点。 |
 
-运行：
+运行（`JAVA_HOME` 按本机 JDK 21+ 实际位置设置，不要写死个人路径）：
 
-```powershell
-$env:JAVA_HOME='C:\Users\PegionFish\jdk\jdk-21.0.12.1+1'
-.\gradlew :anotherviewer-web:test --tests 'com.hippo.anotherviewer.web.service.SubscriptionBudgetServiceTest' --console=plain
-.\gradlew :anotherviewer-web:test --tests 'com.hippo.anotherviewer.web.integration.AutoHarvestFlowTest' --console=plain
+```bash
+export JAVA_HOME=/path/to/jdk-21
+./gradlew :anotherviewer-web:test --tests 'com.hippo.anotherviewer.web.service.SubscriptionBudgetServiceTest' --console=plain
+./gradlew :anotherviewer-web:test --tests 'com.hippo.anotherviewer.web.integration.AutoHarvestFlowTest' --console=plain
 ```
 
 判定看 `anotherviewer-web/build/test-results/test/TEST-*.xml` 的
