@@ -158,6 +158,9 @@ public final class SpiderQueen implements Runnable {
     private final ConcurrentHashMap<Integer, String> mPageErrorMap = new ConcurrentHashMap<>();
     // Store page download percent
     private final ConcurrentHashMap<Integer, Float> mPagePercentMap = new ConcurrentHashMap<>();
+    // 页面下载代际：每次强制刷新递增，在途的旧下载据此丢弃自己的结果，
+    // 避免"刷新"与正在进行的下载互相覆盖
+    private final ConcurrentHashMap<Integer, Integer> mPageEpoch = new ConcurrentHashMap<>();
     private final List<OnSpiderListener> mSpiderListeners = new ArrayList<>();
     private final int mWorkerMaxCount;
     private final int mPreloadNumber;
@@ -550,6 +553,19 @@ public final class SpiderQueen implements Runnable {
         }
     }
 
+    private int getPageEpoch(int index) {
+        Integer epoch = mPageEpoch.get(index);
+        return epoch == null ? 0 : epoch;
+    }
+
+    /**
+     * 该页是否已被新的强制请求接管。被接管后，旧下载不得再改页面状态，
+     * 也不得删除缓存条目，否则会覆盖或删掉新下载的结果。
+     */
+    private boolean isPageEpochChanged(int index, int epoch) {
+        return getPageEpoch(index) != epoch;
+    }
+
     private void tryToEnsureWorkers() {
         boolean startWorkers = false;
         synchronized (mRequestPageQueue) {
@@ -590,11 +606,18 @@ public final class SpiderQueen implements Runnable {
             return null;
         }
 
+        // 强制刷新：递增代际，正在进行的旧下载会据此丢弃自己的结果
+        if (force) {
+            mPageEpoch.put(index, getPageEpoch(index) + 1);
+        }
+
         // Get page state
         int state = getPageState(index);
 
         // Fix state for force
-        if ((force && (state == STATE_FINISHED || state == STATE_FAILED)) ||
+        // STATE_DOWNLOADING 也允许被刷新接管，否则卡在下载中的页面永远刷不动
+        if ((force && (state == STATE_DOWNLOADING || state == STATE_FINISHED
+                || state == STATE_FAILED)) ||
                 (ignoreError && state == STATE_FAILED)) {
             // Update state to none at once
             updatePageState(index, STATE_NONE);
@@ -1346,7 +1369,8 @@ public final class SpiderQueen implements Runnable {
         }
 
         // false for stop
-        private boolean downloadImage(long gid, int index, String pToken, String previousPToken, boolean force) {
+        private boolean downloadImage(long gid, int index, String pToken, String previousPToken,
+                boolean force, int epoch) {
             String skipHathKey = null;
             List<String> skipHathKeys = new ArrayList<>(5);
             String originImageUrl = null;
@@ -1357,6 +1381,11 @@ public final class SpiderQueen implements Runnable {
             boolean leakSkipHathKey = false;
 
             for (int i = 0; i < 5; i++) {
+                // 已被新的刷新请求接管，静默结束，不要把结果写到新下载头上
+                if (isPageEpochChanged(index, epoch)) {
+                    return true;
+                }
+
                 String imageUrl = null;
                 String localShowKey;
 
@@ -1556,7 +1585,9 @@ public final class SpiderQueen implements Runnable {
                         final byte[] data = new byte[1024 * 4];
                         long receivedSize = 0;
 
-                        while (!Thread.currentThread().isInterrupted()) {
+                        // 被刷新接管时立即收手，不再往缓存里写这一份数据
+                        while (!Thread.currentThread().isInterrupted()
+                                && !isPageEpochChanged(index, epoch)) {
                             int bytesRead = is.read(data);
                             if (bytesRead == -1) {
                                 response.close();
@@ -1657,6 +1688,11 @@ public final class SpiderQueen implements Runnable {
                         Log.d(TAG, "Download image succeed " + index);
                     }
 
+                    // 已被刷新接管：本次结果作废，状态与缓存都交给新的下载
+                    if (isPageEpochChanged(index, epoch)) {
+                        return true;
+                    }
+
                     // Download finished
                     updatePageState(index, STATE_FINISHED);
                     return true;
@@ -1671,6 +1707,11 @@ public final class SpiderQueen implements Runnable {
                         Log.d(TAG, "End download image " + index);
                     }
                 }
+            }
+
+            // 已被刷新接管：不要删除缓存，否则会删掉新下载刚写好的条目
+            if (isPageEpochChanged(index, epoch)) {
+                return true;
             }
 
             // Remove download failed image
@@ -1729,6 +1770,9 @@ public final class SpiderQueen implements Runnable {
                 // Set state downloading
                 updatePageState(index, STATE_DOWNLOADING);
             }
+
+            // 记录本次下载的代际：期间若收到刷新请求，本次结果会被丢弃
+            int epoch = getPageEpoch(index);
 
             // Check exist for not force request
             if (!force && mSpiderDen.contain(index)) {
@@ -1816,13 +1860,17 @@ public final class SpiderQueen implements Runnable {
             }
 
             if (SpiderInfo.TOKEN_FAILED.equals(pToken)) {
+                // 已被刷新接管：不要把新下载判成失败
+                if (isPageEpochChanged(index, epoch)) {
+                    return true;
+                }
                 // Get token failed
                 updatePageState(index, STATE_FAILED, GetText.getString(R.string.error_get_ptoken_error));
                 return true;
             }
 
             // Get image url
-            return downloadImage(mGid, index, pToken, previousPToken, force);
+            return downloadImage(mGid, index, pToken, previousPToken, force, epoch);
         }
 
         private void cancelTimeCount() {
