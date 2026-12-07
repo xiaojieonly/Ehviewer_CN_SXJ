@@ -126,9 +126,11 @@
         </PrefCard>
       </section>
 
-      <!-- ═══ 手机端拉黑（只读，可折叠 + 分类分页） ═══════════════════ -->
+      <!-- ═══ 拉黑列表（只读，可折叠 + 分类分页） ═══════════════════════
+           标题不叫「手机端拉黑」：WebUI 右键拉黑写的也是同一张 filter 表，
+           两边共用一份数据，按来源命名只会误导。 -->
       <section>
-        <SectionHeader title="手机端拉黑">
+        <SectionHeader title="拉黑列表">
           <template #trailing>
             <span class="sub-rules__status" role="status">{{ blocks.length }} 条生效</span>
             <button
@@ -144,16 +146,17 @@
         <!-- 默认折叠：376 条 chips 铺开会把整页顶走，真正要用的规则列表反而看不见。 -->
         <PrefCard v-if="blocksOpen">
           <p class="sub-rules__desc">
-            在 Android 端「Block the uploader / Block the tag」拉黑的条目，经同步上传到这里。
-            订阅刷新会先按它们硬性排除——规则再符合也不会自动下载。增删请回到手机端操作。
+            手机端「Block the uploader / Block the tag」与 WebUI 右键拉黑都会写进这一份清单，
+            两端共用。订阅刷新会先按它们硬性排除——规则再符合也不会自动下载。
           </p>
 
           <div v-if="blocks.length === 0" class="block-empty">
-            手机端还没有拉黑任何标题、上传者或标签
+            还没有拉黑任何标题、上传者或标签
           </div>
 
           <template v-else>
-            <!-- 分页签：上传者 / 标签 / 其他。每类数量直接可见，不必滚到底。 -->
+            <!-- 分页签：上传者 / 标签 / 标题各成一类。混在一个墙里根本没法读——
+                 截图里的问题就是 tag 和上传者混排。 -->
             <div class="block-tabs" role="tablist">
               <button
                 v-for="tab in blockTabs"
@@ -163,18 +166,74 @@
                 class="block-tabs__tab"
                 :class="{ 'block-tabs__tab--active': blockTab === tab.type }"
                 :aria-selected="blockTab === tab.type"
-                @click="blockTab = tab.type"
+                @click="selectBlockTab(tab.type)"
               >
                 {{ tab.label }}
                 <span class="block-tabs__count">{{ tab.count }}</span>
               </button>
             </div>
 
-            <div v-if="visibleBlocks.length === 0" class="block-empty">这一类没有条目</div>
-            <div v-else class="block-group__chips">
-              <span v-for="item in visibleBlocks" :key="item.id" class="block-group__chip">
-                {{ item.text }}
-              </span>
+            <!-- 二级筛选：标签类按命名空间（female:/male:/artist:…）再分一层。
+                 118 条标签混在一起仍然读不了，冒号前那段才是用户的分组心智。 -->
+            <div v-if="blockTab === 2 && blockNamespaces.length > 1" class="block-ns">
+              <button
+                type="button"
+                class="block-ns__chip"
+                :class="{ 'block-ns__chip--active': blockNamespace === '' }"
+                @click="selectNamespace('')"
+              >
+                全部
+              </button>
+              <button
+                v-for="ns in blockNamespaces"
+                :key="ns.name"
+                type="button"
+                class="block-ns__chip"
+                :class="{ 'block-ns__chip--active': blockNamespace === ns.name }"
+                @click="selectNamespace(ns.name)"
+              >
+                {{ ns.label }}
+                <span class="block-ns__count">{{ ns.count }}</span>
+              </button>
+            </div>
+
+            <!-- 搜索：258 个上传者靠肉眼找不现实。 -->
+            <div class="block-search">
+              <AppIcon name="magnify-dark" size="16px" />
+              <input
+                v-model="blockQuery"
+                class="block-search__input"
+                type="search"
+                :placeholder="`在 ${blockTabs.find((t) => t.type === blockTab)?.label ?? ''} 中搜索…`"
+                aria-label="搜索拉黑条目"
+              />
+              <button
+                v-if="blockQuery"
+                type="button"
+                class="block-search__clear"
+                aria-label="清除搜索"
+                @click="blockQuery = ''"
+              >
+                <AppIcon name="close-dark" size="14px" />
+              </button>
+            </div>
+
+            <!-- 结果计数：让人知道当前筛出了多少、总共有多少。 -->
+            <p v-if="visibleBlocks.length > 0" class="block-count" role="status">
+              显示 {{ visibleBlocks.length }} / {{ blockTabs.find((t) => t.type === blockTab)?.count ?? 0 }} 条
+            </p>
+
+            <div v-if="visibleBlocks.length === 0" class="block-empty">
+              {{ blockQuery || blockNamespace ? '没有匹配的条目' : '这一类没有条目' }}
+            </div>
+            <!-- 高度上限 + 内部滚动：展开时不再把整页顶走（258 条铺满屏幕的根因）。
+                 内层留 padding-bottom，避免最后一行被贴边切断。 -->
+            <div v-else class="block-scroll" tabindex="0">
+              <div class="block-group__chips">
+                <span v-for="item in visibleBlocks" :key="item.id" class="block-group__chip">
+                  {{ item.text }}
+                </span>
+              </div>
             </div>
           </template>
         </PrefCard>
@@ -185,30 +244,6 @@
         <PrefCard>
           <div class="sub-rules__actions">
             <button type="button" class="btn-primary" @click="openCreate">添加规则</button>
-          </div>
-        </PrefCard>
-      </section>
-
-      <!-- ═══ EH 订阅标签（原独立页，并入本页） ═══════════════════════
-           两者是同一件事的两半：watched tags 决定拉取范围，规则决定其中哪些要下。
-           默认折叠，避免把规则列表挤走。 -->
-      <section>
-        <SectionHeader title="EH 订阅标签">
-          <template #trailing>
-            <span class="sub-rules__status" role="status">{{ watchedTags.length }} 个</span>
-            <RouterLink class="sub-rules__link" to="/settings/server/watched">单独打开</RouterLink>
-          </template>
-        </SectionHeader>
-        <PrefCard>
-          <p class="sub-rules__desc">
-            这些是你在 EH 账号上订阅的标签（与 Android 端共用同一账号）。规则在此基础上
-            再做筛选；「广进模式」的规则直接吃这一份全量列表。
-          </p>
-          <p v-if="watchedTags.length === 0" class="sub-rules__empty">还没有订阅任何标签</p>
-          <div v-else class="block-group__chips">
-            <span v-for="tag in watchedTags" :key="tag.name" class="block-group__chip">
-              {{ tag.name }}
-            </span>
           </div>
         </PrefCard>
       </section>
@@ -434,12 +469,10 @@ import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } 
 import {
   subscriptionRulesApi,
   feedbackStatsApi,
-  watchedApi,
   RULE_KIND_LABELS,
   type RuleFeedbackStatsDto,
   type SubscriptionRuleKind,
   type SubscriptionRuleRow,
-  type WatchedTagDto,
 } from '@/api/subscriptionRules'
 import { subscribeJob } from '@/composables/useWebSocket'
 import type { JobWsEnvelope } from '@/composables/useWebSocket'
@@ -606,6 +639,55 @@ const blocksOpen = ref(false)
 /** 当前查看的拉黑分类（0=标题 1=上传者 2=标签 3=命名空间）。 */
 const blockTab = ref(1)
 
+/** 拉黑条目内的搜索词（258 个上传者靠肉眼找不现实）。 */
+const blockQuery = ref('')
+
+/**
+ * 标签类的二级筛选：命名空间（冒号前那段）。
+ *
+ * EH 的标签是 `namespace:name` 结构（female:/male:/artist:/parody:…），
+ * 118 条平铺仍然读不了——用户找的是「我拉黑了哪些 female 标签」，
+ * 而不是在一堆混排里逐条扫。
+ */
+const blockNamespace = ref('')
+
+/** 命名空间展示名（EH 的常见命名空间；未知的原样显示）。 */
+const NAMESPACE_LABELS: Record<string, string> = {
+  female: 'female 女性',
+  male: 'male 男性',
+  mixed: 'mixed 混合',
+  other: 'other 其他',
+  artist: 'artist 画师',
+  group: 'group 社团',
+  parody: 'parody 原作',
+  character: 'character 角色',
+  language: 'language 语言',
+  reclass: 'reclass 重分类',
+  cosplayer: 'cosplayer 男装',
+  location: 'location 场景',
+}
+
+/** 当前分类下的命名空间及数量（按数量降序）。 */
+const blockNamespaces = computed(() => {
+  if (blockTab.value !== 2) return []
+  const counts = new Map<string, number>()
+  for (const b of blocks.value) {
+    if (b.type !== 2) continue
+    const idx = b.text.indexOf(':')
+    const ns = idx > 0 ? b.text.slice(0, idx).toLowerCase() : ''
+    if (!ns) continue
+    counts.set(ns, (counts.get(ns) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, count]) => ({ name, count, label: NAMESPACE_LABELS[name] ?? name }))
+})
+
+/** 切命名空间时保留搜索词（同一类内细化，用户通常还要继续找）。 */
+function selectNamespace(ns: string): void {
+  blockNamespace.value = ns
+}
+
 const BLOCK_TYPE_LABELS: Record<number, string> = {
   0: '标题',
   1: '上传者',
@@ -624,8 +706,27 @@ const blockTabs = computed(() =>
     .filter((t) => t.count > 0),
 )
 
-/** 当前分页签下的条目。 */
-const visibleBlocks = computed(() => blocks.value.filter((b) => b.type === blockTab.value))
+/** 当前分页签下的条目（含命名空间二级筛选 + 搜索过滤，均大小写不敏感）。 */
+const visibleBlocks = computed(() => {
+  const q = blockQuery.value.trim().toLowerCase()
+  const ns = blockTab.value === 2 ? blockNamespace.value.toLowerCase() : ''
+  return blocks.value.filter((b) => {
+    if (b.type !== blockTab.value) return false
+    if (ns) {
+      const idx = b.text.indexOf(':')
+      const own = idx > 0 ? b.text.slice(0, idx).toLowerCase() : ''
+      if (own !== ns) return false
+    }
+    return !q || b.text.toLowerCase().includes(q)
+  })
+})
+
+/** 切换分类时清空二级筛选与搜索：它们按类无意义，留着会让人以为该类变空了。 */
+function selectBlockTab(type: number): void {
+  blockTab.value = type
+  blockQuery.value = ''
+  blockNamespace.value = ''
+}
 
 function conversionOf(ruleId: number): number | null {
   const stat = feedback.value.get(ruleId)
@@ -699,27 +800,10 @@ async function loadBlocks(): Promise<void> {
   blocks.value = await subscriptionApi.blocks()
 }
 
-/**
- * EH 订阅标签（原独立页，现在内嵌在这里）。
- *
- * 拉取失败静默降级为空列表：这只影响展示，不该挡住规则管理。
- */
-const watchedTags = ref<WatchedTagDto[]>([])
-
-async function loadWatchedTags(): Promise<void> {
-  try {
-    watchedTags.value = await watchedApi.list()
-  } catch (error) {
-    console.error('[ServerSubscriptionSettings] failed to load watched tags', error)
-    watchedTags.value = []
-  }
-}
-
 onMounted(() => {
   void loadRules()
   void loadFeedback()
   void loadBlocks()
-  void loadWatchedTags()
 })
 
 onBeforeUnmount(() => {
@@ -1276,6 +1360,106 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 6px;
   margin: 10px 0;
+}
+
+/* 拉黑条目搜索框：与列表同宽，输入即过滤。 */
+.block-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 8px;
+  background: var(--color-surface);
+}
+
+.block-search__input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-color-primary);
+  font-size: var(--text-super-small, 12px);
+  outline: none;
+}
+
+.block-search__clear {
+  display: inline-flex;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-color-secondary);
+  cursor: pointer;
+}
+
+/* 高度上限 + 内部滚动：258 条 chips 铺满桌面会把整页顶走。
+   做成明确的滚动面板（描边 + 圆角 + 内边距），避免看起来像内容被裁掉。 */
+.block-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 8px;
+  background: var(--color-bg);
+  /* 底部渐变提示还有内容；不遮挡最后一行（用 padding 撑出空间）。 */
+  scrollbar-width: thin;
+  outline: none;
+}
+
+.block-scroll > .block-group__chips {
+  padding-bottom: 4px;
+}
+
+.block-scroll:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* 标签的命名空间二级筛选：比主分页签轻一档，视觉上从属。 */
+.block-ns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--divider-color);
+}
+
+.block-ns__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--text-color-secondary);
+  font-size: var(--text-super-small, 12px);
+  cursor: pointer;
+}
+
+.block-ns__chip:hover {
+  border-color: var(--divider-color);
+}
+
+.block-ns__chip--active {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  font-weight: 500;
+}
+
+.block-ns__count {
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 结果计数：当前筛出多少 / 该类共多少。 */
+.block-count {
+  margin: 0 0 8px;
+  font-size: var(--text-super-small, 12px);
+  color: var(--text-color-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .block-tabs__tab {
