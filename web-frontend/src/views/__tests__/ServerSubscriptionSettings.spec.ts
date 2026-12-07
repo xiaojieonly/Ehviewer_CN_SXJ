@@ -25,8 +25,6 @@ vi.mock('@/api/subscriptionRules', async () => {
     ...actual,
     subscriptionRulesApi: { list: vi.fn() },
     feedbackStatsApi: { stats: vi.fn() },
-    // EH 订阅标签已并入本页（原独立页），挂载时会拉一次；不 mock 会打真实网络。
-    watchedApi: { list: vi.fn(async () => []) },
   }
 })
 
@@ -288,12 +286,18 @@ describe('ServerSubscriptionSettings 列表摘要', () => {
   })
 })
 
-describe('ServerSubscriptionSettings 手机端拉黑', () => {
+describe('ServerSubscriptionSettings 拉黑列表', () => {
   it('默认折叠，避免 376 条 chips 把规则列表顶出屏幕', async () => {
     const w = await mountView([], [{ id: 1, type: 1, text: 'bad-artist', enabled: true }])
     // 收起时不渲染任何 chips——这正是用户抱怨的场景。
     expect(w.find('.block-tabs').exists()).toBe(false)
     expect(w.text()).toContain('展开')
+  })
+
+  it('标题是「拉黑列表」而不是「手机端拉黑」（WebUI 也写同一张表）', async () => {
+    const w = await mountView([], [{ id: 1, type: 1, text: 'bad-artist', enabled: true }])
+    expect(w.text()).toContain('拉黑列表')
+    expect(w.text()).not.toContain('手机端拉黑')
   })
 
   it('展开后按分类分页签展示，每个签带数量', async () => {
@@ -326,6 +330,127 @@ describe('ServerSubscriptionSettings 手机端拉黑', () => {
 
     expect(w.find('.block-group__chips').text()).toContain('female:yuri')
     expect(w.find('.block-group__chips').text()).not.toContain('bad-artist')
+  })
+
+  it('caps the expanded list height so 258 chips cannot push the page apart', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 1, text: 'bad-artist', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+
+    // 高度上限 + 内部滚动是这次排版崩掉的修复点；容器存在即证明走的是滚动布局。
+    const scroll = w.find('.block-scroll')
+    expect(scroll.exists()).toBe(true)
+    expect(scroll.find('.block-group__chips').exists()).toBe(true)
+  })
+
+  it('filters the current category by the search box', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 1, text: 'alpha-artist', enabled: true },
+      { id: 2, type: 1, text: 'beta-artist', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+
+    await w.find('.block-search__input').setValue('beta')
+    const chips = w.findAll('.block-group__chip').map((c) => c.text())
+    expect(chips).toEqual(['beta-artist'])
+  })
+
+  it('search is case-insensitive and reports an empty result', async () => {
+    const w = await mountView([], [{ id: 1, type: 1, text: 'BadArtist', enabled: true }])
+    await w.find('.block-collapse').trigger('click')
+
+    await w.find('.block-search__input').setValue('badartist')
+    expect(w.findAll('.block-group__chip')).toHaveLength(1)
+
+    await w.find('.block-search__input').setValue('zzz')
+    expect(w.find('.block-empty').text()).toContain('没有匹配')
+  })
+
+  it('clears the search when switching category', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 1, text: 'alpha', enabled: true },
+      { id: 2, type: 2, text: 'female:yuri', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+    await w.find('.block-search__input').setValue('alpha')
+
+    const tagTab = w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))
+    await tagTab!.trigger('click')
+
+    // 搜索词不该带过去——否则切到标签页会显示「没有匹配」而不是该类的条目。
+    expect((w.find('.block-search__input').element as HTMLInputElement).value).toBe('')
+    expect(w.findAll('.block-group__chip').map((c) => c.text())).toEqual(['female:yuri'])
+  })
+
+  /* --------- 标签的命名空间二级筛选（female:/artist:/parody:…） --------- */
+
+  it('splits the tag tab by namespace with per-namespace counts', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 2, text: 'female:yuri', enabled: true },
+      { id: 2, type: 2, text: 'female:scat', enabled: true },
+      { id: 3, type: 2, text: 'artist:someone', enabled: true },
+      { id: 4, type: 2, text: 'parody:dragon ball', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+    await w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))!.trigger('click')
+
+    // 命名空间按数量降序：female(2) 在最前，「全部」永远第一个。
+    const ns = w.findAll('.block-ns__chip').map((c) => c.text())
+    expect(ns[0]).toContain('全部')
+    expect(ns.some((t) => t.includes('female') && t.includes('2'))).toBe(true)
+    expect(ns.some((t) => t.includes('artist'))).toBe(true)
+    expect(ns.some((t) => t.includes('parody'))).toBe(true)
+  })
+
+  it('filtering by a namespace shows only that namespace', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 2, text: 'female:yuri', enabled: true },
+      { id: 2, type: 2, text: 'artist:someone', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+    await w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))!.trigger('click')
+
+    const artist = w.findAll('.block-ns__chip').find((c) => c.text().includes('artist'))
+    await artist!.trigger('click')
+
+    expect(w.findAll('.block-group__chip').map((c) => c.text())).toEqual(['artist:someone'])
+  })
+
+  it('does not offer a namespace filter on the uploader tab', async () => {
+    const w = await mountView([], [{ id: 1, type: 1, text: 'bad-artist', enabled: true }])
+    await w.find('.block-collapse').trigger('click')
+    // 默认就在上传者页，且上传者没有命名空间概念。
+    expect(w.find('.block-ns').exists()).toBe(false)
+  })
+
+  it('combines namespace and search', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 2, text: 'female:yuri', enabled: true },
+      { id: 2, type: 2, text: 'female:scat', enabled: true },
+      { id: 3, type: 2, text: 'artist:yuri', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+    await w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))!.trigger('click')
+
+    const female = w.findAll('.block-ns__chip').find((c) => c.text().includes('female'))
+    await female!.trigger('click')
+    await w.find('.block-search__input').setValue('yuri')
+
+    expect(w.findAll('.block-group__chip').map((c) => c.text())).toEqual(['female:yuri'])
+  })
+
+  it('reports how many entries are shown out of the category total', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 2, text: 'female:yuri', enabled: true },
+      { id: 2, type: 2, text: 'artist:someone', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+    await w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))!.trigger('click')
+
+    expect(w.find('.block-count').text()).toContain('2')
+    await w.find('.block-search__input').setValue('yuri')
+    expect(w.find('.block-count').text()).toContain('1')
   })
 
   it('没有拉黑项时给出空态', async () => {
