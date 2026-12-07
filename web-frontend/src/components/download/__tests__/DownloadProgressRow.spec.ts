@@ -78,7 +78,8 @@ describe('DownloadProgressRow (P-F2 ③)', () => {
 
   it('pins the downloading-row structure: classes, aria, stats, progress fill, actions', () => {
     setActivePinia(createPinia())
-    wrapper = mountRow(makeItem({ state: 2, done: 5, total: 10 }), { 9001: 3.5 }, {
+    // speeds = 服务端字节速率（bytes/s），不显示 ETA。
+    wrapper = mountRow(makeItem({ state: 2, done: 5, total: 10 }), { 9001: 1_468_006 }, {
       selectMode: true,
       selected: true,
     })
@@ -92,9 +93,9 @@ describe('DownloadProgressRow (P-F2 ③)', () => {
     // 多选勾选圈点亮。
     expect(wrapper.find('.app-list-row__check--on').exists()).toBe(true)
 
-    // stats：percent + 速率/ETA（3.5 pages/s，余 5 页 → ETA 1s）。
+    // stats：percent + 速率（1468006 B/s ≈ 1.4 MB/s）；不显示 ETA。
     expect(wrapper.find('.download-item__percent').text()).toBe('50%')
-    expect(wrapper.find('.download-item__speed').text()).toBe('3.5 pages/s · ETA 1s')
+    expect(wrapper.find('.download-item__speed').text()).toBe('1.4 MB/s')
     expect(wrapper.find('.download-item__pages').text()).toBe('5/10 pages')
 
     // 进度条：determinate，aria + fill 宽度。
@@ -198,7 +199,7 @@ describe('DownloadProgressRow (P-F2 ③)', () => {
   it('re-renders only the row whose fields changed (渲染隔离 spy)', async () => {
     setActivePinia(createPinia())
     // 两行共享同一 speeds record（视图里 liveSpeeds 的 ref 内层对象）。
-    const speeds = reactive<Record<number, number>>({ 9001: 2, 9002: 2 })
+    const speeds = reactive<Record<number, number>>({ 9001: 2048, 9002: 2048 })
     const itemA = reactive(makeItem({ id: 1, gid: 9001, state: 2, done: 1 }))
     const itemB = reactive(makeItem({ id: 2, gid: 9002, state: 2, done: 1 }))
     const rowA = mountRow(itemA, speeds)
@@ -212,7 +213,7 @@ describe('DownloadProgressRow (P-F2 ③)', () => {
 
     // 进度帧只动 A：done 字段 + speeds[9001]。
     itemA.done = 5
-    speeds[9001] = 4
+    speeds[9001] = 4096
     await nextTick()
 
     expect(unitRendersA()).toBe(1)
@@ -220,8 +221,8 @@ describe('DownloadProgressRow (P-F2 ③)', () => {
     expect(selfRendersA()).toBe(0)
     expect(selfRendersB()).toBe(0)
     expect(rowA.find('.download-item__pages').text()).toBe('5/10 pages')
-    // 速率 <10 → 保留一位小数（statsTextOf 原格式）。
-    expect(rowA.find('.download-item__speed').text()).toBe('4.0 pages/s · ETA 1s')
+    // 4096 B/s = 4.0 KB/s。
+    expect(rowA.find('.download-item__speed').text()).toBe('4.0 KB/s')
     expect(rowB.find('.download-item__pages').text()).toBe('1/10 pages')
 
     rowA.unmount()

@@ -152,6 +152,7 @@ import type { DownloadItem } from '@/api/download'
 import { usePreferencesStore } from '@/stores/preferences'
 import { privacyMaskEnabled } from '@/utils/privacyMask'
 import { displayTitle as displayTitleOf, otherTitle } from '@/utils/displayTitle'
+import { formatByteRate } from '@/utils/formatByteRate'
 import { CATEGORY_BY_BIT, type GalleryCategory } from '@/types/components'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import CategoryChip from '@/components/atoms/CategoryChip.vue'
@@ -169,9 +170,10 @@ const props = withDefaults(
     /** 行数据（usePagedList items 的深响应元素；进度字段被 WS 帧批量改写）。 */
     item: DownloadItem
     /**
-     * gid → 实时速率（pages/s）的共享 record。传整表而非单值 prop：速率
-     * 键的写放只在表内发生（引用不变），父级不跟踪键 → 只有读取自己 gid
-     * 键的本行重渲染（传 `speed` 单值会让父级每帧重绘整个窗口）。
+     * gid → 实时传输速率（**bytes/second**，服务端 `DownloadProgress.speed`
+     * 按契约下发）。传整表而非单值 prop：速率键的写放只在表内发生（引用
+     * 不变），父级不跟踪键 → 只有读取自己 gid 键的本行重渲染（传 `speed`
+     * 单值会让父级每帧重绘整个窗口）。
      */
     speeds: Record<number, number>
     /** 多选模式（Android choice mode）。 */
@@ -339,29 +341,16 @@ function canCancel(target: DownloadItem): boolean {
   return target.state === STATE_WAIT || isDownloading(target)
 }
 
-/** Seconds remaining at the current rate (0 = not computable). */
-function etaSecondsOf(target: DownloadItem, speed: number): number {
-  if (speed <= 0 || target.total <= 0) return 0
-  return Math.max(0, target.total - target.done) / speed
-}
-
-function formatEta(seconds: number): string {
-  const s = Math.round(seconds)
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  if (h > 0) return `${h}h ${m}m`
-  const sec = s % 60
-  if (m > 0) return `${m}m ${sec}s`
-  return `${sec}s`
-}
-
-/** Right-hand stats text: rate + ETA while downloading. */
+/**
+ * Right-hand stats text: throughput in bytes/s while downloading.
+ *
+ * The rate comes from the server (contract: bytes/second). No ETA: the
+ * remaining work is a page count, and the only available page-based rate is
+ * too jittery to promise a wall-clock estimate.
+ */
 function statsTextOf(target: DownloadItem, speed: number): string {
   if (!isDownloading(target)) return ''
-  if (speed <= 0) return 'Fetching…'
-  const rate = speed >= 10 ? speed.toFixed(0) : speed.toFixed(1)
-  const eta = etaSecondsOf(target, speed) > 0 ? ` · ETA ${formatEta(etaSecondsOf(target, speed))}` : ''
-  return `${rate} pages/s${eta}`
+  return formatByteRate(speed) || 'Fetching…'
 }
 </script>
 
