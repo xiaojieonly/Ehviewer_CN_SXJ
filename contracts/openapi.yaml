@@ -3955,6 +3955,101 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorEnvelope'
 
+  # Blocked-uploader cleanup (BlockedUploaderCleanupService): "you blocked this
+  # uploader — should the copies already on disk go too?". Two endpoints by
+  # design: the preview is read-only, and disposal happens only after the user
+  # confirms, i.e. when the client calls apply.
+  /api/v1/subscription/blocks/pending-cleanup:
+    get:
+      tags: [Subscription]
+      operationId: listBlockedPendingCleanup
+      summary: Download rows left behind by blocked uploaders, grouped by uploader
+      description: |
+        Read-only. Cross-references the active uploader blocks with the
+        non-deleted download rows and groups the hits by uploader, so the UI can
+        ask "these works of the uploader you just blocked are still on disk —
+        clean them up?".
+
+        Only **uploader-type blocks** (`filter.type = 1`, enabled, not
+        tombstoned) take part: a tag or title block cannot be attributed back to
+        a `download_info` row, so rows that merely match a tag/title block never
+        appear here. Uploader matching is exact and case-insensitive — the same
+        rule as `SiteFilter.filterUploader` on the Android side — so the list
+        agrees with what the block actually stops. Rows with a blank uploader
+        never match.
+
+        Only uploaders that actually have matching downloads are returned
+        (an uploader with zero hits is omitted, not returned as an empty group).
+        The list is computed on demand from current state, which is why a block
+        added on the phone (via sync) shows up here without any event plumbing.
+
+        Truncation: `downloads` may hold at most 50 entries per uploader and the
+        group list at most 200 uploaders, both purely as a response-size guard.
+        `total` / `downloading` / `finished` always count the FULL set — clients
+        MUST display `total`, never `downloads.length`.
+
+        Nothing is cancelled or deleted by this call; disposal needs an explicit
+        POST to /pending-cleanup/apply.
+      responses:
+        '200':
+          description: Groups of matching download rows (possibly empty)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlockedCleanupResponse'
+        '401':
+          description: Invalid or missing API token
+
+  /api/v1/subscription/blocks/pending-cleanup/apply:
+    post:
+      tags: [Subscription]
+      operationId: applyBlockedPendingCleanup
+      summary: Dispose of the downloads left behind by blocked uploaders (explicit user confirmation)
+      description: |
+        Disposes of the rows listed by GET /subscription/blocks/pending-cleanup,
+        decided per download state:
+
+        - state 1/2 (waiting / downloading) → cancelled; the files already on
+          disk stay where they are.
+        - state 3/4 (finished / failed) → tombstoned and moved to the trash,
+          recoverable for 7 days (ADR-0006 D4/D5).
+        - state 0 (idle / paused) → left untouched: it occupies no bandwidth and
+          the user never expressed "give up", so silently deleting it would
+          overstep.
+
+        Cleanup is never automatic: blocking an uploader only stops future
+        downloads, and the server never disposes of anything at block time. The
+        client calls this endpoint only after the user confirmed the preview.
+
+        Authorization is re-derived from the current block set, not from the
+        preview: `uploaders` is intersected with the uploaders that are blocked
+        right now, and matching is exact/case-insensitive like the preview. The
+        disposal itself reuses the ordinary download cancel/delete paths, so
+        trash hand-off and tombstone propagation behave exactly as they do for a
+        manual cancel/delete. Per-row failures are logged and skipped, so a
+        partial success still answers 200 with the counts that were achieved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlockedCleanupApplyRequest'
+      responses:
+        '200':
+          description: Disposal counts (0/0/0 when nothing matched)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlockedCleanupResultDto'
+        '400':
+          description: 'More than 200 uploaders in the list (code=VALIDATION_ERROR)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: Invalid or missing API token
+
   # ============================================================
   # Triage (LLM judgement inbox — plan §3/§5)
   # ============================================================
@@ -7595,6 +7690,108 @@ components:
           maxLength: 128
           minLength: 1
           description: Name of the tag to remove; unknown names are a no-op
+
+    BlockedCleanupResponse:
+      type: object
+      required: [success, data]
+      description: >
+        Blocked-uploader cleanup preview (GET
+        /subscription/blocks/pending-cleanup). `data` holds only uploaders that
+        actually have matching download rows, and is truncated to at most 200
+        groups (response-size guard).
+      properties:
+        success:
+          type: boolean
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BlockedUploaderGroupDto'
+
+    BlockedUploaderGroupDto:
+      type: object
+      required: [uploader, total, downloading, finished, downloads]
+      description: >
+        One blocked uploader and the download rows it owns. `downloads` is
+        truncated to at most 50 entries; the counts are always full-set, so a
+        client MUST render `total`, never `downloads.length`.
+      properties:
+        uploader:
+          type: string
+          description: The blocked uploader string as stored in the active filter
+        total:
+          type: integer
+          description: >
+            FULL number of matching download rows, NOT the length of `downloads`
+        downloading:
+          type: integer
+          description: Rows with state 1 (waiting) or 2 (downloading) — would be cancelled
+        finished:
+          type: integer
+          description: Rows with state 3 (finished) or 4 (failed) — would be deleted to the trash
+        downloads:
+          type: array
+          description: Detail rows, truncated to at most 50 entries per uploader
+          items:
+            $ref: '#/components/schemas/BlockedDownloadRefDto'
+
+    BlockedDownloadRefDto:
+      type: object
+      required: [id, gid, title, state]
+      description: One download row referenced by the cleanup preview (display fields only).
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: download_info row id
+        gid:
+          type: integer
+          format: int64
+        title:
+          type: string
+          nullable: true
+        state:
+          type: integer
+          enum: [0, 1, 2, 3, 4]
+          description: >
+            0 = idle/paused (untouched by cleanup), 1 = waiting, 2 = downloading
+            (both cancelled, files stay on disk), 3 = finished, 4 = failed (both
+            tombstoned and moved to the trash, recoverable 7 days).
+
+    BlockedCleanupApplyRequest:
+      type: object
+      description: >
+        Apply body (POST /subscription/blocks/pending-cleanup/apply). The body
+        itself is mandatory (`{}` is accepted); an absent/null `uploaders` runs
+        the cleanup over every currently matched uploader.
+      properties:
+        uploaders:
+          type: array
+          nullable: true
+          maxItems: 200
+          description: >
+            Uploaders to dispose of — null/empty = apply to ALL matched
+            uploaders; at most 200 entries (400 VALIDATION_ERROR beyond that).
+            Entries are intersected with the uploaders blocked right now, and
+            matching is exact and case-insensitive (same rule as the preview).
+          items:
+            type: string
+
+    BlockedCleanupResultDto:
+      type: object
+      required: [cancelled, deleted, uploaders]
+      description: >
+        Disposal counts of one apply call. Per-row failures are logged and
+        skipped, so these are the counts that were actually achieved.
+      properties:
+        cancelled:
+          type: integer
+          description: state 1/2 rows cancelled (files kept on disk)
+        deleted:
+          type: integer
+          description: state 3/4 rows tombstoned and moved to the trash
+        uploaders:
+          type: integer
+          description: Number of blocked uploaders the run covered
 
     # ----------------------------------------------------------
     # Integrity

@@ -7,6 +7,7 @@ import { downloadApi } from '@/api/download'
 import type { DownloadItem } from '@/api/download'
 import { DOWNLOAD_UI_KEY } from '@/utils/downloadListSettings'
 import { filterSlotsApi } from '@/api/filterSlots'
+import { subscriptionApi } from '@/api/subscription'
 import { preferencesApi, type Preferences } from '@/api/preferences'
 import { setPrivacyMaskEnabled } from '@/utils/privacyMask'
 
@@ -37,6 +38,17 @@ vi.mock('@/api/download', () => ({
 
 vi.mock('@/api/filterSlots', () => ({
   filterSlotsApi: { get: vi.fn(), put: vi.fn() },
+}))
+
+/**
+ * 拉黑清理清单：下载页挂载时会静默拉一次（横幅数据）。默认空清单 = 横幅不出现，
+ * 具体用例用 mockResolvedValue 注入分组。
+ */
+vi.mock('@/api/subscription', () => ({
+  subscriptionApi: {
+    pendingCleanup: vi.fn(async () => []),
+    applyCleanup: vi.fn(async () => ({ cancelled: 0, deleted: 0, uploaders: 0 })),
+  },
 }))
 
 /**
@@ -212,6 +224,13 @@ describe('DownloadView (虚拟滚动 + 分页加载, plan-2026-08-06 A5/A7 + 202
     wrapper?.unmount()
     vi.clearAllMocks()
     vi.unstubAllGlobals()
+    // clearAllMocks 不清实现：恢复默认清单，避免横幅用例的注入泄漏到后续用例。
+    vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([])
+    vi.mocked(subscriptionApi.applyCleanup).mockResolvedValue({
+      cancelled: 0,
+      deleted: 0,
+      uploaders: 0,
+    })
   })
 
   /** Mount the view and settle every microtask + reactive flush (virtualizer
@@ -293,6 +312,56 @@ describe('DownloadView (虚拟滚动 + 分页加载, plan-2026-08-06 A5/A7 + 202
     await mountView()
     expect(wrapper.find('[data-testid="content-state-empty"]').exists()).toBe(true)
   })
+
+  /* --------------- 拉黑上传者后的清理横幅 --------------- */
+
+  it('hides the cleanup banner when no blocked uploader has downloads', async () => {
+    vi.mocked(downloadApi.list).mockResolvedValue({ downloads: [], labels: [], total: 0 })
+    await mountView()
+    await flushPromises()
+    expect(wrapper.find('.cleanup-banner').exists()).toBe(false)
+  })
+
+  it('shows the banner with the full total, not the truncated detail count', async () => {
+    vi.mocked(downloadApi.list).mockResolvedValue({ downloads: [], labels: [], total: 0 })
+    vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([
+      {
+        uploader: 'bad-artist',
+        total: 128,
+        downloading: 0,
+        finished: 128,
+        // 服务端把明细截断，横幅仍须显示 128（取 total 而非 downloads.length）。
+        downloads: [
+          { id: 1, gid: 1, title: 'A', state: 3 },
+          { id: 2, gid: 2, title: 'B', state: 3 },
+        ],
+      },
+    ])
+    await mountView()
+    await flushPromises()
+
+    const banner = wrapper.find('.cleanup-banner')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('128')
+  })
+
+  it('navigates to the cleanup page instead of acting inline', async () => {
+    vi.mocked(downloadApi.list).mockResolvedValue({ downloads: [], labels: [], total: 0 })
+    vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([
+      { uploader: 'bad-artist', total: 2, downloading: 1, finished: 1, downloads: [] },
+    ])
+    await mountView()
+    await flushPromises()
+
+    await wrapper.find('.cleanup-banner__action').trigger('click')
+    await flushPromises()
+
+    // 横幅只负责带路：处置必须在能看到具体条目的页面上完成。
+    expect(pushMock).toHaveBeenCalledWith('/blocked-cleanup')
+    // 不在下载页直接处置任何东西。
+    expect(subscriptionApi.applyCleanup).not.toHaveBeenCalled()
+  })
+
   /* ---------------- multi-select (Android choice mode) ---------------- */
 
   it('enters multi-select mode on right-click and toggles the row', async () => {

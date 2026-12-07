@@ -178,6 +178,17 @@
       </div>
     </div>
 
+    <!-- 拉黑上传者后：名下已下载作品仍在磁盘（手机端拉黑也走这里提示）。
+         点击进入独立页面逐条确认——不在这里直接处置。 -->
+    <div v-if="cleanupTotal > 0" class="cleanup-banner" role="status">
+      <span class="cleanup-banner__text">
+        有 {{ cleanupTotal }} 个新增下载属于你拉黑的上传者
+      </span>
+      <button type="button" class="cleanup-banner__action" @click="openCleanupPage">
+        查看
+      </button>
+    </div>
+
     <ContentLayout
       ref="contentRef"
       class="download-view__content"
@@ -420,6 +431,7 @@ import ContentLayout from '@/components/layout/ContentLayout.vue'
 import FabLayout from '@/components/atoms/FabLayout.vue'
 import AppIcon from '@/components/atoms/AppIcon.vue'
 import DownloadProgressRow from '@/components/download/DownloadProgressRow.vue'
+import { subscriptionApi, type BlockedUploaderGroup } from '@/api/subscription'
 
 /** View states matching ContentLayout's internal ViewTransition. */
 type ViewState = 'loading' | 'content' | 'empty' | 'error'
@@ -1121,22 +1133,22 @@ function showToast(message: string): void {
 const { connected, connect, subscribeAll } = useWebSocket()
 
 /**
- * gid → live transfer rate in pages/second, fed to each row (P-F2 ③：整表
+ * gid → live transfer rate in **bytes/second**, fed to each row (P-F2 ③：整表
  * 作为 prop 下发，行组件只读自己的 gid 键)。引用保持不变、只在帧内**按键
  * 原地写入**——父级模板不跟踪键，速率变化不重绘虚拟窗口，只触发读取该键
  * 的行重渲染。
+ *
+ * 取值优先用服务端下发的 `DownloadProgress.speed`（契约单位 bytes/second，
+ * 由 DownloadService 按落盘字节实测，并随固定节拍的采样帧持续刷新）。
  */
 const liveSpeeds = ref<Record<number, number>>({})
 
-/** gid → last progress sample, used to derive speed from deltas. */
-const speedSamples = new Map<number, { done: number; time: number }>()
-
 /**
- * P-F2 ②：待应用缓冲（gid → 最新消息 + 到达时刻）。高频 WS 消息只写缓冲，
+ * P-F2 ②：待应用缓冲（gid → 最新一条消息）。高频 WS 消息只写缓冲，
  * 一帧内批量应用到响应式状态——同 gid 多条消息保留最新一条（最终状态与
  * 逐条应用一致，中间态不再逐条触发行重渲染）。
  */
-const pendingProgress = new Map<number, { progress: DownloadProgress; receivedAt: number }>()
+const pendingProgress = new Map<number, DownloadProgress>()
 
 /** rAF 停摆（后台 tab）的兜底时钟：缓冲最迟 100ms 落地。 */
 const PROGRESS_FLUSH_FALLBACK_MS = 100
@@ -1172,13 +1184,13 @@ function applyPendingProgress(): void {
   if (pendingProgress.size === 0) return
   const batch = Array.from(pendingProgress.values())
   pendingProgress.clear()
-  for (const { progress, receivedAt } of batch) {
-    applyProgress(progress, receivedAt)
+  for (const progress of batch) {
+    applyProgress(progress)
   }
 }
 
-/** 单条进度落地（原 handleProgress 主体，速率采样时刻改为消息到达时刻）。 */
-function applyProgress(progress: DownloadProgress, receivedAt: number): void {
+/** 单条进度落地（原 handleProgress 主体）。 */
+function applyProgress(progress: DownloadProgress): void {
   const item = itemsByGid.value.get(progress.gid)
   if (item) {
     item.state = progress.state
@@ -1187,24 +1199,19 @@ function applyProgress(progress: DownloadProgress, receivedAt: number): void {
     item.label = progress.label
   }
 
-  const previous = speedSamples.get(progress.gid)
-  let speed = progress.speed
-  if (speed <= 0 && previous && receivedAt > previous.time && progress.downloaded > previous.done) {
-    speed = ((progress.downloaded - previous.done) * 1000) / (receivedAt - previous.time)
-  }
-
-  if (progress.state === STATE_FINISH || progress.state === STATE_FAILED) {
-    speedSamples.delete(progress.gid)
-    liveSpeeds.value[progress.gid] = 0
-  } else {
-    speedSamples.set(progress.gid, { done: progress.downloaded, time: receivedAt })
-    liveSpeeds.value[progress.gid] = speed
-  }
+  // 速率一律取服务端实测值（bytes/second）。进度帧里没有字节数，前端无法
+  // 自行换算——拿不到就显示占位文案，绝不编一个假数字。
+  liveSpeeds.value[progress.gid] =
+    progress.state === STATE_FINISH || progress.state === STATE_FAILED
+      ? 0
+      : progress.speed > 0
+        ? progress.speed
+        : 0
 }
 
 /** WS 消息入口：只写缓冲并排帧，不在消息线程碰响应式状态（P-F2 ②）。 */
 function handleProgress(progress: DownloadProgress): void {
-  pendingProgress.set(progress.gid, { progress, receivedAt: Date.now() })
+  pendingProgress.set(progress.gid, progress)
   scheduleProgressFlush()
 }
 
@@ -1226,6 +1233,7 @@ watch(
 onMounted(() => {
   connect()
   void load({ silent: true })
+  void refreshCleanup()
   // 深链直入时无其他视图代为预热偏好；不加载则 showReadProgress 角标
   // 按空 prefs 的防御默认隐藏（HomeView 同款守卫）。
   if (!preferencesStore.prefs && !preferencesStore.loading) void preferencesStore.load()
@@ -1239,6 +1247,46 @@ onMounted(() => {
 watch(
   () => syncInvalidation.consume('downloads') + syncInvalidation.consume('downloadLabels'),
   () => void load({ silent: true }),
+)
+
+/* ------------------------- 拉黑上传者的下载清理 --------------------------- */
+
+/**
+ * 已拉黑上传者名下的下载行。
+ *
+ * 拉黑只挡住后续自动下载，磁盘上已经下好的还在。手机端拉黑没有 WebUI 的
+ * 「拉黑瞬间」可挂，所以下载页常驻一条横幅兜底；清单由服务端按需计算，
+ * 两个入口共用同一份数据。
+ */
+const cleanupGroups = ref<BlockedUploaderGroup[]>([])
+
+/** 横幅上的总条数（服务端全量计数，不是被截断的明细长度）。 */
+const cleanupTotal = computed(() => cleanupGroups.value.reduce((sum, g) => sum + g.total, 0))
+
+/**
+ * 请求序号：三次触发（挂载 / sync 失效 / 从清理页返回）可能并发，只让最后发出
+ * 的那次落地。否则一个早发的请求晚到，会把刚清空的清单又写回来（横幅复活）。
+ */
+let cleanupSeq = 0
+
+/** 静默拉取清理清单；失败不打扰（这只是一个提示功能）。 */
+async function refreshCleanup(): Promise<void> {
+  const seq = ++cleanupSeq
+  const groups = await subscriptionApi.pendingCleanup()
+  if (seq !== cleanupSeq) return
+  cleanupGroups.value = groups
+}
+
+/** 进入逐条确认页；不在这里直接处置（破坏性操作需要看到具体作品）。 */
+function openCleanupPage(): void {
+  void router.push('/blocked-cleanup')
+}
+
+// 手机端拉黑经 sync 上行 → filters 失效计数变化；下载行变化也要复查（新下载的
+// 作品可能又落进已拉黑上传者名下）。
+watch(
+  () => syncInvalidation.consume('filters') + syncInvalidation.consume('downloads'),
+  () => void refreshCleanup(),
 )
 watch(connected, (up, was) => {
   if (up && was === false) void load({ silent: true })
@@ -1271,6 +1319,42 @@ onUnmounted(() => {
 .download-view__content {
   flex: 1;
   min-height: 0;
+}
+
+/* ------------------------------ cleanup banner ---- */
+/* 拉黑上传者后的提示条：只占一行，不遮挡列表；有命中才出现。 */
+.cleanup-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing);
+  padding: 8px var(--keyline-margin);
+  background: var(--color-surface-activated);
+  color: var(--text-color-primary);
+  font-size: var(--text-super-small); /* 12sp */
+}
+
+.cleanup-banner__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cleanup-banner__action {
+  flex-shrink: 0;
+  padding: 4px 12px;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--color-accent);
+  font-size: var(--text-super-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cleanup-banner__action:hover {
+  background: var(--color-surface);
 }
 
 /* -------------------------------------------------------- label tabs --- */

@@ -204,6 +204,92 @@ data class BlockedFilterAddRequest(
 )
 
 /**
+ * 拉黑上传者后的「已下载作品」清理清单（GET /subscription/blocks/pending-cleanup）。
+ *
+ * 只列**确实有命中**的上传者：没有下载记录的拉黑不产生条目。`total` 是命中
+ * 总条数，`downloads` 明细可能被服务端截断（响应体保护），UI 上的数字应取
+ * `total` 而非明细长度。
+ */
+data class BlockedCleanupResponse(
+    val success: Boolean,
+    val data: List<BlockedUploaderGroupDto>,
+)
+
+data class BlockedUploaderGroupDto(
+    val uploader: String,
+    /** 命中总条数（全量，不受 `downloads` 截断影响）。 */
+    val total: Int,
+    /** state 1/2：将被取消（停止下载，文件留盘）。 */
+    val downloading: Int,
+    /** state 3/4：将被删除（墓碑 + 移入回收站，可恢复）。 */
+    val finished: Int,
+    val downloads: List<BlockedDownloadRefDto>,
+)
+
+/** 清理清单里的单条下载引用。 */
+data class BlockedDownloadRefDto(
+    val id: Long,
+    val gid: Long,
+    val title: String?,
+    val state: Int,
+    /** 加入下载列表的时刻（epoch 毫秒）。 */
+    val time: Long = 0,
+    val done: Int = 0,
+    val total: Int = 0,
+)
+
+/**
+ * 执行清理（POST /subscription/blocks/pending-cleanup/apply）。
+ *
+ * 两种目标形式，**优先按条目**：
+ * - [downloadIds]：管理页勾选后提交的具体下载行（推荐）。服务端逐行复核
+ *   （仍被拉黑、仍在基线之后、仍可处置），状态变化的行会被跳过。
+ * - [uploaders]：按上传者整组处理（忽略大小写）。
+ * - 两者都省略：处理全部命中项——仅用于显式「全部处理」。
+ */
+data class BlockedCleanupApplyRequest(
+    @field:Size(max = 200, message = "at most 200 uploaders per request")
+    val uploaders: List<String>? = null,
+    @field:Size(max = 5000, message = "at most 5000 download ids per request")
+    val downloadIds: List<Long>? = null,
+)
+
+data class BlockedCleanupResultDto(
+    val cancelled: Int,
+    val deleted: Int,
+    val uploaders: Int,
+)
+
+/**
+ * 历史追补（POST /subscription/backfill/{ruleId}）。
+ *
+ * 常规刷新每轮只看列表前 2 页且恒从第 1 页开始，更早的内容永远进不了判定。
+ * 追补从第 1 页一路往后翻，把时间窗内的作品补进规则引擎。
+ *
+ * [postedAfter] 为 `yyyy-MM-dd`：翻到早于该日期的作品就停。省略则只受页数上限约束。
+ * [startPage] 省略 = 从上一次的断点续跑（0 基页码）。
+ */
+data class SubscriptionBackfillRequest(
+    val postedAfter: String? = null,
+    val startPage: Int? = null,
+)
+
+data class SubscriptionBackfillResultDto(
+    val ruleId: Long,
+    val pagesScanned: Int,
+    val newCandidates: Int,
+    val accepted: Int,
+    val rejected: Int,
+    val ambiguous: Int,
+    val downloadsStarted: Int,
+    /** MAX_PAGES / CUTOFF_REACHED / END_OF_LIST / RATE_LIMITED / FETCH_FAILED / … */
+    val stoppedReason: String,
+    /** 下次续跑的起始页。 */
+    val nextPage: Int,
+    val finished: Boolean,
+)
+
+/**
  * 规则命中「信息不足」时的处置（params.ambiguousPolicy）。
  *
  * 规则引擎本来就分三档：ACCEPT（筛过了）、REJECT（明确不符）、AMBIGUOUS
