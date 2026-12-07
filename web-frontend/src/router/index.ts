@@ -48,6 +48,12 @@ export const routes: RouteRecordRaw[] = [
       name: 'Recycle',
       component: () => import('@/views/RecycleView.vue'),
     },
+    // 拉黑清理：逐条确认已拉黑上传者名下的下载（清理功能启用后新增的部分）。
+    {
+      path: '/blocked-cleanup',
+      name: 'BlockedCleanup',
+      component: () => import('@/views/BlockedCleanupView.vue'),
+    },
     // autoharvest（plan-2026-11-29 §5）：订阅收件箱。规则命中的作品现在直接进下载
     // 目录，收件箱没有独立入口了；路由保留，供旧书签/深链回落到候选流视图。
     {
