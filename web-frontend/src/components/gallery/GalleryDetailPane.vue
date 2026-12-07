@@ -221,6 +221,22 @@
       @action="onBlockMenuAction"
       @close="blockMenu = null"
     />
+
+    <!-- 拉黑上传者后：提示到管理页逐条确认（不在此处直接处置）。 -->
+    <div v-if="showCleanupHint" class="cleanup-hint" role="status">
+      <span class="cleanup-hint__text">
+        该作者有 {{ pendingCleanupCount }} 个新增下载可清理
+      </span>
+      <button type="button" class="cleanup-hint__action" @click="goToCleanup">去查看</button>
+      <button
+        type="button"
+        class="cleanup-hint__close"
+        aria-label="关闭提示"
+        @click="showCleanupHint = false"
+      >
+        ✕
+      </button>
+    </div>
   </div>
 </template>
 
@@ -639,6 +655,10 @@ function searchUploader() {
  */
 const blockMenu = ref<{ x: number; y: number; type: BlockedFilterType; text: string } | null>(null)
 
+/** 拉黑上传者后的清理提示：只跳转管理页，不在此处处置。 */
+const showCleanupHint = ref(false)
+const pendingCleanupCount = ref(0)
+
 const blockMenuItems = computed<CardContextMenuItem[]>(() => {
   if (!blockMenu.value) return []
   const isUploader = blockMenu.value.type === 1
@@ -670,6 +690,26 @@ async function onBlockMenuAction(id: CardContextMenuItem['id']): Promise<void> {
       ? `已拉黑${pending.type === 1 ? '上传者' : '标签'}「${pending.text}」`
       : '拉黑失败，请重试',
   )
+  if (ok && pending.type === 1) await offerCleanupFor(pending.text)
+}
+
+/**
+ * 拉黑上传者后提示到清理管理页逐条确认。
+ *
+ * 不在这里直接处置：清理是破坏性操作，必须看到具体作品再勾选。
+ */
+async function offerCleanupFor(uploader: string): Promise<void> {
+  const groups = await subscriptionApi.pendingCleanup()
+  const wanted = uploader.trim().toLowerCase()
+  const hit = groups.filter((g) => g.uploader.trim().toLowerCase() === wanted)
+  if (hit.length === 0) return
+  pendingCleanupCount.value = hit.reduce((sum, g) => sum + g.total, 0)
+  showCleanupHint.value = true
+}
+
+function goToCleanup(): void {
+  showCleanupHint.value = false
+  void router.push('/blocked-cleanup')
 }
 
 /* ---------------------------------------------------------- comments --- */
@@ -752,6 +792,50 @@ onBeforeUnmount(() => {
   min-height: 100%;
   background-color: var(--color-bg);
   color: var(--text-color-primary);
+}
+
+/* 拉黑上传者后的清理提示条：贴在详情面板底部，可关闭。 */
+.cleanup-hint {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--card-radius);
+  background: var(--color-background-floating);
+  box-shadow: 0 4px 12px var(--shadow-color);
+}
+
+.cleanup-hint__text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-super-small);
+  color: var(--text-color-primary);
+}
+
+.cleanup-hint__action {
+  flex-shrink: 0;
+  padding: 4px 12px;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--color-accent);
+  font-size: var(--text-super-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cleanup-hint__close {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-color-secondary);
+  font-size: var(--text-super-small);
+  cursor: pointer;
 }
 
 /* 双栏右栏形态：flex 子项撑满宿主列、自滚（宿主列 overflow hidden，避免

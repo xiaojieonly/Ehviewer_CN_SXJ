@@ -51,7 +51,13 @@ vi.mock('@/api/preferences', () => ({
 }))
 
 vi.mock('@/api/subscription', () => ({
-  subscriptionApi: { addBlock: vi.fn(), removeBlock: vi.fn() },
+  subscriptionApi: {
+    addBlock: vi.fn(),
+    removeBlock: vi.fn(),
+    // 拉黑上传者后的清理清单：默认空 = 不弹窗。
+    pendingCleanup: vi.fn(async () => []),
+    applyCleanup: vi.fn(async () => ({ cancelled: 0, deleted: 0, uploaders: 0 })),
+  },
 }))
 
 function prefsFixture(general: Record<string, unknown> = {}): Preferences {
@@ -148,6 +154,9 @@ describe('SearchView — Wave-1 1a search filter wiring (A5)', () => {
     wrapper?.unmount()
     vi.unstubAllGlobals()
     vi.clearAllMocks()
+    // clearAllMocks 只清调用记录、不清实现：显式恢复默认，避免本组用例里
+    // 注入的清理清单泄漏到后续用例。
+    vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([])
   })
 
   async function mountView() {
@@ -764,6 +773,114 @@ describe('SearchView — Wave-1 1a search filter wiring (A5)', () => {
 
       // 标签拉黑：type=2（Android SiteFilter.MODE_TAG）。
       expect(vi.mocked(subscriptionApi.addBlock)).toHaveBeenCalledWith(2, 'tag one')
+    })
+
+    it('does not query downloads when a tag is blocked', async () => {
+      mockResults([galleryFixture()])
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      await mountView()
+
+      await wrapper.find('.search-item__tag').trigger('contextmenu')
+      const item = document
+        .querySelector('.card-context-menu')
+        ?.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      // 只有上传者能归属到下载行，标签拉黑不该触发清理检查。
+      expect(vi.mocked(subscriptionApi.pendingCleanup)).not.toHaveBeenCalled()
+    })
+
+    it('offers to clean up downloads after blocking an uploader with saved works', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      // total(128) 与明细条数(2) 刻意不同：若实现误用 downloads.length，
+      // 提示会显示 2 而不是 128。
+      vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([
+        {
+          uploader: 'artist_x',
+          total: 128,
+          downloading: 0,
+          finished: 128,
+          downloads: [
+            { id: 1, gid: 11, title: 'A', state: 3 },
+            { id: 2, gid: 12, title: 'B', state: 3 },
+          ],
+        },
+      ])
+      await mountView()
+
+      await wrapper.find('.search-item__uploader').trigger('contextmenu')
+      const item = document
+        .querySelector('.card-context-menu')
+        ?.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      // 只提示，不在这里处置：破坏性操作要在管理页看到具体作品再确认。
+      const hint = wrapper.find('.cleanup-hint')
+      expect(hint.exists()).toBe(true)
+      expect(hint.text()).toContain('128')
+      expect(subscriptionApi.applyCleanup).not.toHaveBeenCalled()
+    })
+
+    it('navigates to the cleanup page from the hint', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([
+        { uploader: 'artist_x', total: 1, downloading: 0, finished: 1, downloads: [] },
+      ])
+      await mountView()
+
+      await wrapper.find('.search-item__uploader').trigger('contextmenu')
+      const item = document
+        .querySelector('.card-context-menu')
+        ?.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      await wrapper.find('.cleanup-hint__action').trigger('click')
+      expect(pushMock).toHaveBeenCalledWith('/blocked-cleanup')
+    })
+
+    it('matches the blocked uploader despite surrounding whitespace', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      // 服务端存的是 trim 过的串；前端比较时也必须 trim，否则有空白就静默失灵。
+      vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([
+        { uploader: 'artist_x', total: 1, downloading: 0, finished: 1, downloads: [] },
+      ])
+      await mountView()
+
+      await wrapper.find('.search-item__uploader').trigger('contextmenu')
+      const item = document
+        .querySelector('.card-context-menu')
+        ?.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      expect(wrapper.find('.cleanup-hint').exists()).toBe(true)
+    })
+
+    it('stays quiet when the blocked uploader has no downloads', async () => {
+      mockResults([galleryFixture({ uploader: 'artist_x' })])
+      vi.mocked(preferencesApi.get).mockResolvedValue(prefsFixture({ showUploader: true }))
+      vi.mocked(subscriptionApi.addBlock).mockResolvedValue(true)
+      vi.mocked(subscriptionApi.pendingCleanup).mockResolvedValue([])
+      await mountView()
+
+      await wrapper.find('.search-item__uploader').trigger('contextmenu')
+      const item = document
+        .querySelector('.card-context-menu')
+        ?.querySelector('.card-context-menu__item') as HTMLButtonElement
+      item.click()
+      await flushPromises()
+
+      // 无命中不该弹窗打扰。
+      expect(document.querySelector('.dialog')).toBeNull()
     })
 
     it('left-clicking the uploader searches by uploader instead of opening the row', async () => {

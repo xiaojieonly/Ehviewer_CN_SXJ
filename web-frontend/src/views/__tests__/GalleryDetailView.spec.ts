@@ -52,7 +52,13 @@ vi.mock('@/api/site', () => ({
 }))
 
 vi.mock('@/api/subscription', () => ({
-  subscriptionApi: { addBlock: vi.fn(), removeBlock: vi.fn() },
+  subscriptionApi: {
+    addBlock: vi.fn(),
+    removeBlock: vi.fn(),
+    // 拉黑上传者后的清理清单：默认空 = 不弹窗。
+    pendingCleanup: vi.fn(async () => []),
+    applyCleanup: vi.fn(async () => ({ cancelled: 0, deleted: 0, uploaders: 0 })),
+  },
 }))
 
 function makeDetail(overrides: Partial<GalleryDetail> = {}): GalleryDetail {

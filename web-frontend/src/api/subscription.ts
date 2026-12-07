@@ -175,6 +175,35 @@ export interface BlockedFilterDto {
   enabled: boolean
 }
 
+/** 清理清单里的单条下载引用（后端 BlockedDownloadRefDto）。 */
+export interface BlockedDownloadRef {
+  id: number
+  gid: number
+  title: string | null
+  /** 0=空闲 1=排队 2=下载中 3=完成 4=失败（Android DownloadInfo.STATE_*）。 */
+  state: number
+  /** 加入下载列表的时刻（epoch 毫秒）。 */
+  time?: number
+  done?: number
+  total?: number
+}
+
+/**
+ * 一个被拉黑上传者名下的下载行（后端 BlockedUploaderGroupDto）。
+ *
+ * `total` 是命中总条数，`downloads` 明细可能被服务端截断到每上传者 50 条——
+ * 界面上显示的数字必须取 `total`。
+ */
+export interface BlockedUploaderGroup {
+  uploader: string
+  total: number
+  /** state 1/2：将被取消（停止下载，文件留盘）。 */
+  downloading: number
+  /** state 3/4：将被删除（墓碑 + 移入回收站，可恢复）。 */
+  finished: number
+  downloads: BlockedDownloadRef[]
+}
+
 export const subscriptionApi = {
   /** 规则列表。后端信封 {success, data:[...]}。 */
   async list(): Promise<SubscriptionRuleDto[]> {
@@ -292,6 +321,57 @@ export const subscriptionApi = {
     } catch (error) {
       console.warn('[subscriptionApi] removeBlock failed', error)
       return false
+    }
+  },
+
+  /**
+   * 拉黑上传者后：名下仍存在的下载行（按上传者分组）。
+   *
+   * 只返回**确实有命中**的上传者。清单由服务端按需计算，因此手机端拉黑同样
+   * 会出现在这里——不需要前端知道「这次拉黑是新是旧」。
+   */
+  async pendingCleanup(): Promise<BlockedUploaderGroup[]> {
+    try {
+      const { data } = await client.get<{ data?: BlockedUploaderGroup[] }>(
+        '/subscription/blocks/pending-cleanup',
+      )
+      return data.data ?? []
+    } catch (error) {
+      console.warn('[subscriptionApi] pendingCleanup failed', error)
+      return []
+    }
+  },
+
+  /**
+   * 执行清理。
+   *
+   * 优先按**具体条目**（管理页勾选后提交 [downloadIds]）；传 [uploaders] 表示
+   * 按上传者整组处理；两者都不传 = 处理全部命中项。
+   *
+   * 失败时返回 `null` 而不是零值结果：清理是破坏性操作，把网络错误伪装成
+   * 「已处理 0 项」会让用户以为执行过了，从而不再重试。
+   */
+  async applyCleanup(target?: {
+    uploaders?: string[]
+    downloadIds?: number[]
+  }): Promise<{ cancelled: number; deleted: number; uploaders: number } | null> {
+    try {
+      const body: { uploaders?: string[]; downloadIds?: number[] } = {}
+      if (target?.downloadIds?.length) body.downloadIds = target.downloadIds
+      else if (target?.uploaders?.length) body.uploaders = target.uploaders
+      const { data } = await client.post<{
+        cancelled?: number
+        deleted?: number
+        uploaders?: number
+      }>('/subscription/blocks/pending-cleanup/apply', body)
+      return {
+        cancelled: data.cancelled ?? 0,
+        deleted: data.deleted ?? 0,
+        uploaders: data.uploaders ?? 0,
+      }
+    } catch (error) {
+      console.warn('[subscriptionApi] applyCleanup failed', error)
+      return null
     }
   },
 

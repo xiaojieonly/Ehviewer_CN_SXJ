@@ -381,6 +381,26 @@
       @action="onBlockMenuAction"
       @close="blockMenu = null"
     />
+
+    <!-- 拉黑上传者后：提示到管理页逐条确认（不在此处直接处置）。 -->
+    <Transition name="snack">
+      <div v-if="showCleanupHint" class="cleanup-hint" role="status">
+        <span class="cleanup-hint__text">
+          该作者有 {{ pendingCleanupCount }} 个新增下载可清理
+        </span>
+        <button type="button" class="cleanup-hint__action" @click="goToCleanup">
+          去查看
+        </button>
+        <button
+          type="button"
+          class="cleanup-hint__close"
+          aria-label="关闭提示"
+          @click="showCleanupHint = false"
+        >
+          ✕
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -785,6 +805,10 @@ function openGallery(gid: number, wide: boolean): void {
  */
 const blockMenu = ref<{ x: number; y: number; type: BlockedFilterType; text: string } | null>(null)
 
+/** 拉黑上传者后的清理提示：只跳转到管理页，不在此处处置。 */
+const showCleanupHint = ref(false)
+const pendingCleanupCount = ref(0)
+
 const blockMenuItems = computed<CardContextMenuItem[]>(() => {
   if (!blockMenu.value) return []
   const isUploader = blockMenu.value.type === 1
@@ -827,6 +851,28 @@ async function onBlockMenuAction(id: CardContextMenuItem['id']): Promise<void> {
       ? `已拉黑${pending.type === 1 ? '上传者' : '标签'}「${pending.text}」，相关作品不再自动下载`
       : '拉黑失败，请重试',
   )
+  if (ok && pending.type === 1) await offerCleanupFor(pending.text)
+}
+
+/**
+ * 拉黑上传者后提示清理**新增的**下载。
+ *
+ * 只做提示与跳转，不在这里处置：清理是破坏性操作，必须在管理页看到具体作品
+ * （标题/页数/时间）逐条确认。服务端已按基线过滤，历史存量不会出现。
+ */
+async function offerCleanupFor(uploader: string): Promise<void> {
+  const groups = await subscriptionApi.pendingCleanup()
+  const wanted = uploader.trim().toLowerCase()
+  const hit = groups.filter((g) => g.uploader.trim().toLowerCase() === wanted)
+  if (hit.length === 0) return
+  pendingCleanupCount.value = hit.reduce((sum, g) => sum + g.total, 0)
+  showCleanupHint.value = true
+}
+
+/** 跳到清理管理页（逐条勾选后才处置）。 */
+function goToCleanup(): void {
+  showCleanupHint.value = false
+  void router.push('/blocked-cleanup')
 }
 
 /* ----------------------------- row presentation -------------------------- */
@@ -1569,6 +1615,52 @@ onBeforeUnmount(() => {
 }
 
 /* -------------------------------- snackbar ------------------------------- */
+
+/* 拉黑上传者后的清理提示条：浮在内容底部、FAB 上方，可关闭。 */
+.cleanup-hint {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--corner-fab-margin) + var(--fab-size) + 16px + var(--safe-area-bottom));
+  translate: -50% 0;
+  z-index: 301;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(480px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: var(--card-radius);
+  background: var(--color-background-floating);
+  box-shadow: 0 4px 12px var(--shadow-color);
+}
+
+.cleanup-hint__text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-super-small);
+  color: var(--text-color-primary);
+}
+
+.cleanup-hint__action {
+  flex-shrink: 0;
+  padding: 4px 12px;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--color-accent);
+  font-size: var(--text-super-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cleanup-hint__close {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-color-secondary);
+  font-size: var(--text-super-small);
+  cursor: pointer;
+}
 
 .snackbar {
   position: fixed;

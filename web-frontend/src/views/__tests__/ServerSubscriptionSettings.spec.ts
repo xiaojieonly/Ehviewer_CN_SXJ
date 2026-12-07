@@ -25,6 +25,8 @@ vi.mock('@/api/subscriptionRules', async () => {
     ...actual,
     subscriptionRulesApi: { list: vi.fn() },
     feedbackStatsApi: { stats: vi.fn() },
+    // EH 订阅标签已并入本页（原独立页），挂载时会拉一次；不 mock 会打真实网络。
+    watchedApi: { list: vi.fn(async () => []) },
   }
 })
 
@@ -85,7 +87,8 @@ function draftDialog(w: VueWrapper) {
 /** 按 placeholder 定位输入框（标签是浮动层，不参与选择器）。 */
 async function fillRequired(w: VueWrapper, name = '测试规则', keyword = 'touhou'): Promise<void> {
   await w.find('input[placeholder="例如：东方 Project"]').setValue(name)
-  await w.find('input[placeholder*="标题/日文标题包含"]').setValue(keyword)
+  // 关键词框的 placeholder 在「广进模式」改版后变了（明确允许留空）。
+  await w.find('input[placeholder*="留空则不锁关键词"]').setValue(keyword)
   await Promise.resolve()
 }
 
@@ -101,12 +104,14 @@ afterEach(() => {
 })
 
 describe('ServerSubscriptionSettings 表单结构', () => {
-  it('只渲染「规则 / 筛选 / 运行」三段，且不再有页码/LLM 提示/下载标签输入框', async () => {
+  it('只渲染「规则 / 筛选 / 运行 / 摘要」四段，且不再有页码/LLM 提示/下载标签输入框', async () => {
     const w = await mountView()
     await openCreateDialog(w)
 
     const groups = draftDialog(w).findAll('.dialog__group-title').map((g) => g.text())
-    expect(groups).toEqual(['规则', '筛选', '运行'])
+    // 第四段「这条规则会下什么」是配置摘要：把规则行为翻成人话，
+    // 回答用户「怎么确定我少填了什么」。
+    expect(groups).toEqual(['规则', '筛选', '运行', '这条规则会下什么'])
 
     const labels = draftDialog(w).findAll('.app-text-field__label, label').map((l) => l.text())
     const joined = labels.join('|')
@@ -114,6 +119,34 @@ describe('ServerSubscriptionSettings 表单结构', () => {
     expect(joined).not.toContain('LLM')
     expect(joined).not.toContain('下载标签')
     expect(joined).toContain('刷新间隔')
+  })
+
+  it('关键词留空 = 广进模式，保存时提交空关键词而不是报错', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    // 名称填好、关键词留空、分类默认全选。
+    const nameInput = draftDialog(w).findAll('.app-text-field input')[0]!
+    await nameInput.setValue('全量收')
+
+    // 关键词框此时应明确提示「留空 = 广进模式」。
+    const labels = draftDialog(w).findAll('.app-text-field__label').map((l) => l.text())
+    expect(labels.join('|')).toContain('广进模式')
+
+    // 摘要要把当前行为说清楚。
+    expect(draftDialog(w).find('.summary').text()).toContain('广进模式')
+  })
+
+  it('摘要点名「没有选任何分类就永远不会下载」', async () => {
+    const w = await mountView()
+    await openCreateDialog(w)
+
+    // 通过 CategoryTable 事件清空全部分类。
+    const table = draftDialog(w).findComponent(CategoryTable)
+    await table.vm.$emit('update:selected', [])
+    await w.vm.$nextTick()
+
+    expect(draftDialog(w).find('.summary__warn').text()).toContain('不会下载')
   })
 
   it('关键词规则的筛选面用 CategoryTable 正向编辑，排序等收进折叠的高级条件', async () => {
@@ -199,9 +232,7 @@ describe('ServerSubscriptionSettings 提交载荷', () => {
     const w = await mountView()
     await openCreateDialog(w)
 
-    await w.find('input[placeholder="例如：东方 Project"]').setValue('测试规则')
-    await w.find('input[placeholder*="标题/日文标题包含"]').setValue('touhou')
-    await Promise.resolve()
+    await fillRequired(w, '测试规则', 'touhou')
 
     await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
 
@@ -258,26 +289,49 @@ describe('ServerSubscriptionSettings 列表摘要', () => {
 })
 
 describe('ServerSubscriptionSettings 手机端拉黑', () => {
-  it('按 Android SiteFilter 四模式分组展示同步上来的拉黑项', async () => {
+  it('默认折叠，避免 376 条 chips 把规则列表顶出屏幕', async () => {
+    const w = await mountView([], [{ id: 1, type: 1, text: 'bad-artist', enabled: true }])
+    // 收起时不渲染任何 chips——这正是用户抱怨的场景。
+    expect(w.find('.block-tabs').exists()).toBe(false)
+    expect(w.text()).toContain('展开')
+  })
+
+  it('展开后按分类分页签展示，每个签带数量', async () => {
     const w = await mountView([], [
       { id: 1, type: 1, text: 'bad-artist', enabled: true },
       { id: 2, type: 2, text: 'female:yuri', enabled: true },
       { id: 3, type: 3, text: 'male', enabled: true },
     ])
+    await w.find('.block-collapse').trigger('click')
 
-    const labels = w.findAll('.block-group__label').map((l) => l.text())
-    expect(labels).toEqual(['上传者', '标签', '标签命名空间'])
+    const tabs = w.findAll('.block-tabs__tab').map((t) => t.text())
+    expect(tabs.some((t) => t.startsWith('上传者'))).toBe(true)
+    expect(tabs.some((t) => t.startsWith('标签'))).toBe(true)
+    expect(tabs.some((t) => t.startsWith('标签命名空间'))).toBe(true)
+
+    // 默认停在上传者签：只显示这一类。
     expect(w.find('.block-group__chips').text()).toContain('bad-artist')
+    expect(w.find('.block-group__chips').text()).not.toContain('female:yuri')
   })
 
-  it('没有拉黑项时给出空态，且不渲染任何分组', async () => {
+  it('switches to another tab and shows only that category', async () => {
+    const w = await mountView([], [
+      { id: 1, type: 1, text: 'bad-artist', enabled: true },
+      { id: 2, type: 2, text: 'female:yuri', enabled: true },
+    ])
+    await w.find('.block-collapse').trigger('click')
+
+    const tagTab = w.findAll('.block-tabs__tab').find((t) => t.text().startsWith('标签'))
+    await tagTab!.trigger('click')
+
+    expect(w.find('.block-group__chips').text()).toContain('female:yuri')
+    expect(w.find('.block-group__chips').text()).not.toContain('bad-artist')
+  })
+
+  it('没有拉黑项时给出空态', async () => {
     const w = await mountView([], [])
+    await w.find('.block-collapse').trigger('click')
     expect(w.find('.block-empty').text()).toContain('还没有拉黑')
-    expect(w.findAll('.block-group').length).toBe(0)
-  })
-
-  it('未出现的类型不渲染空分组', async () => {
-    const w = await mountView([], [{ id: 1, type: 0, text: 'ugly', enabled: true }])
-    expect(w.findAll('.block-group__label').map((l) => l.text())).toEqual(['标题'])
+    expect(w.findAll('.block-tabs__tab').length).toBe(0)
   })
 })

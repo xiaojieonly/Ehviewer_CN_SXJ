@@ -37,6 +37,7 @@ import java.util.UUID
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.regex.Pattern
 import java.util.regex.PatternSyntaxException
 
@@ -157,6 +158,14 @@ class DownloadService(
         val stopRequested = AtomicBoolean(false)
         val finished = CountDownLatch(1)
         val pageExecutor: ExecutorService = Executors.newFixedThreadPool(maxConcurrentImages)
+
+        /**
+         * 传输速率采样：累计本次任务已落盘的图片字节数，按滑动窗口折算
+         * bytes/s（契约 `DownloadProgress.speed` 的单位，见
+         * contracts/websocket-protocol.md §3.1）。页 worker 并发累加，采样
+         * 本身只读累计值 + 单调时钟，无锁竞争热点。
+         */
+        val transfer = TransferRateSampler()
 
         fun requestStop() {
             stopRequested.set(true)
@@ -519,7 +528,7 @@ class DownloadService(
         if (downloadRepository.existsById(id)) {
             updateEntity(id) {
                 it.state = 4
-                it.error = "Cancelled"
+                it.error = ERROR_CANCELLED
             }
         }
         tasks.remove(id)
@@ -988,6 +997,13 @@ class DownloadService(
         // 「开始/全部下载」会把整册慢速全网重下，并在 .webp 旁写 .jpg 重复体
         // （2026-10-11 线上：1984 页的库已有 1932 个 .webp，done 长时间为 0）。
         val existingPages = collectExistingPages(downloadDir)
+
+        // 速率要有独立节拍：页进度帧只在**每页完成**时发一次，慢页（或页数很少
+        // 的画廊）会让「当前速度」长时间停在旧值甚至显示 Fetching。这里在 worker
+        // 存活期间按固定间隔补发一帧纯采样帧（done 取当前值），让 UI 的速率持续
+        // 刷新。节流器仍会合帧，因此不会放大推送量。
+        val ticker = scheduleProgressTicker(task, done, totalPages)
+
         val submissions = ArrayList<Future<*>>(totalPages)
         for (page in 1..totalPages) {
             if (task.stopRequested.get()) break
@@ -1004,6 +1020,8 @@ class DownloadService(
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             task.pageExecutor.shutdownNow()
+        } finally {
+            ticker.cancel(false)
         }
 
         // Final state decision — only after every page worker has exited.
@@ -1110,6 +1128,9 @@ class DownloadService(
             // 失败（不落盘、不计 done、不建基线）；文件缺席让下一次重启/重跑按
             // 既有断点续传语义自然重试该页。
             if (!writePageWithBaseline(task.gid, page, file, imageData)) return
+            // 速率按「本次真正写入的图片字节」累计：断点续传跳过的页没有流量，
+            // 不应计入（file.length() 会把历史页也算进来）。
+            task.transfer.record(imageData.size)
             val current = done.incrementAndGet()
             imageCacheService.cacheImage(imageUrl, imageData)
             persistProgress(task, current)
@@ -1526,13 +1547,129 @@ class DownloadService(
         }
     }
 
+    /**
+     * Transfer-rate sampler for one download task.
+     *
+     * Accumulates image bytes as pages land, then reports a sliding-window
+     * average in **bytes/second** — the unit the WebSocket contract fixes for
+     * `DownloadProgress.speed` (contracts/websocket-protocol.md §3.1). The
+     * frontend used to fall back to pages/second because the server always
+     * sent 0; pages are not a measure of transfer speed (page size varies by
+     * an order of magnitude), so the number was meaningless.
+     *
+     * Window semantics: bytes are folded into the estimate once per
+     * [WINDOW_MS]; a stale window (no traffic for [RESET_MS]) reports 0
+     * instead of the last known rate, so a stalled download does not keep
+     * claiming throughput. Thread-safe: page workers add concurrently from a
+     * fixed pool, readers only take the accumulators.
+     */
+    internal class TransferRateSampler(
+        /** Monotonic clock in milliseconds; injectable so the window logic is testable. */
+        private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    ) {
+        /** Total bytes written since the task started (monotonic). */
+        private val totalBytes = AtomicLong(0)
+
+        /** When [record] last ran — the only signal that distinguishes a slow page from an idle task. */
+        private val lastActivity = AtomicLong(clock())
+
+        /** Baseline for the current measurement window. */
+        private val lastSampleTime = AtomicLong(clock())
+        private val lastSampleBytes = AtomicLong(0)
+
+        private val rate = AtomicLong(0)
+
+        /** Records [count] freshly written image bytes. */
+        fun record(count: Int) {
+            if (count <= 0) return
+            totalBytes.addAndGet(count.toLong())
+            lastActivity.set(clock())
+        }
+
+        /**
+         * Returns the throughput estimate in bytes/second.
+         *
+         * Idleness is judged by **time since the last [record]**, not by the
+         * window span: progress frames are emitted once per completed page, so
+         * a slow page legitimately spans many seconds and must still produce a
+         * rate. An earlier version reset on window span and therefore threw
+         * away every byte of any page slower than the reset threshold,
+         * reporting 0 forever ("Fetching…" stuck in the UI).
+         */
+        fun sample(): Long {
+            val now = clock()
+            val total = totalBytes.get()
+
+            // Truly idle: nothing written for RESET_MS → the previous rate no
+            // longer describes the transfer, so stop claiming throughput.
+            if (now - lastActivity.get() >= RESET_MS) {
+                lastSampleTime.set(now)
+                lastSampleBytes.set(total)
+                rate.set(0)
+                return 0
+            }
+
+            val span = now - lastSampleTime.get()
+            if (span < WINDOW_MS) return rate.get()
+
+            val delta = total - lastSampleBytes.get()
+            lastSampleTime.set(now)
+            lastSampleBytes.set(total)
+
+            val computed = delta * 1000 / span
+            // Seed with the first real measurement; smooth afterwards so the
+            // label does not flicker between frames.
+            val previous = rate.get()
+            val smoothed = if (previous == 0L) computed else (previous + computed) / 2
+            rate.set(smoothed)
+            return smoothed
+        }
+
+        private companion object {
+            /** Minimum span before a new estimate is folded in. */
+            const val WINDOW_MS = 500L
+
+            /** No page written for this long → report 0 rather than a stale rate. */
+            const val RESET_MS = 5_000L
+        }
+    }
+
+    /**
+     * 启动速率采样节拍器：worker 存活期间每 [PROGRESS_TICK_MS] 补发一帧
+     * `state=2` 采样帧（done 取当前累计值），让 UI 的「当前速度」持续刷新。
+     *
+     * 为什么需要：页进度帧由 [downloadPage] 在**每页完成**时发布。慢页或页数很少
+     * 的画廊可能数秒才有一帧，速率标签会长时间停在旧值；更糟的是首帧之前
+     * 界面只能显示占位文案。节拍器把「采样」与「页完成」解耦。
+     *
+     * 帧仍走 [DownloadProgressThrottler] 合帧，因此不会放大实际推送量；任务停止
+     * 或结束时由调用方取消（`finally` 段），无遗留定时任务。
+     */
+    private fun scheduleProgressTicker(
+        task: DownloadTask,
+        done: AtomicInteger,
+        totalPages: Int,
+    ): ScheduledFuture<*> = PROGRESS_TICKER.scheduleWithFixedDelay({
+        try {
+            // 停止后不再上报（终态帧由收尾路径负责，避免竞态覆盖）。
+            if (!task.stopRequested.get()) {
+                publishProgress(task, 2, done.get(), totalPages)
+            }
+        } catch (e: Exception) {
+            // 采样帧失败绝不能影响下载本身。
+            logger.debug("Progress ticker failed for gid={}: {}", task.gid, e.message)
+        }
+    }, PROGRESS_TICK_MS, PROGRESS_TICK_MS, TimeUnit.MILLISECONDS)
+
     private fun publishProgress(task: DownloadTask, state: Int, done: Int, total: Int) {
         eventPublisher.publishEvent(DownloadProgress(
             gid = task.gid,
             state = state,
             downloaded = done,
             total = total,
-            speed = 0,
+            // state 2 = DOWNLOADING (same literals used throughout this file);
+            // only a live transfer has a meaningful throughput figure.
+            speed = if (state == 2) task.transfer.sample() else 0,
             label = task.label
         ))
     }
@@ -1643,7 +1780,16 @@ class DownloadService(
         progressPersister.flushAll()
     }
 
-    private companion object {
+    companion object {
+        /**
+         * 取消后写入的 error 标记。
+         *
+         * 取消把行置为 `state = 4`（与「失败」同值），因此这个字符串是唯一能区分
+         * 「用户主动取消、文件仍在盘上」与「下载真失败」的信号。拉黑清理依赖它，
+         * 避免把刚取消的行再次提议删除。
+         */
+        const val ERROR_CANCELLED = "Cancelled"
+
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000
 
@@ -1660,9 +1806,20 @@ class DownloadService(
             Thread(r, "download-comment-capture").apply { isDaemon = true }
         }
 
+        /**
+         * 速率采样节拍器：页进度帧只在每页完成时发一次，慢页会让「当前速度」
+         * 长时间不刷新。这个调度器按 [PROGRESS_TICK_MS] 给活跃任务补发采样帧。
+         */
+        private val PROGRESS_TICKER: ScheduledExecutorService =
+            Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "download-progress-ticker").apply { isDaemon = true }
+            }
+
+        /** 速率刷新间隔：比节流窗口（500ms）略长，避免与合帧互抢。 */
+        private const val PROGRESS_TICK_MS = 1_000L
+
         /** 页文件基线 origin：服务端自己下载（文件完整性 Wave 2 S3）。 */
         private const val ORIGIN_DOWNLOADER = "downloader"
-
         /** 页文件基线 origin：修复覆写（文件完整性 Wave 3 S7）。 */
         private const val ORIGIN_HEAL = "heal"
 

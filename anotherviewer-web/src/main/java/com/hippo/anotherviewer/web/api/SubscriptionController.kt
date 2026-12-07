@@ -4,11 +4,18 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.dto.AmbiguousPolicy
+import com.hippo.anotherviewer.web.dto.BlockedCleanupApplyRequest
+import com.hippo.anotherviewer.web.dto.BlockedCleanupResponse
+import com.hippo.anotherviewer.web.dto.BlockedCleanupResultDto
+import com.hippo.anotherviewer.web.dto.BlockedDownloadRefDto
 import com.hippo.anotherviewer.web.dto.BlockedFilterAddRequest
 import com.hippo.anotherviewer.web.dto.BlockedFilterDto
 import com.hippo.anotherviewer.web.dto.BlockedFilterListResponse
+import com.hippo.anotherviewer.web.dto.BlockedUploaderGroupDto
 import com.hippo.anotherviewer.web.dto.CandidateDto
 import com.hippo.anotherviewer.web.dto.CandidateListResponse
+import com.hippo.anotherviewer.web.dto.SubscriptionBackfillRequest
+import com.hippo.anotherviewer.web.dto.SubscriptionBackfillResultDto
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleDto
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleListResponse
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
@@ -20,6 +27,8 @@ import com.hippo.anotherviewer.web.repository.FilterRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import com.hippo.anotherviewer.web.service.BlockFilterService
+import com.hippo.anotherviewer.web.service.BlockedUploaderCleanupService
+import com.hippo.anotherviewer.web.service.SubscriptionBackfillService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import com.hippo.anotherviewer.web.service.TagDictionaryService
 import com.hippo.anotherviewer.web.service.TagSuggestService
@@ -55,6 +64,8 @@ class SubscriptionController(
     private val tagDictionaryService: TagDictionaryService,
     private val filterRepository: FilterRepository,
     private val blockFilterService: BlockFilterService,
+    private val blockedUploaderCleanupService: BlockedUploaderCleanupService,
+    private val backfillService: SubscriptionBackfillService,
 ) {
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
@@ -171,6 +182,101 @@ class SubscriptionController(
         val removed = blockFilterService.remove(request.type, request.text)
         return ResponseEntity.ok(mapOf("success" to true, "removed" to removed))
     }
+
+    /**
+     * 拉黑上传者后：列出名下仍存在的下载行，供 UI 提示是否清理。
+     *
+     * 只覆盖上传者类拉黑——只有上传者能可靠归属到下载行（标签/标题无法从
+     * `download_info` 反查）。清单按需计算，因此手机端拉黑同样会体现在这里。
+     */
+    @GetMapping("/blocks/pending-cleanup")
+    fun pendingCleanup(): ResponseEntity<BlockedCleanupResponse> =
+        ResponseEntity.ok(
+            BlockedCleanupResponse(
+                success = true,
+                data = blockedUploaderCleanupService.pendingCleanups().map { group ->
+                    BlockedUploaderGroupDto(
+                        uploader = group.uploader,
+                        total = group.total,
+                        downloading = group.downloading,
+                        finished = group.finished,
+                        downloads = group.downloads.map {
+                            BlockedDownloadRefDto(
+                                id = it.id,
+                                gid = it.gid,
+                                title = it.title,
+                                state = it.state,
+                                time = it.time,
+                                done = it.done,
+                                total = it.total,
+                            )
+                        },
+                    )
+                },
+            ),
+        )
+
+    /**
+     * 执行清理：进行中/排队的取消（文件留盘），已完成/失败的删除（移入回收站）。
+     *
+     * 必须由用户显式触发——服务端不会在拉黑瞬间自动处置任何下载。
+     */
+    @PostMapping("/blocks/pending-cleanup/apply")
+    fun applyPendingCleanup(
+        @Valid @RequestBody request: BlockedCleanupApplyRequest,
+    ): ResponseEntity<BlockedCleanupResultDto> {
+        val result = blockedUploaderCleanupService.apply(
+            uploaders = request.uploaders,
+            downloadIds = request.downloadIds,
+        )
+        return ResponseEntity.ok(
+            BlockedCleanupResultDto(
+                cancelled = result.cancelled,
+                deleted = result.deleted,
+                uploaders = result.uploaders,
+            ),
+        )
+    }
+
+    /**
+     * 历史追补：从第 1 页往后翻，把时间窗内的作品补进规则引擎。
+     *
+     * 常规刷新只看列表前 2 页且恒从第 1 页开始，所以规则生效之前那段是空洞；
+     * 这个端点把那段补上。同步执行、逐页 5 秒间隔，一次最多 500 页（约 40 分钟）——
+     * 调用方应把它当长任务（前端按钮 + 进度轮询，或直接 curl 后等）。
+     *
+     * 可重复调用：省略 `startPage` 时自动从上次断点续跑。
+     */
+    @PostMapping("/backfill/{ruleId}")
+    fun backfill(
+        @PathVariable ruleId: Long,
+        @Valid @RequestBody(required = false) request: SubscriptionBackfillRequest?,
+    ): ResponseEntity<SubscriptionBackfillResultDto> {
+        val result = backfillService.backfill(
+            ruleId = ruleId,
+            postedAfter = request?.postedAfter,
+            startPage = request?.startPage,
+        )
+        return ResponseEntity.ok(
+            SubscriptionBackfillResultDto(
+                ruleId = result.ruleId,
+                pagesScanned = result.pagesScanned,
+                newCandidates = result.newCandidates,
+                accepted = result.accepted,
+                rejected = result.rejected,
+                ambiguous = result.ambiguous,
+                downloadsStarted = result.downloadsStarted,
+                stoppedReason = result.stoppedReason,
+                nextPage = result.nextPage,
+                finished = result.finished,
+            ),
+        )
+    }
+
+    /** 当前追补断点（0 = 未开始或已完成）。 */
+    @GetMapping("/backfill/{ruleId}/cursor")
+    fun backfillCursor(@PathVariable ruleId: Long): ResponseEntity<Map<String, Any>> =
+        ResponseEntity.ok(mapOf("ruleId" to ruleId, "nextPage" to backfillService.cursorOf(ruleId)))
 
     /** 候选收件箱：triage_decision 行（state 过滤 ACCEPT/REJECT/PENDING/SKIP/all），分页。 */
     @GetMapping("/candidates")

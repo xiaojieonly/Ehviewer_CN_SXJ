@@ -48,6 +48,17 @@ vi.mock('@/api/filterSlots', () => ({
   filterSlotsApi: { get: vi.fn(), put: vi.fn() },
 }))
 
+/**
+ * 下载页挂载时会静默拉一次拉黑清理清单。不 mock 就会打到真实网络
+ * （开发机上有 Vite 代理时甚至能拿到真数据，污染本文件的断言）。
+ */
+vi.mock('@/api/subscription', () => ({
+  subscriptionApi: {
+    pendingCleanup: vi.fn(async () => []),
+    applyCleanup: vi.fn(async () => ({ cancelled: 0, deleted: 0, uploaders: 0 })),
+  },
+}))
+
 vi.mock('@/api/preferences', () => ({
   preferencesApi: {
     get: vi.fn(async () => {

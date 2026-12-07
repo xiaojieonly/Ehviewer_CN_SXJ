@@ -126,29 +126,57 @@
         </PrefCard>
       </section>
 
-      <!-- ═══ 手机端拉黑（只读） ═══════════════════════════════════════ -->
+      <!-- ═══ 手机端拉黑（只读，可折叠 + 分类分页） ═══════════════════ -->
       <section>
         <SectionHeader title="手机端拉黑">
           <template #trailing>
             <span class="sub-rules__status" role="status">{{ blocks.length }} 条生效</span>
+            <button
+              type="button"
+              class="block-collapse"
+              :aria-expanded="blocksOpen"
+              @click="blocksOpen = !blocksOpen"
+            >
+              {{ blocksOpen ? '收起' : '展开' }}
+            </button>
           </template>
         </SectionHeader>
-        <PrefCard>
+        <!-- 默认折叠：376 条 chips 铺开会把整页顶走，真正要用的规则列表反而看不见。 -->
+        <PrefCard v-if="blocksOpen">
           <p class="sub-rules__desc">
             在 Android 端「Block the uploader / Block the tag」拉黑的条目，经同步上传到这里。
             订阅刷新会先按它们硬性排除——规则再符合也不会自动下载。增删请回到手机端操作。
           </p>
-          <p v-if="blocks.length === 0" class="block-empty">
+
+          <div v-if="blocks.length === 0" class="block-empty">
             手机端还没有拉黑任何标题、上传者或标签
-          </p>
-          <div v-else class="block-group-list">
-            <div v-for="group in blockGroups" :key="group.type" class="block-group">
-              <span class="block-group__label">{{ group.label }}</span>
-              <div class="block-group__chips">
-                <span v-for="item in group.items" :key="item.id" class="block-group__chip">{{ item.text }}</span>
-              </div>
-            </div>
           </div>
+
+          <template v-else>
+            <!-- 分页签：上传者 / 标签 / 其他。每类数量直接可见，不必滚到底。 -->
+            <div class="block-tabs" role="tablist">
+              <button
+                v-for="tab in blockTabs"
+                :key="tab.type"
+                type="button"
+                role="tab"
+                class="block-tabs__tab"
+                :class="{ 'block-tabs__tab--active': blockTab === tab.type }"
+                :aria-selected="blockTab === tab.type"
+                @click="blockTab = tab.type"
+              >
+                {{ tab.label }}
+                <span class="block-tabs__count">{{ tab.count }}</span>
+              </button>
+            </div>
+
+            <div v-if="visibleBlocks.length === 0" class="block-empty">这一类没有条目</div>
+            <div v-else class="block-group__chips">
+              <span v-for="item in visibleBlocks" :key="item.id" class="block-group__chip">
+                {{ item.text }}
+              </span>
+            </div>
+          </template>
         </PrefCard>
       </section>
 
@@ -157,6 +185,30 @@
         <PrefCard>
           <div class="sub-rules__actions">
             <button type="button" class="btn-primary" @click="openCreate">添加规则</button>
+          </div>
+        </PrefCard>
+      </section>
+
+      <!-- ═══ EH 订阅标签（原独立页，并入本页） ═══════════════════════
+           两者是同一件事的两半：watched tags 决定拉取范围，规则决定其中哪些要下。
+           默认折叠，避免把规则列表挤走。 -->
+      <section>
+        <SectionHeader title="EH 订阅标签">
+          <template #trailing>
+            <span class="sub-rules__status" role="status">{{ watchedTags.length }} 个</span>
+            <RouterLink class="sub-rules__link" to="/settings/server/watched">单独打开</RouterLink>
+          </template>
+        </SectionHeader>
+        <PrefCard>
+          <p class="sub-rules__desc">
+            这些是你在 EH 账号上订阅的标签（与 Android 端共用同一账号）。规则在此基础上
+            再做筛选；「广进模式」的规则直接吃这一份全量列表。
+          </p>
+          <p v-if="watchedTags.length === 0" class="sub-rules__empty">还没有订阅任何标签</p>
+          <div v-else class="block-group__chips">
+            <span v-for="tag in watchedTags" :key="tag.name" class="block-group__chip">
+              {{ tag.name }}
+            </span>
           </div>
         </PrefCard>
       </section>
@@ -204,11 +256,16 @@
               <AppTextField
                 v-else-if="draft.kind === 1"
                 v-model="draft.keyword"
-                label="关键词"
-                placeholder="标题/日文标题包含这个词即命中"
+                label="关键词（留空 = 广进模式）"
+                placeholder="留空则不锁关键词，列表里的条目全部进入筛选"
                 :error-text="draftErrors.keyword"
                 @update:model-value="draftErrors.keyword = ''"
               />
+              <!-- 广进模式要讲清楚代价：不锁关键词 = 每轮把列表全量过一遍规则。 -->
+              <p v-if="draft.kind === 1 && !draft.keyword.trim()" class="dialog__hint dialog__hint--wide">
+                广进模式：不按关键词过滤，列表里出现的作品都会进入筛选（分类/评分/标签/语言照常生效）。
+                真正的把关在这里——留空会有更多候选被判为「信息不足」。
+              </p>
             </section>
 
             <!-- ── 2. 筛掉什么（所有类型共享：订阅标签流同样会混进不要的东西） ── -->
@@ -316,6 +373,21 @@
               </p>
               <p class="dialog__hint">启用的规则会在下一个调度周期参与自动刷新。</p>
             </section>
+
+            <!-- ── 配置摘要：随时回答「我现在配成什么样、还会下什么」 ──────────
+                 用户反馈「怎么确定我少填了什么」——与其让他猜，不如把当前规则
+                 的实际效果算给他看，缺什么也点名。 -->
+            <section class="dialog__group summary">
+              <h3 class="dialog__group-title">这条规则会下什么</h3>
+              <ul class="summary__list">
+                <li v-for="(line, i) in ruleSummary" :key="i" class="summary__item">
+                  {{ line }}
+                </li>
+              </ul>
+              <p v-if="ruleWarnings.length > 0" class="summary__warn" role="status">
+                <strong>注意：</strong>{{ ruleWarnings.join('；') }}
+              </p>
+            </section>
           </div>
 
           <div class="dialog__actions">
@@ -362,10 +434,12 @@ import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } 
 import {
   subscriptionRulesApi,
   feedbackStatsApi,
+  watchedApi,
   RULE_KIND_LABELS,
   type RuleFeedbackStatsDto,
   type SubscriptionRuleKind,
   type SubscriptionRuleRow,
+  type WatchedTagDto,
 } from '@/api/subscriptionRules'
 import { subscribeJob } from '@/composables/useWebSocket'
 import type { JobWsEnvelope } from '@/composables/useWebSocket'
@@ -526,6 +600,12 @@ const enabledCount = computed(() => rules.value.filter((r) => r.enabled).length)
  */
 const blocks = ref<BlockedFilterDto[]>([])
 
+/** 默认折叠：376 条 chips 会淹没规则列表（用户实际要操作的东西）。 */
+const blocksOpen = ref(false)
+
+/** 当前查看的拉黑分类（0=标题 1=上传者 2=标签 3=命名空间）。 */
+const blockTab = ref(1)
+
 const BLOCK_TYPE_LABELS: Record<number, string> = {
   0: '标题',
   1: '上传者',
@@ -533,15 +613,19 @@ const BLOCK_TYPE_LABELS: Record<number, string> = {
   3: '标签命名空间',
 }
 
-const blockGroups = computed(() =>
+/** 分页签：只显示有内容的分类，并带上各自数量。 */
+const blockTabs = computed(() =>
   Object.entries(BLOCK_TYPE_LABELS)
     .map(([type, label]) => ({
       type: Number(type),
       label,
-      items: blocks.value.filter((b) => b.type === Number(type)),
+      count: blocks.value.filter((b) => b.type === Number(type)).length,
     }))
-    .filter((g) => g.items.length > 0),
+    .filter((t) => t.count > 0),
 )
+
+/** 当前分页签下的条目。 */
+const visibleBlocks = computed(() => blocks.value.filter((b) => b.type === blockTab.value))
 
 function conversionOf(ruleId: number): number | null {
   const stat = feedback.value.get(ruleId)
@@ -615,10 +699,27 @@ async function loadBlocks(): Promise<void> {
   blocks.value = await subscriptionApi.blocks()
 }
 
+/**
+ * EH 订阅标签（原独立页，现在内嵌在这里）。
+ *
+ * 拉取失败静默降级为空列表：这只影响展示，不该挡住规则管理。
+ */
+const watchedTags = ref<WatchedTagDto[]>([])
+
+async function loadWatchedTags(): Promise<void> {
+  try {
+    watchedTags.value = await watchedApi.list()
+  } catch (error) {
+    console.error('[ServerSubscriptionSettings] failed to load watched tags', error)
+    watchedTags.value = []
+  }
+}
+
 onMounted(() => {
   void loadRules()
   void loadFeedback()
   void loadBlocks()
+  void loadWatchedTags()
 })
 
 onBeforeUnmount(() => {
@@ -766,6 +867,77 @@ function emptyDraft(): RuleDraft {
 
 const draft = reactive<RuleDraft>(emptyDraft())
 
+/**
+ * 配置摘要：把当前草稿翻译成「这条规则实际会下载什么」。
+ *
+ * 用户反馈「输入框大小不一，看不出少填了什么」——与其靠视觉判断，不如直接把
+ * 规则的行为用人话列出来：命中什么、怎么排除、什么情况下会犹豫。
+ */
+const ruleSummary = computed(() => {
+  const lines: string[] = []
+
+  // 1) 来源
+  if (draft.kind === 0) {
+    lines.push(`来源：EH 订阅标签流「${draft.tagName.trim() || '（未填）'}」`)
+  } else if (draft.keyword.trim()) {
+    lines.push(`来源：关键词「${draft.keyword.trim()}」的搜索结果`)
+  } else {
+    lines.push('来源：EH 订阅标签流全量（广进模式，不锁关键词）')
+  }
+
+  // 2) 分类
+  const included = draft.includedCategories
+  if (included.length === 0) {
+    lines.push('分类：全不选 → 不会下载任何作品')
+  } else if (included.length >= 10) {
+    lines.push('分类：不限')
+  } else {
+    lines.push(`分类：${included.join('、')}`)
+  }
+
+  // 3) 附加筛选
+  const filters: string[] = []
+  if (draft.includeTags.length > 0) filters.push(`必含标签 ${draft.includeTags.join('、')}`)
+  if (draft.excludeTags.length > 0) filters.push(`排除标签 ${draft.excludeTags.join('、')}`)
+  if (draft.minRating > 0) filters.push(`评分 ≥ ${draft.minRating}`)
+  if (draft.language.trim()) filters.push(`语言 ${draft.language.trim()}`)
+  if (draft.uploader.trim()) filters.push(`上传者 ${draft.uploader.trim()}`)
+  if (draft.titleRegex.trim()) filters.push(`标题正则 /${draft.titleRegex.trim()}/`)
+  lines.push(filters.length > 0 ? `筛选：${filters.join('，')}` : '筛选：无（全部通过）')
+
+  // 4) 模糊处置
+  lines.push(
+    draft.ambiguousPolicy === 'skip'
+      ? '资料不全：只记录，不下载'
+      : '资料不全：照常下载',
+  )
+  lines.push(draft.enabled ? '状态：启用，下一个调度周期开始运行' : '状态：停用')
+
+  return lines
+})
+
+/** 明显会出问题、或与用户意图不符的配置，点名提示。 */
+const ruleWarnings = computed(() => {
+  const out: string[] = []
+  if (draft.includedCategories.length === 0) {
+    out.push('没有选中任何分类，这条规则永远不会下载')
+  }
+  if (draft.kind === 1 && !draft.keyword.trim() && draft.includeTags.length === 0 &&
+      draft.excludeTags.length === 0 && draft.minRating === 0 &&
+      !draft.language.trim() && !draft.uploader.trim() && !draft.titleRegex.trim()) {
+    out.push('没有任何筛选条件，会把它能看到的所有作品都下载下来')
+  }
+  if (draft.titleRegex.trim()) {
+    try {
+      new RegExp(draft.titleRegex.trim())
+    } catch {
+      out.push('标题正则语法有误，保存后该规则不会命中任何作品')
+    }
+  }
+  return out
+})
+
+
 /** CategoryTable 的 v-model（正向语义：点亮的才要）。 */
 const draftCategories = computed<GalleryCategory[]>({
   get: () => draft.includedCategories,
@@ -866,7 +1038,9 @@ function buildPayload(): SubscriptionSaveRequest | null {
   const excludeTags = [...draft.excludeTags]
   const keyword = draft.kind === 0 ? draft.tagName.trim() : draft.keyword.trim()
   if (draft.kind === 0 && !keyword) return null
-  if (draft.kind === 1 && !keyword) return null
+  // 关键词规则**允许留空** = 广进模式：不锁关键词，列表里的条目全部进入筛选，
+  // 只由分类/评分/标签/语言这些条件把关。后端 `hasNoPredicate()` 对空参数返回
+  // ACCEPT（纯拉取流），所以这里不必造假关键词。
   // 数值字段在表单里可为空（null）：除 intervalOverride（后端 Int? = 跟随全局）
   // 外，其余后端字段是非空 Int，空态归 0（= 不筛）。
   // category 仍是后端的排除位掩码，由 UI 的"包含分类"折算而来（全选 = 0）。
@@ -899,7 +1073,6 @@ async function submitDialog(): Promise<void> {
   if (!payload) {
     if (!draft.name.trim()) draftErrors.name = '名称不能为空'
     else if (draft.kind === 0) draftErrors.tagName = '标签名不能为空'
-    else if (draft.kind === 1) draftErrors.keyword = '关键词不能为空'
     return
   }
   // 编辑态：即时保存（防抖）；新建态：立即提交（避免用户等待感）。
@@ -1080,6 +1253,60 @@ onBeforeUnmount(() => {
   font-size: var(--text-super-small, 12px);
   color: var(--text-color-primary);
   word-break: break-all;
+}
+
+/* 拉黑区块的折叠按钮：376 条 chips 会把规则列表顶出屏幕，默认收起。 */
+.block-collapse {
+  padding: 3px 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-accent);
+  font-size: var(--text-super-small, 12px);
+  cursor: pointer;
+}
+
+.block-collapse:hover {
+  background: var(--color-surface);
+}
+
+/* 拉黑分类分页签：上传者 / 标签 / …，数量随标签一起显示。 */
+.block-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.block-tabs__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--divider-color);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-color-secondary);
+  font-size: var(--text-super-small, 12px);
+  cursor: pointer;
+}
+
+.block-tabs__tab--active {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: #fff;
+}
+
+.block-tabs__count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--translucent-bg);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-super-small, 12px);
+}
+
+.block-tabs__tab--active .block-tabs__count {
+  background: rgba(255, 255, 255, 0.25);
 }
 
 /* 标题右侧的词库刷新：低调的描边小按钮，不抢「添加规则」的主次。 */
@@ -1372,6 +1599,40 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: var(--text-super-small, 12px);
   color: var(--text-color-secondary);
+}
+
+/* 跨整行的说明（广进模式警示）：占满对话框宽度，不挤在输入框旁边。 */
+.dialog__hint--wide {
+  grid-column: 1 / -1;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--color-surface);
+  line-height: 1.5;
+}
+
+/* 配置摘要：把规则的实际行为列成人话，回答「我现在会下什么」。 */
+.summary__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.summary__item {
+  padding: 3px 0;
+  font-size: var(--text-super-small, 12px);
+  color: var(--text-color-secondary);
+  line-height: 1.5;
+}
+
+.summary__warn {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-red-500);
+  font-size: var(--text-super-small, 12px);
+  line-height: 1.5;
 }
 
 .dialog__actions {
