@@ -123,6 +123,13 @@ class AutoHarvestFlowTest {
                 SyncClock(),
                 CurrentUsernameProvider(),
                 mock(SyncService::class.java),
+                // 规则仓库：本用例不涉及「规则是否消费标签」，给空实现即可。
+                mock(com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository::class.java)
+                    .also {
+                        org.mockito.Mockito.`when`(
+                            it.findByEnabledTrueAndDeletedFalseOrderByIdAsc(),
+                        ).thenReturn(emptyList())
+                    },
             ),
         )
     }

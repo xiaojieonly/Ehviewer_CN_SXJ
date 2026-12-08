@@ -459,6 +459,28 @@ public class GalleryListParser {
         return gi;
     }
 
+    /**
+     * 从列表行解析标签，写入 [GalleryInfo#tgList]，并回填 [GalleryInfo#simpleTags]。
+     *
+     * `.gt` / `.gtl` 元素的 `title` 属性本身就是 `namespace:tag` 形式
+     * （如 `title="female:milf"`），与 `SubscriptionRuleEngine.matchesTag` 期望的
+     * 格式一致，所以可以直接回填 `simpleTags`。
+     *
+     * ## 为什么需要这个回填
+     *
+     * `simpleTags` 原先只在 `if (tbody != null)` 分支里填，而 EH 列表页的
+     * `glname` 里根本没有 `<tbody>`——那个分支永远不成立，列表行的 `simpleTags`
+     * 恒为 null。后果是规则引擎的标签谓词全部失明：`includeTags` 只能落到
+     * AMBIGUOUS，`excludeTags` 则静默放行（fail-open），排除 NTR 之类的规则
+     * 实际不生效。数据一直就在 `tgList` 里，只是没接上。
+     *
+     * ## 已知限制
+     *
+     * 列表页只渲染**标签预览子集**（实测 9–12 个），不是该画廊的全量标签。
+     * 因此「有这些标签」可靠，「没有某个标签」不可靠——否定谓词的可靠性取决于
+     * 调用方是否走过 API 补拉（`SiteEngine.fillGalleryListByApi` 用 `gdata`
+     * 的完整 `tags` 覆盖 `simpleTags`）。
+     */
     private static void parserTag(final GalleryInfo gi, final Element e) {
         Elements gts = JsoupUtils.getElementsByClass(e, "gt");
         if (gts != null) {
@@ -470,6 +492,11 @@ public class GalleryListParser {
                 gi.tgList = new ArrayList<>();
             }
             gi.tgList.addAll(gtl.eachAttr("title"));
+        }
+        // 回填 simpleTags：优先保留已由 API 补拉写入的全量集合（那是权威数据），
+        // 只在仍为空时才用列表预览兜底。
+        if (gi.simpleTags == null && gi.tgList != null && !gi.tgList.isEmpty()) {
+            gi.simpleTags = gi.tgList.toArray(new String[0]);
         }
     }
 

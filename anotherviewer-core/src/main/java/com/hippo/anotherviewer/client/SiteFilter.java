@@ -63,8 +63,30 @@ public class SiteFilter {
         install(null);
     }
 
+    /**
+     * 外部消费者（订阅规则引擎）是否也需要标签。
+     *
+     * 列表页只渲染标签预览子集，规则里的标签谓词要准确就必须走 gdata API 补拉
+     * （拿到全量标签）。原先这个决定只由「拉黑列表里有没有标签类型」触发，
+     * 导致「没设标签拉黑、只写了标签规则」时补拉不会发生，标签谓词静默失明。
+     */
+    private static volatile boolean sTagsConsumedByRules = false;
+
+    /** 由服务端在规则用到标签谓词时置位；与 [install] 一样是进程级全局状态。 */
+    public static void setTagsConsumedByRules(boolean consumed) {
+        sTagsConsumedByRules = consumed;
+    }
+
+    public static boolean isTagsConsumedByRules() {
+        return sTagsConsumedByRules;
+    }
+
     /** Whether the list API pass must be triggered to attach tags. */
     public boolean needTags() {
+        // 订阅规则要按标签判定 → 必须补拉全量标签（列表预览子集不够）。
+        if (sTagsConsumedByRules) {
+            return true;
+        }
         for (Rule rule : mRules) {
             if (rule.mode == MODE_TAG || rule.mode == MODE_TAG_NAMESPACE) {
                 return true;
