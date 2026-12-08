@@ -16,6 +16,9 @@ import com.hippo.anotherviewer.web.dto.CandidateDto
 import com.hippo.anotherviewer.web.dto.CandidateListResponse
 import com.hippo.anotherviewer.web.dto.SubscriptionBackfillRequest
 import com.hippo.anotherviewer.web.dto.SubscriptionBackfillResultDto
+import com.hippo.anotherviewer.web.dto.SubscriptionImportRequest
+import com.hippo.anotherviewer.web.dto.RuleExprValidator
+import com.hippo.anotherviewer.web.dto.toSaveRequest
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleDto
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleListResponse
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
@@ -70,6 +73,10 @@ class SubscriptionController(
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
     private val mapper = jacksonObjectMapper()
+
+    /** 读 params 专用 mapper：容忍未知字段（params 会随功能迭代加新键）。 */
+    private val paramsMapper = jacksonObjectMapper()
+        .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     /** 规则列表（存活行，id 序）。 */
     @GetMapping("/list")
@@ -305,6 +312,64 @@ class SubscriptionController(
         )
     }
 
+    // ── 导出 / 导入 ──
+
+    /**
+     * 导出单条规则为可分享的 JSON。
+     *
+     * 带上 `schemaVersion` 是为了将来改结构时能识别旧文件——这个字段在导入侧
+     * 会被校验。`expr` 原样带出，所以带分支的复杂规则可以直接
+     * 贴给别人或存到笔记里。
+     */
+    @GetMapping("/{id}/export")
+    fun exportRule(@PathVariable id: Long): ResponseEntity<*> {
+        val entity = ruleRepository.findById(id).orElse(null)
+            ?.takeIf { !it.deleted }
+            ?: return errorEnvelope(HttpStatus.NOT_FOUND, "RULE_NOT_FOUND", "rule $id not found")
+        return ResponseEntity.ok(
+            mapOf(
+                "schemaVersion" to EXPORT_SCHEMA_VERSION,
+                "rule" to entity.toDto(),
+            ),
+        )
+    }
+
+    /** 导出全部存活规则（便于整体备份或分享一整套偏好）。 */
+    @GetMapping("/export-all")
+    fun exportAll(): ResponseEntity<*> =
+        ResponseEntity.ok(
+            mapOf(
+                "schemaVersion" to EXPORT_SCHEMA_VERSION,
+                "rules" to ruleRepository.findByDeletedFalseOrderByIdAsc().map { it.toDto() },
+            ),
+        )
+
+    /**
+     * 从导出的 JSON 导入一条规则。
+     *
+     * 复用 `/save` 的校验与落库路径，只多一层「文件结构 + 表达式合法性」检查：
+     * 表达式非法时返回 400 并指出出错路径，**不能**静默存进去——那样规则会
+     * 在下一轮刷新时才发现有问题。
+     */
+    @PostMapping("/import")
+    fun importRule(@Valid @RequestBody request: SubscriptionImportRequest): ResponseEntity<*> {
+        val rule = request.rule
+        if (rule.name.isBlank()) {
+            return errorEnvelope(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "rule name is required")
+        }
+        // 表达式结构校验：把问题连路径一起回给调用方。
+        rule.params.expr?.let { expr ->
+            val problems = RuleExprValidator.validate(expr)
+            if (problems.isNotEmpty()) {
+                val detail = problems.joinToString("; ") { "${it.path}: ${it.message}" }
+                return errorEnvelope(HttpStatus.BAD_REQUEST, "EXPR_INVALID", detail)
+            }
+        }
+        // 交给既有保存路径（重名会走 409）。
+        val saveRequest = rule.toSaveRequest()
+        return save(saveRequest)
+    }
+
     // ── 内部：实体构造/更新 ──
 
     private fun newRule(request: SubscriptionSaveRequest, kind: SubscriptionRuleKind): SubscriptionRuleEntity {
@@ -360,6 +425,8 @@ class SubscriptionController(
         excludeTags = excludeTags,
         titleRegex = titleRegex,
         ambiguousPolicy = AmbiguousPolicy.normalize(ambiguousPolicy),
+        // 逻辑表达式原样透传：UI 只编辑这一段 JSON，不在表单里拆解它。
+        expr = expr,
     )
 
     // ── 内部：DTO 映射 ──
@@ -380,10 +447,15 @@ class SubscriptionController(
         lastModified = lastModified,
     )
 
-    /** params JSON → SubscriptionRuleParams（损坏回落空参数 = 纯拉取流）。 */
+    /**
+     * params JSON → SubscriptionRuleParams。
+     *
+     * 关掉未知字段失败：params 会随功能迭代加新键（如 `expr`），不希望老代码
+     * 因为不认识某个键就把整份配置读成默认值。
+     */
     private fun SubscriptionRuleEntity.parseParamsJson(): SubscriptionRuleParams {
         val parsed = params?.let { p ->
-            runCatching { mapper.readValue<SubscriptionRuleParams>(p) }.getOrNull()
+            runCatching { paramsMapper.readValue<SubscriptionRuleParams>(p) }.getOrNull()
         }
         return parsed ?: SubscriptionRuleParams()
     }
@@ -409,4 +481,14 @@ class SubscriptionController(
         actedOn = actedOn,
         subscriptionId = subscriptionId,
     )
+
+    private companion object {
+        /**
+         * 导出文件的结构版本。
+         *
+         * 单独带一个版本号而不是复用 API 版本：导出文件会在仓库外流通（贴进聊天、
+         * 存进笔记），将来改结构时得能识别旧文件。
+         */
+        const val EXPORT_SCHEMA_VERSION = 1
+    }
 }

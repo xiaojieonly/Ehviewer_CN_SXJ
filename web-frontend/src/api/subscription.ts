@@ -1,4 +1,5 @@
 import client from './client'
+import type { RuleExpr } from '@/utils/ruleExpr'
 
 /**
  * 订阅规则 API（plan-2026-11-29 §5 契约，autoharvest 功能①）：
@@ -6,6 +7,8 @@ import client from './client'
  *   POST /api/v1/subscription/save                  （规则保存请求体）
  *   POST /api/v1/subscription/delete/{id}
  *   POST /api/v1/subscription/run/{id}              → 202 { jobId }（SUBSCRIPTION_REFRESH Job）
+ *   GET  /api/v1/subscription/{id}/export           → { schemaVersion, rule }
+ *   POST /api/v1/subscription/import                → 从导出 JSON 新建（重名 409）
  *   GET  /api/v1/subscription/candidates?state=     → 分页 CandidateDto
  */
 
@@ -29,6 +32,13 @@ export interface SubscriptionRuleParams {
   titleRegex?: string | null
   /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
   ambiguousPolicy?: string
+  /**
+   * 可选布尔表达式；非 null 时后端**跳过**上面全部扁平谓词。
+   *
+   * 用户手写 JSON，前端只在提交前用 `parseRuleExpr` 校验形状——这里不重新
+   * 定义一遍结构，直接复用 `RuleExpr`，避免两份类型各自漂移。
+   */
+  expr?: RuleExpr | null
 }
 
 /** 订阅规则 DTO（后端 SubscriptionRuleDto）。 */
@@ -81,6 +91,13 @@ export interface SubscriptionSaveRequest {
   intervalOverride?: number | null
   /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
   ambiguousPolicy?: string
+  /**
+   * 可选布尔表达式；非 null 时后端**跳过**全部扁平谓词（见 params.expr）。
+   *
+   * 与 {@link SubscriptionRuleParams.expr} 同一个类型：一处定义，省得两份
+   * 结构各自漂移。
+   */
+  expr?: RuleExpr | null
 }
 
 /** 候选画廊（后端 CandidateDto；收件箱与 /subscription/candidates 共用）。 */
@@ -114,6 +131,23 @@ export interface CandidateDto {
 export interface SubscriptionListResponse {
   rules: SubscriptionRuleDto[]
   total: number
+}
+
+/**
+ * 导出的规则文件（GET /subscription/{id}/export）。
+ *
+ * 后端发的是 `{schemaVersion, rule}` 信封——**不是**裸规则对象。带版本号是为了
+ * 将来改结构时能识别旧文件；导入侧只认 `rule`，多余的键原样忽略。
+ */
+export interface SubscriptionRuleExportFile {
+  schemaVersion: number
+  rule: SubscriptionRuleDto
+}
+
+/** POST /subscription/import 请求体（与导出文件同形，schemaVersion 缺省按 1）。 */
+export interface SubscriptionImportRequest {
+  schemaVersion?: number
+  rule: SubscriptionRuleDto
 }
 
 /** 202 Job 提交响应（统一 Job 模式，JobSubmitResponse）。 */
@@ -228,6 +262,33 @@ export const subscriptionApi = {
   /** 手动触发一次规则刷新（202 提交；进度经 STOMP /topic/jobs/all）。 */
   async run(id: number): Promise<JobSubmitResponse> {
     const { data } = await client.post<JobSubmitResponse>(`/subscription/run/${id}`)
+    return data
+  },
+
+  /**
+   * 导出单条规则为可分享的 JSON（`{schemaVersion, rule}`）。
+   *
+   * 失败回 `null` 而不是空对象：导出按钮要照实提示「导出失败」，给一份空
+   * JSON 让用户贴出去，等于把坏数据传播给他的朋友。
+   */
+  async exportRule(id: number): Promise<SubscriptionRuleExportFile | null> {
+    try {
+      const { data } = await client.get<SubscriptionRuleExportFile>(`/subscription/${id}/export`)
+      return data
+    } catch (error) {
+      console.warn('[subscriptionApi] exportRule failed', error)
+      return null
+    }
+  },
+
+  /**
+   * 从导出的 JSON 新建一条规则；重名时后端回 409（RULE_NAME_EXISTS）。
+   *
+   * 这里**不吞异常**：导入是用户点确认的显式动作，错误码（重名 / 表达式非法）
+   * 必须能传回对话框，否则他只是看到「什么都没发生」。
+   */
+  async importRule(payload: SubscriptionImportRequest): Promise<SubscriptionRuleDto> {
+    const { data } = await client.post<SubscriptionRuleDto>('/subscription/import', payload)
     return data
   },
 

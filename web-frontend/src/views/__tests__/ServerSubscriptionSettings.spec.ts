@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
 import ServerSubscriptionSettings from '../settings/ServerSubscriptionSettings.vue'
 import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } from '@/api/subscription'
-import { subscriptionRulesApi, feedbackStatsApi, type SubscriptionRuleRow } from '@/api/subscriptionRules'
+import { subscriptionRulesApi, feedbackStatsApi, watchedApi, type SubscriptionRuleRow } from '@/api/subscriptionRules'
 import CategoryTable from '@/components/search/CategoryTable.vue'
 import TagInput from '@/components/form/TagInput.vue'
 import { maskToIncluded, includedToMask } from '@/components/search/searchFilters'
@@ -25,6 +26,8 @@ vi.mock('@/api/subscriptionRules', async () => {
     ...actual,
     subscriptionRulesApi: { list: vi.fn() },
     feedbackStatsApi: { stats: vi.fn() },
+    // EH 订阅标签已合并为本页的只读摘要区，挂载时会拉一次；不 mock 会打真实网络。
+    watchedApi: { list: vi.fn(async () => []) },
   }
 })
 
@@ -63,10 +66,41 @@ async function mountView(rules: SubscriptionRuleRow[] = [], blocks: BlockedFilte
   vi.mocked(subscriptionRulesApi.list).mockResolvedValue(rules)
   vi.mocked(feedbackStatsApi.stats).mockResolvedValue([])
   vi.mocked(subscriptionApi.blocks).mockResolvedValue(blocks)
-  wrapper = mount(ServerSubscriptionSettings, { global: { stubs: { RouterLink: true } } })
+  wrapper = mount(ServerSubscriptionSettings, {
+    global: {
+      // 带插槽的 stub：`RouterLink: true` 会把子节点吞掉，导致文案断言失败。
+      // 另在 components 里注册一份带 `to` 透传的实现——当前 vue-test-utils 版本下
+      // stubs 传入组件对象会被吞成空壳，`/settings/server/watched` 这类地址断言
+      // 就只能靠 components 注册才会出现在 HTML 里。
+      stubs: { RouterLink: { template: '<a><slot /></a>' } },
+      components: {
+        RouterLink: defineComponent({
+          name: 'RouterLink',
+          props: { to: { type: [String, Object], default: '' } },
+          setup(props, { slots }) {
+            return () => h('a', { href: String(props.to) }, slots.default?.())
+          },
+        }),
+      },
+    },
+  })
   await Promise.resolve()
   await Promise.resolve()
   return wrapper
+}
+
+/**
+ * 在**根 wrapper** 上找组件，而不是 `dialog.findComponent(...)`。
+ *
+ * vue-test-utils 的 scoped findComponent 依赖 `element.__vueParentComponent`
+ * 反查组件实例，happy-dom 这一版已经不再挂这个字段，于是 dialog 内的
+ * `findComponent` 一律返回空壳。根 wrapper 走 vnode 树遍历，不受影响；
+ * 对话框只有一个且断言前必然已打开，所以按根查等价。
+ */
+function dialogComponents<T>(w: VueWrapper, component: T): VueWrapper[] {
+  // findAllComponents 的泛型重载在 `component as never` 下会退化成摘要类型，
+  // 显式收成 VueWrapper[] 才能访问 .vm；props 走断言调用绕开重载收窄。
+  return w.findAllComponents(component as never) as unknown as VueWrapper[]
 }
 
 /** 打开「添加规则」对话框（新建态：提交即保存，无 600ms 防抖）。 */
@@ -102,14 +136,15 @@ afterEach(() => {
 })
 
 describe('ServerSubscriptionSettings 表单结构', () => {
-  it('只渲染「规则 / 筛选 / 运行 / 摘要」四段，且不再有页码/LLM 提示/下载标签输入框', async () => {
+  it('只渲染「规则 / 筛选 / 逻辑表达式 / 运行 / 摘要」五段，且不再有页码/LLM 提示/下载标签输入框', async () => {
     const w = await mountView()
     await openCreateDialog(w)
 
     const groups = draftDialog(w).findAll('.dialog__group-title').map((g) => g.text())
-    // 第四段「这条规则会下什么」是配置摘要：把规则行为翻成人话，
-    // 回答用户「怎么确定我少填了什么」。
-    expect(groups).toEqual(['规则', '筛选', '运行', '这条规则会下什么'])
+    // 「逻辑表达式」是 2026-12 加的一段：扁平谓词表达不了「多选其一 + 整组排除」这类
+    // 分支，所以给一个手写 JSON 的入口（默认折叠）。
+    // 「这条规则会下什么」是配置摘要：把规则行为翻成人话，回答用户「怎么确定我少填了什么」。
+    expect(groups).toEqual(['规则', '筛选', '逻辑表达式', '运行', '这条规则会下什么'])
 
     const labels = draftDialog(w).findAll('.app-text-field__label, label').map((l) => l.text())
     const joined = labels.join('|')
@@ -140,7 +175,7 @@ describe('ServerSubscriptionSettings 表单结构', () => {
     await openCreateDialog(w)
 
     // 通过 CategoryTable 事件清空全部分类。
-    const table = draftDialog(w).findComponent(CategoryTable)
+    const table = dialogComponents(w, CategoryTable)[0]!
     await table.vm.$emit('update:selected', [])
     await w.vm.$nextTick()
 
@@ -151,9 +186,12 @@ describe('ServerSubscriptionSettings 表单结构', () => {
     const w = await mountView()
     await openCreateDialog(w)
 
-    const table = draftDialog(w).findComponent(CategoryTable)
+    const table = dialogComponents(w, CategoryTable)[0]!
     expect(table.exists()).toBe(true)
-    expect(table.props('selected')).toEqual([...CATEGORY_ORDER])
+    // `props()` 在 happy-dom + 根级 findAllComponents 下会取不到 componentVM，
+    // 直接读实例上的 $props。
+    expect((table.vm as unknown as { $props: Record<string, unknown> }).$props.selected)
+      .toEqual([...CATEGORY_ORDER])
 
     // 高级条件默认收起，展开后才出现排序/语言/上传者/正则。
     expect(draftDialog(w).find('.dialog__advanced').exists()).toBe(false)
@@ -171,8 +209,8 @@ describe('ServerSubscriptionSettings 表单结构', () => {
     await Promise.resolve()
 
     expect(draftDialog(w).text()).toContain('订阅标签名')
-    expect(draftDialog(w).findComponent(CategoryTable).exists()).toBe(true)
-    expect(draftDialog(w).findComponent(TagInput).exists()).toBe(true)
+    expect(dialogComponents(w, CategoryTable)[0]!.exists()).toBe(true)
+    expect(dialogComponents(w, TagInput)[0]!.exists()).toBe(true)
   })
 })
 
@@ -182,10 +220,12 @@ describe('ServerSubscriptionSettings 标签输入', () => {
     const w = await mountView()
     await openCreateDialog(w)
 
-    const inputs = draftDialog(w).findAllComponents(TagInput)
+    const inputs = dialogComponents(w, TagInput)
     expect(inputs).toHaveLength(2)
-    expect(inputs[0].props('label')).toBe('必含标签')
-    expect(inputs[1].props('label')).toBe('排除标签')
+    const labelOf = (i: number): unknown =>
+      (inputs[i]!.props as unknown as (key: string) => unknown)('label')
+    expect(labelOf(0)).toBe('必含标签')
+    expect(labelOf(1)).toBe('排除标签')
   })
 
   it('排除标签提交成字符串数组（裸名由引擎按命名空间匹配）', async () => {
@@ -193,7 +233,7 @@ describe('ServerSubscriptionSettings 标签输入', () => {
     await openCreateDialog(w)
 
     await fillRequired(w)
-    const exclude = draftDialog(w).findAllComponents(TagInput)[1]
+    const exclude = dialogComponents(w, TagInput)[1]!
     exclude.vm.$emit('update:modelValue', ['netorare', 'female:yuri'])
     await Promise.resolve()
     await draftDialog(w).find('.dialog__actions .btn-primary').trigger('click')
@@ -213,7 +253,7 @@ describe('ServerSubscriptionSettings 标签输入', () => {
     expect(vi.mocked(subscriptionApi.save).mock.calls[0][0].ambiguousPolicy).toBe('DOWNLOAD')
 
     vi.mocked(subscriptionApi.save).mockClear()
-    const policySelect = draftDialog(w)
+    const policySelect = w
       .findAllComponents({ name: 'AppSelect' })
       .find((s: { props: (key: string) => unknown }) => s.props('label') === '资料不全时')
     expect(policySelect).toBeTruthy()
@@ -262,6 +302,95 @@ describe('ServerSubscriptionSettings 提交载荷', () => {
   })
 })
 
+/**
+ * 编辑保存不能丢字段。
+ *
+ * 这是本次改造修掉的一个既有 bug：`buildPayload()` 原先从零重建 payload，
+ * 它不认识的键会被丢掉、`advanceSearch`/`pageFrom`/`pageTo`/`llmHint` 被写死成
+ * 默认值。加了 `expr` 之后这个 bug 会变得致命——用户精心写的表达式只要在 UI 里
+ * 点一次保存就没了。
+ */
+describe('ServerSubscriptionSettings 编辑保存不丢字段', () => {
+  const exprSentinel = {
+    type: 'pred' as const,
+    kind: 'tag' as const,
+    value: 'ns:a1',
+  }
+
+  it('保留 expr 与那些表单不编辑的字段', async () => {
+    const w = await mountView([
+      ruleFixture({
+        params: {
+          keyword: 'touhou',
+          category: 0,
+          sort: 0,
+          advanceSearch: 3,
+          pageFrom: 7,
+          expr: exprSentinel,
+        } as never,
+        llmHint: 'keep-me',
+      }),
+    ])
+
+    // 进编辑态，改名字后点保存（编辑态保存也走 submitDialog 的防抖路径）。
+    const editBtn = w.findAll('button').find((b) => b.attributes('aria-label')?.startsWith('编辑'))
+    expect(editBtn).toBeTruthy()
+    await editBtn!.trigger('click')
+    await flushPromises()
+
+    const nameInput = draftDialog(w).findAll('.app-text-field input')[0]!
+    await nameInput.setValue('改名了')
+    await flushPromises()
+
+    const saveBtn = draftDialog(w).findAll('.dialog__actions .btn-primary')[0]!
+    await saveBtn.trigger('click')
+    // 编辑态保存有 600ms 防抖，等真实计时器过去。
+    await new Promise((r) => setTimeout(r, 800))
+    await flushPromises()
+
+    const calls = vi.mocked(subscriptionApi.save).mock.calls
+    expect(calls.length).toBeGreaterThan(0)
+    const payload = calls[calls.length - 1]![0] as unknown as Record<string, unknown>
+
+    expect(payload.name).toBe('改名了')
+    // expr 必须原样带回去，否则「保存一次表达式就没了」。
+    expect(payload.expr).toEqual(exprSentinel)
+    // 表单不编辑的字段同样不能被抹成默认值。
+    expect(payload.advanceSearch).toBe(3)
+    expect(payload.pageFrom).toBe(7)
+    expect(payload.llmHint).toBe('keep-me')
+  })
+
+  it('清空表达式输入框会真的清掉 expr，而不是被展开值复活', async () => {
+    const w = await mountView([
+      ruleFixture({
+        params: { keyword: 'touhou', category: 0, sort: 0, expr: exprSentinel } as never,
+      }),
+    ])
+
+    const editBtn = w.findAll('button').find((b) => b.attributes('aria-label')?.startsWith('编辑'))
+    await editBtn!.trigger('click')
+    await flushPromises()
+
+    // 编辑已有表达式的规则时，表达式区块会自动展开（openEdit 里 exprOpen = Boolean(...)），
+    // 不要再点 toggle，否则反而会把它关掉。
+    const textarea = draftDialog(w).find('textarea')
+    expect(textarea.exists()).toBe(true)
+    await textarea.setValue('')
+    await flushPromises()
+
+    const saveBtn = draftDialog(w).findAll('.dialog__actions .btn-primary')[0]!
+    await saveBtn.trigger('click')
+    await new Promise((r) => setTimeout(r, 800))
+    await flushPromises()
+
+    const calls = vi.mocked(subscriptionApi.save).mock.calls
+    expect(calls.length).toBeGreaterThan(0)
+    const payload = calls[calls.length - 1]![0] as unknown as Record<string, unknown>
+    expect(payload.expr).toBeNull()
+  })
+})
+
 describe('ServerSubscriptionSettings 列表摘要', () => {
   it('把位掩码翻译成人话，全选分类时省略分类描述', async () => {
     const w = await mountView([ruleFixture()])
@@ -283,6 +412,62 @@ describe('ServerSubscriptionSettings 列表摘要', () => {
   it('没有任何条件时给出诚实提示', async () => {
     const w = await mountView([ruleFixture({ params: { keyword: null, category: 0, sort: 0 } })])
     expect(w.find('.rule-row__summary').text()).toBe('未设筛选条件，拉到的全部下载')
+  })
+})
+
+describe('ServerSubscriptionSettings EH 订阅标签摘要', () => {
+  it('is collapsed by default and shows only the count', async () => {
+    vi.mocked(watchedApi.list).mockResolvedValue([
+      { name: 'female:yuri', tagName: 'yuri', watched: true, hidden: false, color: '' },
+    ])
+    const w = await mountView()
+    await flushPromises()
+    // 折叠态只出数量，不出 chips——避免又一个墙。
+    expect(w.text()).toContain('1 个')
+    expect(w.text()).not.toContain('female:yuri')
+  })
+
+  it('expands to a bounded preview, not the whole list', async () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({
+      name: `artist:person${i}`,
+      tagName: `person${i}`,
+      watched: true,
+      hidden: false,
+      color: '',
+    }))
+    vi.mocked(watchedApi.list).mockResolvedValue(many)
+    const w = await mountView()
+    await flushPromises()
+
+    // 摘要区是页面上第二个折叠按钮（第一个是拉黑列表）。
+    const collapses = w.findAll('.block-collapse')
+    const watchedToggle = collapses[collapses.length - 1]!
+    await watchedToggle.trigger('click')
+
+    expect(w.text()).toContain('仅显示前 24 个')
+    expect(w.text()).toContain('共 40 个')
+  })
+
+  it('explains that it only feeds broad-mode rules', async () => {
+    const w = await mountView()
+    await flushPromises()
+    const collapses = w.findAll('.block-collapse')
+    await collapses[collapses.length - 1]!.trigger('click')
+    // 说明文字必须点明作用范围，否则又会让人以为它和规则重复。
+    expect(w.text()).toContain('广进模式')
+  })
+
+  it('links to the management page', async () => {
+    const w = await mountView()
+    await flushPromises()
+    const collapses = w.findAll('.block-collapse')
+    await collapses[collapses.length - 1]!.trigger('click')
+    await flushPromises()
+
+    // RouterLink 在未安装 router 的测试环境里是未解析组件，渲染成自定义元素，
+    // 断言它的 to 属性而不是文本内容（组件库对 slot 的处理随版本变化）。
+    const html = w.html()
+    expect(html).toContain('/settings/server/watched')
   })
 })
 

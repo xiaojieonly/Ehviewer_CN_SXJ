@@ -108,6 +108,15 @@
               <button
                 type="button"
                 class="rule-row__btn"
+                :aria-label="`导出 JSON：${rule.name}`"
+                title="导出 JSON"
+                @click="exportRule(rule)"
+              >
+                <AppIcon name="copy" size="20px" />
+              </button>
+              <button
+                type="button"
+                class="rule-row__btn"
                 :aria-label="`编辑 ${rule.name}`"
                 @click="openEdit(rule)"
               >
@@ -243,7 +252,58 @@
       <section>
         <PrefCard>
           <div class="sub-rules__actions">
+            <!-- 导入与添加并列：两者都是"新建一条规则"，只是来源不同 -->
+            <button type="button" class="btn-text btn-text--outline" @click="openImport">
+              导入 JSON
+            </button>
             <button type="button" class="btn-primary" @click="openCreate">添加规则</button>
+          </div>
+        </PrefCard>
+      </section>
+
+      <!-- ═══ EH 订阅标签（原独立页，合并为只读摘要） ═══════════════════
+           它只是「广进模式」规则的输入范围，不参与规则判定本身，所以不再单开
+           一页，也不在这里重复提供增删入口（维护请去原页，那里有完整表单）。
+           默认折叠 + 只显示少量样本，避免又是一个 chips 墙。 -->
+      <section>
+        <SectionHeader title="EH 订阅标签">
+          <template #trailing>
+            <span class="sub-rules__status" role="status">{{ watchedTags.length }} 个</span>
+            <button
+              type="button"
+              class="block-collapse"
+              :aria-expanded="watchedOpen"
+              @click="watchedOpen = !watchedOpen"
+            >
+              {{ watchedOpen ? '收起' : '展开' }}
+            </button>
+          </template>
+        </SectionHeader>
+        <PrefCard v-if="watchedOpen">
+          <p class="sub-rules__desc">
+            你在 EH 账号上关注的标签（与 Android 端共用同一账号）。它只决定
+            「广进模式」规则能看到哪些作品——不锁关键词的规则直接消费这份流；
+            有关键词的规则走搜索，与这里无关。
+          </p>
+          <p v-if="watchedTags.length === 0" class="block-empty">还没有关注任何标签</p>
+          <template v-else>
+            <div class="block-group__chips">
+              <span
+                v-for="tag in watchedTags.slice(0, WATCHED_PREVIEW)"
+                :key="tag.name"
+                class="block-group__chip"
+              >
+                {{ tag.name }}
+              </span>
+            </div>
+            <p v-if="watchedTags.length > WATCHED_PREVIEW" class="block-count">
+              仅显示前 {{ WATCHED_PREVIEW }} 个，共 {{ watchedTags.length }} 个
+            </p>
+          </template>
+          <div class="sub-rules__actions">
+            <RouterLink class="sub-rules__link" to="/settings/server/watched">
+              管理订阅标签 →
+            </RouterLink>
           </div>
         </PrefCard>
       </section>
@@ -377,6 +437,48 @@
               </div>
             </section>
 
+            <!-- ── 4. 逻辑表达式（可选，取代上面的全部筛选） ────────────────
+                 不提供树编辑器：用户手边就有编码 agent，直接写 JSON 比拖节点快且
+                 可分享。这里是**唯一**能表达「多选其一 + 整组排除」的入口，所以
+                 默认折叠而不是隐藏——折叠是为了不让长文本框压住常用字段。 -->
+            <section class="dialog__group">
+              <h3 class="dialog__group-title">逻辑表达式</h3>
+              <button
+                type="button"
+                class="dialog__toggle"
+                :aria-expanded="exprOpen"
+                @click="exprOpen = !exprOpen"
+              >
+                <AppIcon :name="exprOpen ? 'chevron-up' : 'chevron-down'" size="20px" />
+                <span>{{ exprOpen ? '收起高级：逻辑表达式（JSON）' : '高级：逻辑表达式（JSON）' }}</span>
+                <span v-if="exprText.trim() && exprResult.ok" class="dialog__toggle-badge">已启用</span>
+              </button>
+
+              <div v-if="exprOpen" class="expr">
+                <p class="dialog__hint dialog__hint--wide">
+                  写上表达式后，上面所有筛选条件都不再生效——它自己就是完整的判定规则。
+                  留空则照旧用上面的条件（既有规则不受影响）。
+                </p>
+                <textarea
+                  v-model="exprText"
+                  class="expr__input"
+                  :class="{ 'expr__input--error': exprError }"
+                  rows="8"
+                  spellcheck="false"
+                  aria-label="逻辑表达式 JSON"
+                  placeholder='例如：{"type":"and","of":[{"type":"pred","kind":"tag","value":"ns:a1"}]}'
+                />
+                <p v-if="exprError" class="expr__error" role="alert">{{ exprError }}</p>
+                <p v-else-if="exprDescription" class="expr__summary" role="status">
+                  {{ exprDescription }}
+                </p>
+                <p class="dialog__hint">
+                  可用节点：and / or / not / pred。叶子谓词的 kind：
+                  tag / uploader / title / titleRegex / category / minRating / language / pages。
+                </p>
+              </div>
+            </section>
+
             <!-- ── 3. 怎么跑 ───────────────────────────────────────── -->
             <section class="dialog__group">
               <h3 class="dialog__group-title">运行</h3>
@@ -456,6 +558,59 @@
       </div>
     </Transition>
 
+    <!-- ═══ 导入 JSON 对话框 ═════════════════════════════════════════
+         粘贴导出文件 → 预览（名称/类型/摘要/表达式人话）→ 确认新建。
+         预览是必要的：导入是新建一条会真的自动下载的规则，盲确认后患无穷。 -->
+    <Transition name="dialog">
+      <div v-if="importOpen" class="dialog-scrim" @click.self="closeImport">
+        <div class="dialog" role="dialog" aria-modal="true" aria-label="导入规则 JSON">
+          <header class="dialog__head">
+            <h2 class="dialog__title">导入规则 JSON</h2>
+            <p class="dialog__lead">
+              粘贴从「导出 JSON」拿到的内容（单条规则文件），确认后新建一条同名规则。
+            </p>
+          </header>
+
+          <div class="dialog__form">
+            <textarea
+              v-model="importText"
+              class="expr__input expr__input--tall"
+              rows="10"
+              spellcheck="false"
+              aria-label="规则 JSON"
+              placeholder='{"schemaVersion":1,"rule":{"name":"…","kind":1,"params":{…}}}'
+              @input="parseImportText"
+            />
+            <p v-if="importError" class="expr__error" role="alert">{{ importError }}</p>
+
+            <section v-if="importPreview" class="import-preview">
+              <h3 class="dialog__group-title">将新建</h3>
+              <ul class="summary__list">
+                <li class="summary__item">名称：{{ importPreview.name }}</li>
+                <li class="summary__item">类型：{{ importPreview.kindLabel }}</li>
+                <li class="summary__item">条件：{{ importPreview.summary }}</li>
+              </ul>
+              <p v-if="importPreview.exprSummary" class="summary__item import-preview__expr">
+                表达式：{{ importPreview.exprSummary }}
+              </p>
+            </section>
+          </div>
+
+          <div class="dialog__actions">
+            <button type="button" class="btn-text" @click="closeImport">取消</button>
+            <button
+              type="button"
+              class="btn-primary"
+              :disabled="!importPreview || importing"
+              @click="confirmImport"
+            >
+              {{ importing ? '导入中…' : '导入' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
     <!-- Snackbar. -->
     <Transition name="snack">
       <div v-if="snack" class="sub-rules__snackbar" role="status">{{ snack }}</div>
@@ -465,14 +620,23 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { subscriptionApi, type SubscriptionSaveRequest, type BlockedFilterDto } from '@/api/subscription'
+import {
+  subscriptionApi,
+  type SubscriptionImportRequest,
+  type SubscriptionRuleDto,
+  type SubscriptionSaveRequest,
+  type BlockedFilterDto,
+} from '@/api/subscription'
 import {
   subscriptionRulesApi,
   feedbackStatsApi,
+  watchedApi,
   RULE_KIND_LABELS,
   type RuleFeedbackStatsDto,
+  type RuleParams,
   type SubscriptionRuleKind,
   type SubscriptionRuleRow,
+  type WatchedTagDto,
 } from '@/api/subscriptionRules'
 import { subscribeJob } from '@/composables/useWebSocket'
 import type { JobWsEnvelope } from '@/composables/useWebSocket'
@@ -480,6 +644,7 @@ import AppIcon from '@/components/atoms/AppIcon.vue'
 import CategoryTable from '@/components/search/CategoryTable.vue'
 import { includedToMask, maskToIncluded } from '@/components/search/searchFilters'
 import { CATEGORY_LABELS, CATEGORY_ORDER, type GalleryCategory } from '@/types/components'
+import { describeRuleExpr, parseRuleExpr, validateRuleExpr, type RuleExpr } from '@/utils/ruleExpr'
 import {
   AppSelect,
   AppSwitch,
@@ -551,13 +716,34 @@ function kindLabel(kind: SubscriptionRuleKind): string {
 /**
  * 列表行的可读摘要：把 params 摊回一句人话，取代"位掩码/英文字段名"。
  * 只列真正生效的条件；一条都没有时给出诚实提示。
+ *
+ * 有 `expr` 时**只读表达式**：后端在表达式存在时完全跳过扁平谓词，继续把它们
+ * 列出来会让人以为两者同时生效（改了也不管用，但看起来像管用）。
  */
 function describeRule(rule: SubscriptionRuleRow): string {
-  const p = rule.params
+  const expr = readStoredExpr(rule.params)
+  if (expr) return describeRuleExpr(expr)
+  return describeRuleParams(rule.kind, rule.params)
+}
+
+/**
+ * 已存规则的表达式（校验通过才返回）。
+ *
+ * 库里可能躺着不合法的表达式（手工改过库、或后端校验放宽过）。这种时候回落到
+ * 扁平摘要而不是抛错：一行的坏数据不该让整个规则列表变成空白。
+ */
+function readStoredExpr(params: RuleParams): RuleExpr | null {
+  if (!params.expr) return null
+  const result = validateRuleExpr(params.expr)
+  return result.ok ? result.value : null
+}
+
+/** 扁平谓词 → 一句人话（无 expr 的规则、以及导入预览都用它）。 */
+function describeRuleParams(kind: SubscriptionRuleKind, p: RuleParams): string {
   const parts: string[] = []
-  if (rule.kind === 0) {
+  if (kind === 0) {
     if (p.keyword) parts.push(`标签 ${p.keyword}`)
-  } else if (rule.kind === 1) {
+  } else if (kind === 1) {
     if (p.keyword) parts.push(`关键词「${p.keyword}」`)
   }
   const included = maskToIncluded(typeof p.category === 'number' ? p.category : 0)
@@ -641,6 +827,23 @@ const blockTab = ref(1)
 
 /** 拉黑条目内的搜索词（258 个上传者靠肉眼找不现实）。 */
 const blockQuery = ref('')
+
+/** EH 订阅标签摘要（原独立页）：默认折叠，只展示少量样本。 */
+const watchedTags = ref<WatchedTagDto[]>([])
+const watchedOpen = ref(false)
+
+/** 展开后最多展示多少个标签样本（超出的去原页看）。 */
+const WATCHED_PREVIEW = 24
+
+async function loadWatchedTags(): Promise<void> {
+  try {
+    watchedTags.value = await watchedApi.list()
+  } catch (error) {
+    // 摘要区拉取失败不该挡住规则管理，静默降级为空。
+    console.error('[ServerSubscriptionSettings] failed to load watched tags', error)
+    watchedTags.value = []
+  }
+}
 
 /**
  * 标签类的二级筛选：命名空间（冒号前那段）。
@@ -804,6 +1007,7 @@ onMounted(() => {
   void loadRules()
   void loadFeedback()
   void loadBlocks()
+  void loadWatchedTags()
 })
 
 onBeforeUnmount(() => {
@@ -917,6 +1121,21 @@ interface RuleDraft {
   label: number
   intervalOverride: number | null
   enabled: boolean
+  /**
+   * LLM 甄别提示词（后端 `rule.llmHint`，**不在** params 里）。
+   *
+   * 表单不提供输入框，但它必须原样回传：早先 buildPayload 硬编码 `llmHint:
+   * null`，在 UI 里改个名字就把用户写好的提示词抹掉了。
+   */
+  llmHint: string | null
+  /**
+   * 编辑态的**原始 params**（新建态为空对象）。
+   *
+   * 为什么留着：表单只认识十几个字段，而 params 会随功能迭代加新键（`expr`
+   * 就是第一个）。提交时从这份原始对象展开、只覆盖表单真正编辑过的字段，
+   * 未知字段才能原样活下去——否则每次在 UI 里改个名字，后端的新配置就被抹掉。
+   */
+  paramsRaw: Record<string, unknown>
 }
 
 /** RuleDraft 中走数值输入（v-model.number）的字段。 */
@@ -946,10 +1165,52 @@ function emptyDraft(): RuleDraft {
     label: 0,
     intervalOverride: null,
     enabled: true,
+    llmHint: null,
+    paramsRaw: {},
   }
 }
 
 const draft = reactive<RuleDraft>(emptyDraft())
+
+/* ------------------------- 逻辑表达式（expr） ---------------------------- */
+
+/**
+ * 表达式文本框的原始内容（**不是**解析后的对象）。
+ *
+ * 必须存文本：用户写到一半的 JSON 是不合法的，用对象做 v-model 会在每次
+ * 输入时把他的手稿打回上一次的合法版本——那比不支持编辑还气人。
+ */
+const exprText = ref('')
+
+/** 表达式区块是否展开（长文本框默认收起，避免压住常用字段）。 */
+const exprOpen = ref(false)
+
+/** 实时解析结果：输入即校验，submit 也靠它做闸门。 */
+const exprResult = computed(() => parseRuleExpr(exprText.value))
+
+/** 空文本框不算错误——「留空 = 不启用」是这套 UI 的默认态。 */
+const exprError = computed(() => {
+  if (!exprText.value.trim()) return ''
+  return exprResult.value.ok ? '' : exprResult.value.error
+})
+
+/** 合法时给出人话摘要（回复任务书里那句「满足…且不满足…」）。 */
+const exprDescription = computed(() =>
+  exprResult.value.ok ? describeRuleExpr(exprResult.value.value) : '',
+)
+
+/** 提交用的值：空 → null（照旧走扁平字段）。 */
+const exprValue = computed<RuleExpr | null>(() =>
+  exprText.value.trim() && exprResult.value.ok ? exprResult.value.value : null,
+)
+
+/**
+ * 表达式是否真的接管判定。
+ *
+ * 判断条件是「解析通过」而不是「非空」：写到一半的 JSON 不接管任何东西，
+ * 此时摘要继续描述扁平字段才是诚实的（否则输入框空着一个字就宣告"分类不再生效"）。
+ */
+const exprActive = computed(() => exprValue.value !== null)
 
 /**
  * 配置摘要：把当前草稿翻译成「这条规则实际会下载什么」。
@@ -971,7 +1232,10 @@ const ruleSummary = computed(() => {
 
   // 2) 分类
   const included = draft.includedCategories
-  if (included.length === 0) {
+  if (exprActive.value) {
+    // 表达式生效时分类/评分/标签全被跳过——照旧列出来会让人以为两者叠加。
+    lines.push('分类：由下面的逻辑表达式决定（本页的分类/评分/标签不再生效）')
+  } else if (included.length === 0) {
     lines.push('分类：全不选 → 不会下载任何作品')
   } else if (included.length >= 10) {
     lines.push('分类：不限')
@@ -980,14 +1244,18 @@ const ruleSummary = computed(() => {
   }
 
   // 3) 附加筛选
-  const filters: string[] = []
-  if (draft.includeTags.length > 0) filters.push(`必含标签 ${draft.includeTags.join('、')}`)
-  if (draft.excludeTags.length > 0) filters.push(`排除标签 ${draft.excludeTags.join('、')}`)
-  if (draft.minRating > 0) filters.push(`评分 ≥ ${draft.minRating}`)
-  if (draft.language.trim()) filters.push(`语言 ${draft.language.trim()}`)
-  if (draft.uploader.trim()) filters.push(`上传者 ${draft.uploader.trim()}`)
-  if (draft.titleRegex.trim()) filters.push(`标题正则 /${draft.titleRegex.trim()}/`)
-  lines.push(filters.length > 0 ? `筛选：${filters.join('，')}` : '筛选：无（全部通过）')
+  if (exprActive.value) {
+    lines.push(`判定：${exprDescription.value}`)
+  } else {
+    const filters: string[] = []
+    if (draft.includeTags.length > 0) filters.push(`必含标签 ${draft.includeTags.join('、')}`)
+    if (draft.excludeTags.length > 0) filters.push(`排除标签 ${draft.excludeTags.join('、')}`)
+    if (draft.minRating > 0) filters.push(`评分 ≥ ${draft.minRating}`)
+    if (draft.language.trim()) filters.push(`语言 ${draft.language.trim()}`)
+    if (draft.uploader.trim()) filters.push(`上传者 ${draft.uploader.trim()}`)
+    if (draft.titleRegex.trim()) filters.push(`标题正则 /${draft.titleRegex.trim()}/`)
+    lines.push(filters.length > 0 ? `筛选：${filters.join('，')}` : '筛选：无（全部通过）')
+  }
 
   // 4) 模糊处置
   lines.push(
@@ -1003,19 +1271,22 @@ const ruleSummary = computed(() => {
 /** 明显会出问题、或与用户意图不符的配置，点名提示。 */
 const ruleWarnings = computed(() => {
   const out: string[] = []
-  if (draft.includedCategories.length === 0) {
-    out.push('没有选中任何分类，这条规则永远不会下载')
-  }
-  if (draft.kind === 1 && !draft.keyword.trim() && draft.includeTags.length === 0 &&
-      draft.excludeTags.length === 0 && draft.minRating === 0 &&
-      !draft.language.trim() && !draft.uploader.trim() && !draft.titleRegex.trim()) {
-    out.push('没有任何筛选条件，会把它能看到的所有作品都下载下来')
-  }
-  if (draft.titleRegex.trim()) {
-    try {
-      new RegExp(draft.titleRegex.trim())
-    } catch {
-      out.push('标题正则语法有误，保存后该规则不会命中任何作品')
+  // 表达式生效时扁平字段一律不参与判定，针对它们的告警全是噪音。
+  if (!exprActive.value) {
+    if (draft.includedCategories.length === 0) {
+      out.push('没有选中任何分类，这条规则永远不会下载')
+    }
+    if (draft.kind === 1 && !draft.keyword.trim() && draft.includeTags.length === 0 &&
+        draft.excludeTags.length === 0 && draft.minRating === 0 &&
+        !draft.language.trim() && !draft.uploader.trim() && !draft.titleRegex.trim()) {
+      out.push('没有任何筛选条件，会把它能看到的所有作品都下载下来')
+    }
+    if (draft.titleRegex.trim()) {
+      try {
+        new RegExp(draft.titleRegex.trim())
+      } catch {
+        out.push('标题正则语法有误，保存后该规则不会命中任何作品')
+      }
     }
   }
   return out
@@ -1038,7 +1309,10 @@ const dialogTitle = computed(() => (dialogMode.value === 'create' ? '添加规�
 const canSubmit = computed(() => {
   if (!draft.name.trim()) return false
   if (draft.kind === 0 && !draft.tagName.trim()) return false
-  if (draft.kind === 1 && !draft.keyword.trim()) return false
+  // 关键词**允许留空** = 广进模式：不锁关键词，列表里的条目全部进入筛选，
+  // 只由分类/评分/标签/语言把关（后端 hasNoPredicate 会返回 ACCEPT）。
+  // 表达式写了但不合法 = 提交上去会被后端拒，这里先拦住（错误文案已在文本框下方）。
+  if (exprText.value.trim() && !exprResult.value.ok) return false
   return true
 })
 
@@ -1047,7 +1321,9 @@ function openCreate(): void {
   draftErrors.name = ''
   draftErrors.keyword = ''
   draftErrors.tagName = ''
+  exprText.value = ''
   advancedOpen.value = false
+  exprOpen.value = false
   dialogMode.value = 'create'
   dialogOpen.value = true
 }
@@ -1060,7 +1336,11 @@ function openEdit(rule: SubscriptionRuleRow): void {
   draft.enabled = rule.enabled
   if (typeof rule.label === 'number') draft.label = rule.label
   if (typeof rule.intervalOverride === 'number') draft.intervalOverride = rule.intervalOverride
+  // llmHint 在表单里没有输入框，但它是规则的一部分——原样带回，别在保存时抹掉。
+  draft.llmHint = typeof rule.llmHint === 'string' ? rule.llmHint : null
   const p = rule.params
+  // 原始 params 整份带走：buildPayload 从它展开，未知字段（含 expr）才不会丢。
+  draft.paramsRaw = { ...(rule.params as unknown as Record<string, unknown>) }
   if (p.keyword) draft.keyword = p.keyword
   if (typeof p.minRating === 'number' && p.minRating > 0) draft.minRating = p.minRating
   if (typeof p.sort === 'number') draft.sort = p.sort
@@ -1074,6 +1354,11 @@ function openEdit(rule: SubscriptionRuleRow): void {
   draft.includedCategories = maskToIncluded(typeof p.category === 'number' ? p.category : 0)
   // SUB_TAG 规则：标签名写入 keyword（后端 params.keyword 即拉取流键）。
   if (rule.kind === 0 && p.keyword) draft.tagName = p.keyword
+  // 表达式回显成「格式化后的 JSON」：库里是压缩过的一行，直接塞进文本框
+  // 谁也看不清；用户要改的是结构，缩进能让分支对齐。
+  exprText.value = p.expr ? formatExprForEditing(p.expr) : ''
+  // 已存了表达式就自动展开——否则编辑时看不到「真正生效的是它」。
+  exprOpen.value = Boolean(exprText.value)
   advancedOpen.value = Boolean(
     draft.sort || draft.language || draft.uploader || draft.titleRegex,
   )
@@ -1082,6 +1367,15 @@ function openEdit(rule: SubscriptionRuleRow): void {
   draftErrors.tagName = ''
   dialogMode.value = 'edit'
   dialogOpen.value = true
+}
+
+/** 表达式 → 编辑用文本（2 空格缩进；本身就是字符串等异常形态则原样）。 */
+function formatExprForEditing(raw: unknown): string {
+  try {
+    return JSON.stringify(raw, null, 2)
+  } catch {
+    return ''
+  }
 }
 
 function closeDialog(): void {
@@ -1115,41 +1409,71 @@ function flushPendingSave(): void {
   if (fn) void fn()
 }
 
+/**
+ * 草稿 → 保存请求体。
+ *
+ * **从原始 params 展开，再覆盖表单编辑过的字段**——这是这次修复的核心。
+ *
+ * 早先这里是从零重构（每个字段挨个赋值），后果有两个，都是静默的：
+ *   1. 表单不认识的键被整份丢弃。后端新增的 `expr` 会在用户在 UI 里改个名字
+ *      的瞬间消失，规则行为随之改变，而用户什么提示都看不到。
+ *   2. `advanceSearch` / `pageFrom` / `pageTo` / `llmHint` 被硬编码成
+ *      0/0/0/null，把库里存着的值一起擦掉（这几项表单里根本没有对应输入框）。
+ *
+ * 所以现在的规矩是：**只有表单真正拥有的字段才写**，其余一律沿用原值。
+ * 新增字段时也必须遵守——默认值写在 emptyDraft，不要写在这里。
+ */
 function buildPayload(): SubscriptionSaveRequest | null {
   const name = draft.name.trim()
   if (!name) return null
-  const includeTags = [...draft.includeTags]
-  const excludeTags = [...draft.excludeTags]
   const keyword = draft.kind === 0 ? draft.tagName.trim() : draft.keyword.trim()
   if (draft.kind === 0 && !keyword) return null
   // 关键词规则**允许留空** = 广进模式：不锁关键词，列表里的条目全部进入筛选，
   // 只由分类/评分/标签/语言这些条件把关。后端 `hasNoPredicate()` 对空参数返回
   // ACCEPT（纯拉取流），所以这里不必造假关键词。
-  // 数值字段在表单里可为空（null）：除 intervalOverride（后端 Int? = 跟随全局）
-  // 外，其余后端字段是非空 Int，空态归 0（= 不筛）。
-  // category 仍是后端的排除位掩码，由 UI 的"包含分类"折算而来（全选 = 0）。
-  return {
-    id: draft.id,
+
+  // 未知键（含 expr）先整份铺开，随后逐个被表单字段覆盖。
+  // 类型断言有边界：paramsRaw 来自 API 层（可能含任意键），而 payload 只声明了
+  // 已知字段——这正是我们要保留「未知键也原样发回去」的意图，故不逐键过滤。
+  const base = { ...draft.paramsRaw } as Record<string, unknown>
+
+  const payload = {
+    ...base,
     name,
     kind: draft.kind,
     keyword,
+    // 分类仍是后端的排除位掩码，由 UI 的"包含分类"折算而来（全选 = 0）。
     category: includedToMask(draft.includedCategories),
-    advanceSearch: 0,
     minRating: draft.minRating,
-    pageFrom: 0,
-    pageTo: 0,
     sort: draft.sort,
     language: draft.language.trim() || null,
     uploader: draft.uploader.trim() || null,
-    includeTags,
-    excludeTags,
+    includeTags: [...draft.includeTags],
+    excludeTags: [...draft.excludeTags],
     titleRegex: draft.titleRegex.trim() || null,
-    llmHint: null,
     enabled: draft.enabled,
     label: draft.label,
     intervalOverride: draft.intervalOverride,
     ambiguousPolicy: draft.ambiguousPolicy,
+    // 表单没有 llmHint 输入框 → 沿用原值（新建态为 null）。
+    llmHint: draft.llmHint,
+    // 表达式：空文本框 → null（**显式清空**，否则旧表达式会跟着原始 params 复活）。
+    expr: exprValue.value,
+  } as SubscriptionSaveRequest
+
+  if (draft.id !== undefined && draft.id !== null) {
+    payload.id = draft.id
+  } else {
+    // 新建态没有原始 params 可选，缺省值补齐在这里——只补**确实没有**的键，
+    // 不去覆盖库里存着的值（这正是上面那段注释说的规矩）。
+    Object.assign(payload, {
+      advanceSearch: base.advanceSearch ?? 0,
+      pageFrom: base.pageFrom ?? 0,
+      pageTo: base.pageTo ?? 0,
+    })
   }
+
+  return payload
 }
 
 async function submitDialog(): Promise<void> {
@@ -1157,6 +1481,12 @@ async function submitDialog(): Promise<void> {
   if (!payload) {
     if (!draft.name.trim()) draftErrors.name = '名称不能为空'
     else if (draft.kind === 0) draftErrors.tagName = '标签名不能为空'
+    return
+  }
+  // canSubmit 已经禁用了按钮，但键盘回车/程序调用仍可能走到这里：表达式不合法时
+  // 绝不提交——存进去的表达式后端会在下一轮刷新才报错。
+  if (exprText.value.trim() && !exprResult.value.ok) {
+    showSnack('逻辑表达式有误，请先修正')
     return
   }
   // 编辑态：即时保存（防抖）；新建态：立即提交（避免用户等待感）。
@@ -1214,6 +1544,181 @@ async function confirmDelete(): Promise<void> {
     showSnack('删除失败，请重试')
   } finally {
     deleting.value = false
+  }
+}
+
+/* --------------------------- 导出 / 导入 JSON ----------------------------- */
+
+/**
+ * 复制整条规则到剪贴板（导出）。
+ *
+ * 走服务端 `/export` 而不是把列表行 JSON 化：导出文件带 `schemaVersion`，导入
+ * 侧靠它识别结构版本；自己在前端拼一份就少这一层，将来改结构时就没法兼容。
+ */
+async function exportRule(rule: SubscriptionRuleRow): Promise<void> {
+  const file = await subscriptionApi.exportRule(rule.id)
+  if (!file) {
+    showSnack('导出失败，请重试')
+    return
+  }
+  const ok = await copyText(JSON.stringify(file, null, 2))
+  showSnack(ok ? `已复制「${rule.name}」的 JSON` : '复制失败，剪贴板不可用')
+}
+
+/**
+ * 剪贴板写入：`navigator.clipboard` 只在 HTTPS/localhost 存在，而本应用常被
+ * 部署在内网 http 上——那种环境下只写 clipboard API，按钮会静默失效。
+ * 回退方案（临时 textarea + execCommand）与 GalleryDetailPane 的分享同源。
+ */
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      /* 权限被拒或非安全上下文：落到下面的 textarea 方案 */
+    }
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.left = '-9999px'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    area.setSelectionRange(0, text.length)
+    const ok = document.execCommand('copy')
+    document.body.removeChild(area)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+const importOpen = ref(false)
+const importText = ref('')
+const importing = ref(false)
+
+/** 解析后的导入预览；null = 还没粘对东西。 */
+interface ImportPreview {
+  payload: SubscriptionImportRequest
+  name: string
+  kindLabel: string
+  summary: string
+  exprSummary: string
+}
+
+const importError = ref('')
+const importPreview = ref<ImportPreview | null>(null)
+
+function openImport(): void {
+  importText.value = ''
+  importError.value = ''
+  importPreview.value = null
+  importing.value = false
+  importOpen.value = true
+}
+
+function closeImport(): void {
+  importOpen.value = false
+}
+
+/**
+ * 边粘边解析（textarea 的 @input 走这里）。
+ *
+ * 不校验到「一定能导入」才给预览——只做本地结构检查，其余交给后端：它才是
+ * 字段语义的权威（比如 kind 范围、重名）。本地能挡住的是「粘错了东西」，
+ * 那才是最高频的错误。
+ */
+function parseImportText(): void {
+  importError.value = ''
+  importPreview.value = null
+  const raw = importText.value.trim()
+  if (!raw) return
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    importError.value = `JSON 无法解析：${(error as Error).message}`
+    return
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    importError.value = '内容不是一个 JSON 对象'
+    return
+  }
+
+  const outer = parsed as Record<string, unknown>
+  // 兼容两种粘贴：完整导出文件 {schemaVersion, rule} 与裸规则对象。
+  const ruleSource = 'rule' in outer ? outer.rule : outer
+  if (typeof ruleSource !== 'object' || ruleSource === null) {
+    importError.value = '缺少 rule 字段'
+    return
+  }
+  const rule = ruleSource as Record<string, unknown>
+  const name = typeof rule.name === 'string' ? rule.name.trim() : ''
+  if (!name) {
+    importError.value = '规则缺少 name'
+    return
+  }
+  const kind = normalizeKindValue(typeof rule.kind === 'number' ? rule.kind : Number(rule.kind))
+  const params = (typeof rule.params === 'object' && rule.params !== null
+    ? rule.params
+    : {}) as RuleParams
+
+  // 表达式同样在本地过一遍：后端会拒（400 EXPR_INVALID），但用户更想在这里
+  // 就看到「哪一段写错了」，而不是等一次往返。
+  let exprSummary = ''
+  if (params.expr) {
+    const result = validateRuleExpr(params.expr)
+    if (!result.ok) {
+      importError.value = `表达式有误：${result.error}`
+      return
+    }
+    exprSummary = describeRuleExpr(result.value)
+  }
+
+  importPreview.value = {
+    payload: {
+      // schemaVersion 原样带上（缺省按 1，与后端同一约定）；后端只读 rule。
+      schemaVersion: typeof outer.schemaVersion === 'number' ? outer.schemaVersion : 1,
+      rule: ruleSource as SubscriptionRuleDto,
+    },
+    name,
+    kindLabel: kindLabel(kind),
+    // 有表达式时摘要只讲表达式——导入的是它的行为，不是扁平字段。
+    summary: exprSummary || describeRuleParams(kind, params),
+    exprSummary,
+  }
+}
+
+async function confirmImport(): Promise<void> {
+  const preview = importPreview.value
+  if (!preview || importing.value) return
+  importing.value = true
+  try {
+    await subscriptionApi.importRule(preview.payload)
+    await Promise.all([loadRules(), loadFeedback()])
+    showSnack(`已导入「${preview.name}」`)
+    importOpen.value = false
+  } catch (error) {
+    console.error('[ServerSubscriptionSettings] failed to import rule', error)
+    const code = (error as { response?: { data?: { error?: { code?: string; message?: string } } } })
+      ?.response?.data?.error
+    // 409 重名与 400 表达式非法都要说清楚——否则用户只看到"什么都没发生"。
+    if (code?.code === 'RULE_NAME_EXISTS') {
+      importError.value = '已有同名规则，请先改个名字再导入（导出文件里的 name 字段）'
+    } else if (code?.code === 'EXPR_INVALID') {
+      importError.value = `表达式被服务器拒绝：${code.message ?? ''}`
+    } else if (code?.message) {
+      importError.value = `导入失败：${code.message}`
+    } else {
+      importError.value = '导入失败，请重试'
+    }
+  } finally {
+    importing.value = false
   }
 }
 
@@ -1795,6 +2300,92 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
+/* 折叠按钮上的「已启用」徽标：不用展开就知道这条规则走的是表达式。 */
+.dialog__toggle-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  color: var(--color-accent);
+  font-size: var(--text-super-small);
+  font-weight: 700;
+}
+
+/* --------------------------- 逻辑表达式（JSON） --------------------------- */
+
+.expr {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--field-radius, var(--card-radius));
+  background: var(--color-surface);
+}
+
+/* 等宽字体不是装饰：JSON 的分支靠缩进辨认，比例字体下 of[1] 和 of[ 1] 一样难读。 */
+.expr__input {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--color-divider);
+  border-radius: var(--field-radius, var(--card-radius));
+  background: var(--color-background-floating);
+  color: var(--text-color-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-super-small);
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.expr__input:focus {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+/* 错误态描边沿用 AppTextField 的红色语义，用户不必读文案也知道哪块不对。 */
+.expr__input--error {
+  border-color: var(--color-error, #b00020);
+}
+
+.expr__input--tall {
+  min-height: 180px;
+}
+
+/* 错误文案：路径在前，等宽渲染，方便对着文本框数 of[1]。 */
+.expr__error {
+  margin: 0;
+  color: var(--color-error, #b00020);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-super-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* 人话摘要：合法时的即时回执，回答「我写的这段到底会下什么」。 */
+.expr__summary {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  color: var(--text-color-primary);
+  font-size: var(--text-super-small);
+  line-height: 1.6;
+}
+
+/* 导入预览：确认前把「将新建什么」摊开，避免盲确认。 */
+.import-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--field-radius, var(--card-radius));
+  background: var(--color-surface);
+}
+
+.import-preview__expr {
+  color: var(--text-color-primary);
+  overflow-wrap: anywhere;
+}
+
 /* 配置摘要：把规则的实际行为列成人话，回答「我现在会下什么」。 */
 .summary__list {
   margin: 0;
@@ -1881,6 +2472,21 @@ onBeforeUnmount(() => {
 
 .btn-text:hover {
   background: var(--color-surface);
+}
+
+/* 导入按钮：描边而非填充——它是次要入口（多数人从「添加规则」开始），
+   但要比纯文字按钮更容易被发现。 */
+.btn-text--outline {
+  margin-right: 8px;
+  padding: 8px 16px;
+  border: 1px solid var(--color-divider);
+  color: var(--text-color-primary);
+  font-weight: 600;
+}
+
+.btn-text--outline:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 /* --------------------------------- snackbar -------------------------------- */

@@ -1,4 +1,5 @@
 import client from './client'
+import type { RuleExpr } from '@/utils/ruleExpr'
 
 /**
  * subscriptionRules.ts — autoharvest 功能① 的管理面 API 层（plan-2026-11-29 §5 契约）。
@@ -48,6 +49,13 @@ export interface RuleParams {
   titleRegex?: string | null
   /** 资料不全（AMBIGUOUS）时：DOWNLOAD（缺省）| SKIP。 */
   ambiguousPolicy?: string | null
+  /**
+   * 可选布尔表达式；非 null 时**取代**上面全部扁平谓词。
+   *
+   * 由用户在对话框里手写 JSON（{@link import('@/utils/ruleExpr').RuleExpr}），
+   * 表单不拆解它——所以本接口只声明类型，读写一律原样透传。
+   */
+  expr?: RuleExpr | null
 }
 
 /**

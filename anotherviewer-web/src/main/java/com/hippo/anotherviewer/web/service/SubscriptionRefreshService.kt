@@ -63,6 +63,15 @@ class SubscriptionRefreshService(
     /** params JSON 编解码（与 DownloadService 的 filter-slots 同款 jacksonObjectMapper）。 */
     private val mapper = jacksonObjectMapper()
 
+    /**
+     * 读 params 专用 mapper：**关闭未知字段失败**。
+     *
+     * params 是一个会演进的 JSON blob（[SubscriptionRuleParams] 随时可能加新键），
+     * 老版本读新数据不该整份丢弃。写回仍用 [mapper]（字段都在 DTO 内，两者等价）。
+     */
+    private val paramsMapper = jacksonObjectMapper()
+        .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
     companion object {
         /** 每轮拉取页数上限（计划 §7：保守 1–2 页）。 */
         private const val MAX_PAGES_PER_ROUND = 2
@@ -352,11 +361,25 @@ class SubscriptionRefreshService(
         return builder.build()
     }
 
-    /** 解析规则 params JSON（损坏时回落空参数 = 纯拉取流，不炸整轮）。 */
+    /**
+     * 解析规则 params JSON。
+     *
+     * 这里**必须容忍未知字段**：`SubscriptionRuleParams` 会随功能迭代加新键
+     * （最近一个例子是 `expr`）。Jackson 默认 `FAIL_ON_UNKNOWN_PROPERTIES=true`，
+     * 一个不认识的键会让整份 params 反序列化失败，而失败又被下面的兜底吞成
+     * 「全部默认值」——规则会静默退化成纯拉取流，且并发地把 keyword/category
+     * 全清空。所以里层的 mapper 关掉该开关（见 [paramsMapper]）。
+     *
+     * 真正损坏（语法错、类型错）时仍然回落空参数，但**必须留下能定位的日志**：
+     * 静默退化是比崩溃更难查的故障。
+     */
     private fun parseParams(rule: SubscriptionRuleEntity): SubscriptionRuleParams {
         val parsed = rule.params?.let { p ->
-            runCatching { mapper.readValue<SubscriptionRuleParams>(p) }.getOrElse {
-                logger.warn("规则 {} params JSON 损坏，回落空参数：{}", rule.id, it.message)
+            runCatching { paramsMapper.readValue<SubscriptionRuleParams>(p) }.getOrElse {
+                logger.warn(
+                    "规则 {} params 解析失败，本轮回落到空参数（该规则会退化为纯拉取流）：{}",
+                    rule.id, it.message,
+                )
                 null
             }
         }

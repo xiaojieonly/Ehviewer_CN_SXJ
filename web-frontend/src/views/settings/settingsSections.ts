@@ -43,11 +43,10 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       { path: '/settings/server/backup', label: '备份', icon: 'download-box-dark' },
       { path: '/settings/server/devices', label: '设备', icon: 'mobile-hand-left' },
       { path: '/settings/server/eh', label: 'EH 会话', icon: 'cookie-brown' },
-      // autoharvest §5：订阅规则管理（规则列表/添加编辑/立即刷新）与 EH watched tags（共享账号状态）。
-      // 两者保持独立入口：watched tags 是 EH 账号上的订阅状态（维护动作也各不相同），
-      // 和「哪些作品要下载」的规则不是一回事，塞进一页只会让人找错地方。
+      // autoharvest §5：订阅规则管理（规则列表/添加编辑/立即刷新）。
+      // 「EH 订阅标签」已并入该页的只读摘要区（广进模式的输入范围），侧栏不再单列；
+      // 独立路由保留，用于管理增删（页面内提供入口）。
       { path: '/settings/server/subscription', label: '订阅规则', icon: 'eh-subscription-black' },
-      { path: '/settings/server/watched', label: 'EH 订阅标签', icon: 'top-lists' },
       { path: '/settings/server/access', label: '访问', icon: 'sec-primary' },
       { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
       // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader；
