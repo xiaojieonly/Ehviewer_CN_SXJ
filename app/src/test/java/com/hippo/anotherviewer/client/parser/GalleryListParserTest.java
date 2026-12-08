@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 //import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import java.io.InputStream;
 import java.util.Arrays;
@@ -83,7 +84,16 @@ public class GalleryListParserTest {
 //      assertNotEquals(0, gi.token);
       assertNotNull(gi.title);
 
-      //assertNotNull(gi.simpleTags);
+      // 标签必须被解析出来：parserTag() 从 .gt/.gtl 的 title 属性读到
+      // namespace:tag 后回填 simpleTags。这条断言曾经是注释掉的，导致
+      // 「列表行 simpleTags 恒为 null」这个缺陷长期没被发现——规则引擎的
+      // 标签谓词因此全部失明（includeTags 落到 AMBIGUOUS、excludeTags 静默放行）。
+      assertNotNull(gi.simpleTags, "列表行必须带标签：" + gi.title);
+      assertTrue(gi.simpleTags.length > 0, "标签不该是空数组：" + gi.title);
+      // 完整形态是 namespace:tag，规则引擎按冒号切分命名空间。
+      assertTrue(
+          Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")),
+          "至少应有带命名空间的标签：" + Arrays.toString(gi.simpleTags));
 
 //      assertNotEquals(0, gi.category);
 //      assertNotEquals(SiteUtils.UNKNOWN, gi.category);

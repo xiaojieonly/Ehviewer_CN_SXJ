@@ -26,7 +26,10 @@ import java.util.regex.Pattern
  * 信息不足 ≠ 拒绝：列表解析常见字段缺失，硬拒会误杀；AMBIGUOUS 留给 LLM。
  */
 @Component
-class SubscriptionRuleEngine {
+class SubscriptionRuleEngine(
+    /** 逻辑表达式求值器（规则设了 `params.expr` 时走它）。 */
+    private val exprEvaluator: RuleExprEvaluator = RuleExprEvaluator(),
+) {
 
     /** 规则引擎判定结果。 */
     enum class RuleVerdict { ACCEPT, REJECT, AMBIGUOUS }
@@ -56,6 +59,19 @@ class SubscriptionRuleEngine {
             val reason = blockReason(candidate, blocked)
             if (reason != null) return Verdict(RuleVerdict.REJECT, reason)
             accepts += "not blocked"
+        }
+
+        // ── 逻辑表达式（设置时取代扁平谓词）──
+        // 三值求值：真 → ACCEPT、假 → REJECT、不确定 → AMBIGUOUS（交给 ambiguousPolicy）。
+        // 拉黑仍在最前面：表达式只能决定"要不要"，不能推翻用户的显式排除。
+        val expr = params.expr
+        if (expr != null) {
+            val result = exprEvaluator.evaluateWithReason(candidate, expr)
+            return when (result.value) {
+                RuleExprEvaluator.Tri.TRUE -> Verdict(RuleVerdict.ACCEPT, result.reason)
+                RuleExprEvaluator.Tri.FALSE -> Verdict(RuleVerdict.REJECT, result.reason)
+                RuleExprEvaluator.Tri.UNKNOWN -> Verdict(RuleVerdict.AMBIGUOUS, result.reason)
+            }
         }
 
         // ── REJECT 类谓词（先硬拒，命中即定）；通过项同步收集进 accepts ──

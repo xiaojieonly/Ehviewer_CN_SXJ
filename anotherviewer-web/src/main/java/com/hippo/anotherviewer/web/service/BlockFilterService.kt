@@ -46,6 +46,8 @@ class BlockFilterService(
     private val syncClock: SyncClock,
     private val usernameProvider: CurrentUsernameProvider,
     private val syncService: SyncService,
+    /** 读订阅规则，判断标签数据是否被规则消费（决定要不要补拉 gdata）。 */
+    private val ruleRepository: com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository,
 ) {
 
     private val logger = LoggerFactory.getLogger(BlockFilterService::class.java)
@@ -75,6 +77,9 @@ class BlockFilterService(
             if (text.isEmpty()) null else SiteFilter.Rule(row.type, normalize(row.type, text))
         }
         SiteFilter.install(rules)
+        // 订阅规则是否也在吃标签：决定要不要为标签去补拉 gdata（列表只带预览子集）。
+        // 只设标签拉黑、没写标签规则时，原先纯靠拉黑触发补拉属于巧合。
+        SiteFilter.setTagsConsumedByRules(rulesConsumeTags())
         logger.info(
             "拉黑过滤器已安装：{} 条（标题 {} / 上传者 {} / 标签 {} / 命名空间 {}）",
             rules.size,
@@ -85,6 +90,23 @@ class BlockFilterService(
         )
         return rules.size
     }
+
+    /**
+     * 是否存在「会用到标签」的启用规则。
+     *
+     * 判据：扁平字段里写了 includeTags/excludeTags，或设了逻辑表达式（表达式
+     * 可能引用 tag 谓词——保守起见一律视为需要）。读到损坏的 params 时也按
+     * 需要处理：宁可多拉一次 gdata，也不要让标签谓词静默失明。
+     */
+    private fun rulesConsumeTags(): Boolean =
+        runCatching {
+            ruleRepository.findByEnabledTrueAndDeletedFalseOrderByIdAsc().any { rule ->
+                val params = rule.params
+                if (params.isNullOrBlank()) return@any false
+                if (params.contains("\"expr\"")) return@any true
+                params.contains("\"includeTags\":[") || params.contains("\"excludeTags\":[")
+            }
+        }.getOrDefault(true)
 
     /**
      * 启动即装一次：`filter` 表里的行是上次同步留下的，不需要等下一次 App 上行。

@@ -458,6 +458,23 @@ public class GalleryListParser {
         return gi;
     }
 
+    /**
+     * 从列表行解析标签，写入 [GalleryInfo#tgList]，并回填 [GalleryInfo#simpleTags]。
+     *
+     * `.gt` / `.gtl` 元素的 `title` 属性本身就是 `namespace:tag`（如
+     * `title="female:milf"`），与 [com.hippo.anotherviewer.client.SiteFilter]
+     * 的 `matchTag` 期望格式一致，可直接回填。
+     *
+     * ## 为什么必须回填
+     *
+     * `simpleTags` 原先只在 `parseGalleryInfo` 的 `if (tbody != null)` 分支里填，
+     * 而 EH 列表页的 `glname` 里没有 `<tbody>`——那分支永远不成立，于是列表行的
+     * `simpleTags` 恒为 null。后果是**标签拉黑在列表视图里完全失效**：
+     * `SiteFilter.filterTag` 看到 `tags == null` 直接放行。
+     *
+     * 同源缺陷在 `anotherviewer-core` 里也修过一次，两处代码是独立副本，
+     * 必须保持一致（服务端用它做订阅过滤，Android 用它做本机拉黑过滤）。
+     */
     private static void parserTag(final GalleryInfo gi, final Element e) {
         Elements gts = JsoupUtils.getElementsByClass(e, "gt");
         if (gts != null) {
@@ -469,6 +486,10 @@ public class GalleryListParser {
                 gi.tgList = new ArrayList<>();
             }
             gi.tgList.addAll(gtl.eachAttr("title"));
+        }
+        // 已由 API 补拉写入的全量标签是权威数据，只在为空时用列表预览兜底。
+        if (gi.simpleTags == null && gi.tgList != null && !gi.tgList.isEmpty()) {
+            gi.simpleTags = gi.tgList.toArray(new String[0]);
         }
     }
 

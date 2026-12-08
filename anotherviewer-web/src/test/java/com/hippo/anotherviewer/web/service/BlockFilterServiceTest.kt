@@ -5,6 +5,7 @@ import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.entity.FilterEntity
 import com.hippo.anotherviewer.web.repository.FilterRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.springframework.data.domain.Example
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.PageImpl
@@ -36,6 +38,13 @@ class BlockFilterServiceTest {
     private lateinit var repository: InMemoryFilterRepository
     private lateinit var service: BlockFilterService
 
+    /** 订阅规则仓库替身：默认没有规则（不需要标签补拉），个别用例可改写。 */
+    private fun emptyRuleRepo(): SubscriptionRuleRepository {
+        val repo = mock(SubscriptionRuleRepository::class.java)
+        `when`(repo.findByEnabledTrueAndDeletedFalseOrderByIdAsc()).thenReturn(emptyList())
+        return repo
+    }
+
     @BeforeEach
     fun setUp() {
         repository = InMemoryFilterRepository()
@@ -44,14 +53,17 @@ class BlockFilterServiceTest {
             SyncClock(),
             CurrentUsernameProvider(),
             mock(SyncService::class.java),
+            emptyRuleRepo(),
         )
         SiteFilter.reset()
     }
 
     @AfterEach
     fun tearDown() {
-        // 过滤器是全局静态状态：跑完必须清掉，否则污染同 JVM 的其它测试。
+        // 过滤器与「规则消费标签」都是全局静态状态：跑完必须清掉，
+        // 否则会污染同 JVM 的其它测试（尤其是 SiteEngine 的补拉判定）。
         SiteFilter.reset()
+        SiteFilter.setTagsConsumedByRules(false)
     }
 
     private fun gallery(uploader: String? = null, tags: Array<String>? = null, title: String = "Some Gallery") =
@@ -84,7 +96,7 @@ class BlockFilterServiceTest {
         assertEquals(2, service.install())
         val filter = SiteFilter.getInstance()
         assertFalse(filter.filterGalleryInfo(gallery(tags = arrayOf("misc:netorare"))))
-        assertFalse(filter.filterGalleryInfo(gallery(tags = arrayOf("male:yaoi"))))
+        assertFalse(filter.filterGalleryInfo(gallery(tags = arrayOf("ns:x1"))))
         assertTrue(filter.filterGalleryInfo(gallery(tags = arrayOf("female:yuri"))))
     }
 
@@ -142,11 +154,65 @@ class BlockFilterServiceTest {
             SyncClock(),
             CurrentUsernameProvider(),
             mock(SyncService::class.java),
+            emptyRuleRepo(),
         )
 
         // 不抛：启动失败只该 WARN，过滤器保持空 = 不过滤（与接入前一致）。
         failing.startupInstall()
         assertTrue(SiteFilter.getInstance().filterGalleryInfo(gallery(uploader = "anything")))
+    }
+
+    // ── 标签数据消费开关（决定 SiteEngine 要不要补拉 gdata）──
+
+    @Test
+    fun `install marks tags as consumed when a rule uses tag predicates`() {
+        val ruleRepo = mock(SubscriptionRuleRepository::class.java)
+        val rule = com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity().apply {
+            id = 1
+            enabled = true
+            params = """{"includeTags":["ns:a1"],"excludeTags":[]}"""
+        }
+        `when`(ruleRepo.findByEnabledTrueAndDeletedFalseOrderByIdAsc()).thenReturn(listOf(rule))
+        val svc = BlockFilterService(
+            repository, SyncClock(), CurrentUsernameProvider(), mock(SyncService::class.java), ruleRepo,
+        )
+
+        svc.install()
+
+        assertTrue(
+            SiteFilter.isTagsConsumedByRules(),
+            "规则用标签时，列表页的预览子集不够，必须让 SiteEngine 走 API 补拉",
+        )
+    }
+
+    @Test
+    fun `install marks tags as consumed when a rule has a logic expression`() {
+        val ruleRepo = mock(SubscriptionRuleRepository::class.java)
+        val rule = com.hippo.anotherviewer.web.entity.SubscriptionRuleEntity().apply {
+            id = 1
+            enabled = true
+            // 表达式可能引用 tag 谓词，保守起见一律视为需要标签。
+            params = """{"expr":{"type":"pred","pred":{"kind":"tag","value":"ns:a1"}}}"""
+        }
+        `when`(ruleRepo.findByEnabledTrueAndDeletedFalseOrderByIdAsc()).thenReturn(listOf(rule))
+        val svc = BlockFilterService(
+            repository, SyncClock(), CurrentUsernameProvider(), mock(SyncService::class.java), ruleRepo,
+        )
+
+        svc.install()
+
+        assertTrue(SiteFilter.isTagsConsumedByRules())
+    }
+
+    @Test
+    fun `install does not request tags when no rule uses them`() {
+        // 默认 setUp 用的是空规则仓库。
+        service.install()
+
+        assertFalse(
+            SiteFilter.isTagsConsumedByRules(),
+            "没有标签谓词时不该白拉一轮 gdata（那是额外的上游请求）",
+        )
     }
 
     // ── WebUI 写入（POST /subscription/blocks/add|delete）──
