@@ -79,6 +79,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Queue;
 import java.util.Timer;
@@ -91,11 +92,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 import okhttp3.Call;
 import okhttp3.Connection;
 import okhttp3.Interceptor;
 import okhttp3.MediaType;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -125,6 +128,8 @@ public final class SpiderQueen implements Runnable {
             "/509.gif",
             "/509s.gif"
     };
+    private static final Pattern P_TOKEN_PATTERN = Pattern.compile("[0-9a-f]{10}");
+    private static final int SAME_URL_RETRY_LIMIT = 2;
     private static final SparseJLArray<SpiderQueen> sQueenMap = new SparseJLArray<>();
     @NonNull
     private final OkHttpClient mHttpClient;
@@ -932,7 +937,13 @@ public final class SpiderQueen implements Runnable {
             String pToken;
             synchronized (mPTokenLock) {
                 for (int i = 0, n = pTokenList.size(); i < n; i++) {
-                    spiderInfo.pTokenMap.put(i, pTokenList.get(i));
+                    if (spiderInfo.pTokenMap.get(i) != null) {
+                        continue;
+                    }
+                    String token = pTokenList.get(i);
+                    if (token != null && P_TOKEN_PATTERN.matcher(token).matches()) {
+                        spiderInfo.pTokenMap.put(i, token);
+                    }
                 }
                 pToken = spiderInfo.pTokenMap.get(index);
             }
@@ -1282,16 +1293,39 @@ public final class SpiderQueen implements Runnable {
             mGid = mGalleryInfo.gid;
         }
 
+        /**
+         * 图片文件下载失败后的处理。RETRY_SAME 不重新打开图片页。
+         */
+        private enum ImageByteNext {
+            RETRY_SAME,
+            RELOAD_SOURCE,
+            FAIL
+        }
+
+        /**
+         * 一页图片的取址状态。换源和重下原地址都改这里，避免再打开一次图片页。
+         */
+        private static final class PageFetch {
+            private String pageUrl;
+            private String skipHathKey;
+            private boolean forceHtml;
+            private boolean retrySameUrl;
+            private int sameUrlRetries;
+            private boolean sourceReloaded;
+        }
+
+        /**
+         * 拼图片页地址。只有换源时才附加 nl，刷新 showkey 不带这个参数。
+         */
         private String getPageUrl(long gid, int index, String pToken,
-                                  String oldPageUrl, String skipHathKey) {
+                                  String oldPageUrl, boolean reloadSource, String skipHathKey) {
             String pageUrl;
             if (oldPageUrl != null) {
                 pageUrl = oldPageUrl;
             } else {
                 pageUrl = EhUrl.getPageUrl(gid, index, pToken);
             }
-            // Add skipHathKey
-            if (skipHathKey != null) {
+            if (reloadSource && skipHathKey != null) {
                 if (pageUrl.contains("?")) {
                     pageUrl += "&nl=" + skipHathKey;
                 } else {
@@ -1301,21 +1335,110 @@ public final class SpiderQueen implements Runnable {
             return pageUrl;
         }
 
+        /**
+         * 图片字节下载失败后的下一步。先重下同一地址，换源每页只允许一次。
+         * 已经换过源后再失败则结束本页，避免反复打开图片页。
+         *
+         * @return true 表示继续下一轮，false 表示本页失败
+         */
+        private boolean advanceImageByteRetry(PageFetch fetch) {
+            switch (nextAfterImageByteFailure(fetch.sameUrlRetries, fetch.sourceReloaded, fetch.skipHathKey)) {
+                case RETRY_SAME:
+                    fetch.sameUrlRetries++;
+                    fetch.retrySameUrl = true;
+                    return true;
+                case RELOAD_SOURCE:
+                    fetch.sourceReloaded = true;
+                    fetch.sameUrlRetries = 0;
+                    fetch.forceHtml = true;
+                    fetch.pageUrl = null;
+                    fetch.retrySameUrl = false;
+                    return true;
+                case FAIL:
+                default:
+                    return false;
+            }
+        }
+
+        /**
+         * 图片字节下载失败后的下一步。先重下同一地址，换源每页只允许一次。
+         * 已经换过源后再失败则结束本页，避免反复打开图片页。
+         */
+        private ImageByteNext nextAfterImageByteFailure(int sameUrlRetries, boolean sourceReloaded,
+                                                        String skipHathKey) {
+            if (sourceReloaded) {
+                return ImageByteNext.FAIL;
+            }
+            if (sameUrlRetries < SAME_URL_RETRY_LIMIT) {
+                return ImageByteNext.RETRY_SAME;
+            }
+            if (!TextUtils.isEmpty(skipHathKey)) {
+                return ImageByteNext.RELOAD_SOURCE;
+            }
+            return ImageByteNext.FAIL;
+        }
+
+        /**
+         * 判断图片响应是否被劫持。跳转链的第一个地址必须是请求的图片地址，
+         * 最终主机也必须是已知图床或 IP。普通重定向不算劫持。
+         */
+        private boolean isImageResponseHijacked(String targetImageUrl, Response response) {
+            Response first = response;
+            while (first.priorResponse() != null) {
+                first = first.priorResponse();
+            }
+            HttpUrl expected = HttpUrl.parse(targetImageUrl);
+            HttpUrl original = first.request().url();
+            if (expected == null || !original.equals(expected)) {
+                return true;
+            }
+            return !isAllowedImageHost(response.request().url().host());
+        }
+
+        /**
+         * 已知图片主机：H@H、E 站图床及其子域，以及直接用 IP 出图的源站。
+         */
+        private boolean isAllowedImageHost(String host) {
+            if (TextUtils.isEmpty(host)) {
+                return false;
+            }
+            String normalized = host.toLowerCase(Locale.US);
+            if (normalized.indexOf(':') >= 0) {
+                return true;
+            }
+            if (normalized.matches("\\d{1,3}(?:\\.\\d{1,3}){3}")) {
+                return true;
+            }
+            return normalized.equals("hath.network") || normalized.endsWith(".hath.network")
+                    || normalized.equals("ehgt.org") || normalized.endsWith(".ehgt.org")
+                    || normalized.equals("e-hentai.org") || normalized.endsWith(".e-hentai.org")
+                    || normalized.equals("exhentai.org") || normalized.endsWith(".exhentai.org");
+        }
+
+        /**
+         * 在发图片页或 showpage 之前占住下一个时间片。等待被提前唤醒时继续等到预定时间。
+         */
         private void waitBeforePageRequest() {
             if (mDownloadDelay <= 0) {
                 return;
             }
             synchronized (mPageRequestPaceLock) {
                 long now = System.currentTimeMillis();
-                long wait = mDownloadDelay - (now - mLastPageRequestTime);
-                if (wait > 0) {
+                long scheduled = Math.max(now, mLastPageRequestTime + mDownloadDelay);
+                mLastPageRequestTime = scheduled;
+                while (true) {
+                    now = System.currentTimeMillis();
+                    long wait = scheduled - now;
+                    if (wait <= 0) {
+                        break;
+                    }
                     try {
                         mPageRequestPaceLock.wait(wait);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        break;
                     }
                 }
-                mLastPageRequestTime = System.currentTimeMillis();
             }
         }
 
@@ -1347,48 +1470,50 @@ public final class SpiderQueen implements Runnable {
 
         // false for stop
         private boolean downloadImage(long gid, int index, String pToken, String previousPToken, boolean force) {
-            String skipHathKey = null;
             List<String> skipHathKeys = new ArrayList<>(5);
             String originImageUrl = null;
-            String pageUrl = null;
             String error = null;
-            boolean forceHtml = false;
             boolean interrupt = false;
             boolean leakSkipHathKey = false;
+            String targetImageUrl = null;
+            String referer = EhUrl.getPageUrl(gid, index, pToken);
+            PageFetch fetch = new PageFetch();
 
             for (int i = 0; i < 5; i++) {
                 String imageUrl = null;
-                String localShowKey;
+                String localShowKey = null;
 
+                if (!fetch.retrySameUrl) {
                 // Check show key
                 synchronized (showKeyLock) {
                     localShowKey = showKey.get();
-                    if (localShowKey == null || forceHtml) {
+                    if (localShowKey == null || fetch.forceHtml) {
                         if (leakSkipHathKey) {
                             break;
                         }
 
-                        // Try to get show key
-                        pageUrl = getPageUrl(gid, index, pToken, pageUrl, skipHathKey);
+                        // Try to get show key. 换源才带 nl，刷新 showkey 不带。
+                        fetch.pageUrl = getPageUrl(gid, index, pToken, fetch.pageUrl, fetch.sourceReloaded, fetch.skipHathKey);
                         try {
-                            GalleryPageParser.Result result = fetchPageResultFromHtml(index, pageUrl);
+                            GalleryPageParser.Result result = fetchPageResultFromHtml(index, fetch.pageUrl);
                             imageUrl = result.imageUrl;
-                            skipHathKey = result.skipHathKey;
+                            fetch.skipHathKey = result.skipHathKey;
                             originImageUrl = result.originImageUrl;
                             localShowKey = result.showKey;
 
-                            if (!TextUtils.isEmpty(skipHathKey)) {
-                                if (skipHathKeys.contains(skipHathKey)) {
+                            if (!TextUtils.isEmpty(fetch.skipHathKey)) {
+                                if (skipHathKeys.contains(fetch.skipHathKey)) {
                                     // Duplicate skip hath key
                                     leakSkipHathKey = true;
                                 } else {
-                                    skipHathKeys.add(skipHathKey);
+                                    skipHathKeys.add(fetch.skipHathKey);
                                 }
                             } else {
                                 leakSkipHathKey = true;
                             }
 
                             showKey.lazySet(result.showKey);
+                            fetch.forceHtml = false;
                         } catch (Image509Exception e) {
                             error = GetText.getString(R.string.error_509);
                             break;
@@ -1419,17 +1544,24 @@ public final class SpiderQueen implements Runnable {
                         } else {
                             imageUrl = result.otherImageUrl;
                         }
-                        skipHathKey = result.skipHathKey;
+                        fetch.skipHathKey = result.skipHathKey;
                         originImageUrl = result.originImageUrl;
                     } catch (Image509Exception e) {
                         error = GetText.getString(R.string.error_509);
                         break;
+                    } catch (ParseException e) {
+                        ExceptionUtils.throwIfFatal(e);
+                        if ("Key mismatch".equals(e.getMessage())) {
+                            showKey.compareAndSet(localShowKey, null);
+                            fetch.forceHtml = true;
+                            continue;
+                        }
+                        error = ExceptionUtils.getReadableString(e);
+                        break;
                     } catch (Throwable e) {
                         ExceptionUtils.throwIfFatal(e);
-                        // Any showpage failure: clear showkey and refetch page HTML next loop
-                        showKey.compareAndSet(localShowKey, null);
-                        forceHtml = true;
-                        continue;
+                        error = ExceptionUtils.getReadableString(e);
+                        break;
                     }
 
                     // Check interrupted
@@ -1440,9 +1572,6 @@ public final class SpiderQueen implements Runnable {
                     }
                 }
 
-                String targetImageUrl;
-                String referer;
-                referer = EhUrl.getPageUrl(gid, index, pToken);
                 if (Settings.getDownloadOriginImage() && !TextUtils.isEmpty(originImageUrl)) {
                     targetImageUrl = originImageUrl;
 //                    String refNew;
@@ -1452,9 +1581,9 @@ public final class SpiderQueen implements Runnable {
 //                        refNew = referer + "?nl=" + skipHathKey;
 //                    }
                     if (targetImageUrl.contains("?")) {
-                        targetImageUrl = targetImageUrl + "&nl=" + skipHathKey;
+                        targetImageUrl = targetImageUrl + "&nl=" + fetch.skipHathKey;
                     } else {
-                        targetImageUrl = targetImageUrl + "?nl=" + skipHathKey;
+                        targetImageUrl = targetImageUrl + "?nl=" + fetch.skipHathKey;
                     }
 
                     Call call = mHttpImageClient.newBuilder()
@@ -1478,6 +1607,12 @@ public final class SpiderQueen implements Runnable {
                     error = "GP不足/Insufficient GP";
                     break;
                 }
+                } // 重下同一图片地址时不再请求图片页
+                fetch.retrySameUrl = false;
+                if (targetImageUrl == null) {
+                    error = "GP不足/Insufficient GP";
+                    break;
+                }
                 if (DEBUG_LOG) {
                     Log.d(TAG, targetImageUrl);
                 }
@@ -1495,31 +1630,29 @@ public final class SpiderQueen implements Runnable {
                     Response response = call.execute();
                     ResponseBody responseBody = response.body();
 
-                    String responseUrl = null;
-                    if (response.networkResponse() != null) {
-                        responseUrl = response.networkResponse().request().url().toString();
-                    } else if (response.cacheResponse() != null) {
-                        responseUrl = response.cacheResponse().request().url().toString();
-                    }
-                    // 反劫持校验
-                    if (!targetImageUrl.equals(responseUrl)) {
+                    // 重定向到已知图床不算劫持，命中后直接失败，不再打开图片页
+                    if (isImageResponseHijacked(targetImageUrl, response)) {
                         error = "链接疑似被劫持\nThe link is suspected to be hijacked";
                         response.close();
-                        forceHtml = true;
-                        continue;
+                        break;
                     }
 
                     if (response.code() >= 400) {
                         // Maybe 404
                         response.close();
                         error = "Bad code: " + response.code();
-                        forceHtml = true;
+                        if (!advanceImageByteRetry(fetch)) {
+                            break;
+                        }
                         continue;
                     }
 
                     if (responseBody == null) {
                         error = "Empty response body";
-                        forceHtml = true;
+                        response.close();
+                        if (!advanceImageByteRetry(fetch)) {
+                            break;
+                        }
                         continue;
                     }
 
@@ -1597,7 +1730,9 @@ public final class SpiderQueen implements Runnable {
                             if (receivedSize < contentLength) {
                                 Log.e(TAG, "Can't download all of image data");
                                 error = "Incomplete";
-                                forceHtml = true;
+                                if (!advanceImageByteRetry(fetch)) {
+                                    break;
+                                }
                                 continue;
                             } else if (receivedSize > contentLength) {
                                 Log.w(TAG, "Received data is more than contentLength");
@@ -1636,7 +1771,9 @@ public final class SpiderQueen implements Runnable {
                         }
                         if (isPlainTxt) {
                             error = GetText.getString(R.string.error_reading_failed);
-                            forceHtml = true;
+                            if (!advanceImageByteRetry(fetch)) {
+                                break;
+                            }
                             continue;
                         }
                     } finally {
@@ -1663,7 +1800,9 @@ public final class SpiderQueen implements Runnable {
                 } catch (IOException | NoSuchElementException e) {
                     e.printStackTrace();
                     error = GetText.getString(R.string.error_socket);
-                    forceHtml = true;
+                    if (!advanceImageByteRetry(fetch)) {
+                        break;
+                    }
                 } finally {
                     IOUtils.closeQuietly(is);
 
