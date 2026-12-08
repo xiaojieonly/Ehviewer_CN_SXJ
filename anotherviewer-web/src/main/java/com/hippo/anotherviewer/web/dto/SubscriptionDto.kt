@@ -46,6 +46,17 @@ data class SubscriptionRuleParams(
      * DOWNLOAD 会连没打语言标签的作品一起下，SKIP 则只留判得准的。
      */
     val ambiguousPolicy: String = AmbiguousPolicy.DOWNLOAD,
+    /**
+     * 可选的逻辑表达式，**设置后取代上面全部扁平谓词**。
+     *
+     * 为什么要它：扁平字段只能表达「全部包含 ∧ 任一排除」，而真实需求会出现
+     * 分支——允许多选成员、同时排除一组否定项，形如
+     * `and(or(a1, a2), not(or(x1, x2)))`。这个在扁平模型里写不出来。
+     *
+     * 保持 null 时行为**逐字节不变**，既有规则零迁移。三值语义（真/假/不确定）
+     * 见 [RuleExprEvaluator]：标签数据只是列表预览子集，缺席不能当反证。
+     */
+    val expr: RuleExpr? = null,
 )
 
 /** 订阅规则 JSON 视图（GET /list 与 POST /save 的响应体）。 */
@@ -109,6 +120,13 @@ data class SubscriptionSaveRequest(
     val intervalOverride: Int? = null,
     /** 信息不足时的策略，见 [AmbiguousPolicy]；非法值回落 DOWNLOAD。 */
     val ambiguousPolicy: String? = null,
+    /**
+     * 可选逻辑表达式；设置后取代上面的扁平谓词。
+     *
+     * 表单 UI 不会逐字段构造它（没有树编辑器），只做**原样透传**——编辑对话框
+     * 里那个 JSON 文本框改什么就存什么。为 null 时行为与加这个字段之前完全一致。
+     */
+    val expr: RuleExpr? = null,
 )
 
 /** 候选（triage_decision 行）的收件箱视图。 */
@@ -310,3 +328,41 @@ object AmbiguousPolicy {
         return if (value == SKIP) SKIP else DOWNLOAD
     }
 }
+
+/**
+ * 导入请求（POST /subscription/import）：直接接收导出的 `rule` 对象。
+ *
+ * 与 [SubscriptionSaveRequest] 的区别：那个是**表单**载荷（字段平铺、由 UI 编辑），
+ * 这个是**文件**载荷（整条规则的 JSON 快照，含 [SubscriptionRuleParams.expr]）。
+ * 两者最终都走同一条保存路径。
+ */
+data class SubscriptionImportRequest(
+    /** 导出时的结构版本；缺省按 1 处理（向后兼容最初的导出文件）。 */
+    val schemaVersion: Int = 1,
+    val rule: SubscriptionRuleDto,
+)
+
+/** 把导入的文件对象转成保存请求（丢弃 id，导入一律新建）。 */
+fun SubscriptionRuleDto.toSaveRequest(): SubscriptionSaveRequest = SubscriptionSaveRequest(
+    id = null,
+    name = name,
+    kind = kind,
+    keyword = params.keyword,
+    category = params.category,
+    advanceSearch = params.advanceSearch,
+    minRating = params.minRating,
+    pageFrom = params.pageFrom,
+    pageTo = params.pageTo,
+    sort = params.sort,
+    language = params.language,
+    uploader = params.uploader,
+    includeTags = params.includeTags,
+    excludeTags = params.excludeTags,
+    titleRegex = params.titleRegex,
+    llmHint = llmHint,
+    enabled = enabled,
+    label = label,
+    intervalOverride = intervalOverride,
+    ambiguousPolicy = params.ambiguousPolicy,
+    expr = params.expr,
+)

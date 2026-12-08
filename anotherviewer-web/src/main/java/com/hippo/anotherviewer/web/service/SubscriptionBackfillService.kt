@@ -71,6 +71,10 @@ class SubscriptionBackfillService(
     private val logger = LoggerFactory.getLogger(SubscriptionBackfillService::class.java)
     private val mapper = jacksonObjectMapper()
 
+    /** 读 params 专用 mapper：容忍未知字段（params 会随功能迭代加新键）。 */
+    private val paramsMapper = jacksonObjectMapper()
+        .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
     @Value("\${anotherviewer.subscription.backfill-page-delay-ms:5000}")
     private var pageDelayMs: Long = DEFAULT_PAGE_DELAY_MS
 
@@ -372,10 +376,16 @@ class SubscriptionBackfillService(
         return builder.build()
     }
 
+    /**
+     * 解析 params JSON，关闭未知字段失败。
+     *
+     * 与 [SubscriptionRefreshService.parseParams] 同一个理由：params 会随功能加新键
+     * （如 `expr`），老代码读新数据不该整份丢弃成默认值。
+     */
     private fun parseParams(rule: SubscriptionRuleEntity): SubscriptionRuleParams =
         rule.params?.let { p ->
-            runCatching { mapper.readValue<SubscriptionRuleParams>(p) }.getOrElse {
-                logger.warn("追补 rule={} params JSON 损坏，回落空参数：{}", rule.id, it.message)
+            runCatching { paramsMapper.readValue<SubscriptionRuleParams>(p) }.getOrElse {
+                logger.warn("追补 rule={} params 解析失败，回落空参数：{}", rule.id, it.message)
                 null
             }
         } ?: SubscriptionRuleParams()

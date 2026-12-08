@@ -3727,6 +3727,118 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorEnvelope'
 
+  # Rule export/import: one rule travels as a self-contained JSON document so a
+  # branched expression can be pasted into a note or handed to
+  # another install. The document carries its own `schemaVersion`, checked on
+  # import, because a file outlives the server version that wrote it.
+  /api/v1/subscription/{id}/export:
+    get:
+      tags: [Subscription]
+      operationId: exportSubscriptionRule
+      summary: Export one rule as a shareable JSON document (schemaVersion + rule)
+      description: |
+        Dumps a single surviving rule as a self-contained JSON document that
+        POST /api/v1/subscription/import accepts back unchanged.
+
+        `schemaVersion` versions the document independently of the API version —
+        a file may outlive the server that wrote it, so the importer reads this
+        field rather than assuming the shape. `rule` is the ordinary
+        SubscriptionRuleDto view, which is why **`params.expr` is carried
+        verbatim**: an expression tree is the one part of a rule that cannot
+        reasonably be retyped from memory, so it must survive the round trip
+        untouched.
+
+        Tombstones are not exportable: a deleted rule answers 404 exactly like a
+        missing one.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The exported document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleExport'
+        '401':
+          description: Invalid or missing API token
+        '404':
+          description: Rule missing or tombstoned (code=RULE_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
+  /api/v1/subscription/import:
+    post:
+      tags: [Subscription]
+      operationId: importSubscriptionRule
+      summary: Import a rule document produced by /subscription/{id}/export
+      description: |
+        Round-trips the document of GET /api/v1/subscription/{id}/export. The
+        rule is written through the same path as POST /subscription/save, so
+        field validation, name handling and tombstone revival behave identically;
+        import only adds the document-level checks.
+
+        `schemaVersion` is optional and defaults to `1` (the first export
+        format), so a hand-written `{rule: {...}}` is accepted; it exists so a
+        future document shape can be recognised instead of guessed.
+
+        Two things are checked before anything is written:
+
+        - the document shape — `rule` present and `rule.name` non-blank → 400
+          `VALIDATION_ERROR`;
+        - the expression tree, when `rule.params.expr` is set → 400
+          `EXPR_INVALID`.
+
+        An invalid expression is never stored silently: the rule would then only
+        fail on the next refresh, far away from the import that caused it. The
+        error envelope's `message` therefore names the offending path inside the
+        tree (for example `expr.of[1].pred.value: must not be blank`) so the
+        client can point at the exact node.
+
+        The exported `id` is discarded — import always creates, it never
+        upserts — so a name that already exists is 409 `RULE_NAME_EXISTS`.
+        Re-importing the same document therefore needs either a fresh `rule.name`
+        or an explicit POST /subscription/save update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionImportRequest'
+      responses:
+        '200':
+          description: The stored rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleDto'
+        '201':
+          description: The stored rule, when the import created a new row (creation may answer 201; clients must accept 200 and 201 alike)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionRuleDto'
+        '400':
+          description: 'Malformed document or blank rule name (code=VALIDATION_ERROR), or an invalid expression tree (code=EXPR_INVALID, message carries the offending path)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+        '401':
+          description: Invalid or missing API token
+        '409':
+          description: A rule with this name already exists (code=RULE_NAME_EXISTS)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorEnvelope'
+
   /api/v1/subscription/tag-suggest:
     get:
       tags: [Subscription]
@@ -7294,6 +7406,334 @@ components:
             the gallery anyway; SKIP leaves it for the candidate ledger. The
             verdict stays PENDING either way. Unknown values fall back to
             DOWNLOAD.
+        expr:
+          allOf:
+            - $ref: '#/components/schemas/RuleExpr'
+          nullable: true
+          description: |
+            可选的逻辑表达式。为 null/缺省时完全回落到扁平谓词字段（keyword/uploader/
+            includeTags/...），既有规则行为不变。设置后表达式**取代**扁平谓词。
+
+    # ----------------------------------------------------------
+    # Subscription rule expression (three-valued logic)
+    # ----------------------------------------------------------
+    # The expression language exists because the flat predicate set can only say
+    # "all of these AND none of those". Real intents branch — "any of these, but
+    # none of those" needs `AND(OR(a1, a2), NOT(OR(x1, x2)))`, which the flat
+    # fields cannot express at all.
+    #
+    # Evaluation is THREE-VALUED, not boolean, and that is the whole point: list
+    # rows carry only a tag preview subset, so a required tag being absent proves
+    # nothing. Treating "not found" as false would silently reject every gallery
+    # whose full tag set the list page did not show.
+    RuleExpr:
+      description: |
+        Recursive boolean tree over RulePredicate leaves; discriminated by `type`.
+
+        **Three-valued semantics: TRUE / FALSE / UNKNOWN.** Evaluation yields one
+        of three values, and the caller maps them onto the rule engine's verdicts:
+
+        - **TRUE** → the rule **accepts** the candidate (it is queued for
+          download, subject to the usual gates).
+        - **FALSE** → the rule **rejects** it (recorded, never re-evaluated).
+        - **UNKNOWN** → the expression could not be decided from the data at
+          hand, so the verdict is AMBIGUOUS and control falls to
+          `params.ambiguousPolicy`: DOWNLOAD queues the gallery anyway (the
+          historical behaviour), SKIP leaves it in the candidate ledger for a
+          later judgement. UNKNOWN is **not** an error and must never be
+          collapsed into FALSE.
+
+        The combinators follow standard Kleene logic:
+
+        - `and` → FALSE as soon as one child is FALSE; otherwise UNKNOWN if any
+          child is UNKNOWN; otherwise TRUE.
+        - `or` → TRUE as soon as one child is TRUE; otherwise UNKNOWN if any
+          child is UNKNOWN; otherwise FALSE.
+        - `not` → negates TRUE/FALSE and **leaves UNKNOWN as UNKNOWN**:
+          `not(UNKNOWN) = UNKNOWN`.
+
+        `not(UNKNOWN) = UNKNOWN` is deliberate, not an oversight. UNKNOWN means
+        "the data does not let me decide", and the data still does not let me
+        decide after negation — a missing fact stays missing in both directions.
+        Concretely, a list row carries only a **tag preview subset**, so the
+        absence of `female:yuri` in `simpleTags` is not proof of its absence in
+        the gallery. If `not(tag female:yuri)` were TRUE on that basis, every
+        "exclude yuri" rule would silently accept galleries that merely hid the
+        tag from the preview. Two-valued negation here would turn ignorance into
+        a confident exclusion, which is exactly the failure mode the three-valued
+        design removes.
+
+        Only the leaves can produce UNKNOWN, and only when their input is
+        missing (no tag data, unknown language, unknown page count — see
+        RulePredicate). A tree with no such leaf is an ordinary boolean.
+
+        `params.expr` set to a non-null value **replaces** the flat predicate
+        fields entirely; null/absent falls back to them and leaves existing rules
+        byte-for-byte unchanged.
+      oneOf:
+        - $ref: '#/components/schemas/RuleExprAnd'
+        - $ref: '#/components/schemas/RuleExprOr'
+        - $ref: '#/components/schemas/RuleExprNot'
+        - $ref: '#/components/schemas/RuleExprPred'
+      discriminator:
+        propertyName: type
+        mapping:
+          and: '#/components/schemas/RuleExprAnd'
+          or: '#/components/schemas/RuleExprOr'
+          not: '#/components/schemas/RuleExprNot'
+          pred: '#/components/schemas/RuleExprPred'
+
+    RuleExprAnd:
+      type: object
+      required: [type, of]
+      description: |
+        Conjunction (`type: and`): every child must hold. Three-valued, so the
+        result is not simply "all children TRUE": FALSE wins over UNKNOWN, and
+        UNKNOWN wins over TRUE. A single FALSE child makes the node FALSE even
+        when another child is UNKNOWN; one UNKNOWN child with no FALSE child
+        makes the node UNKNOWN (never TRUE).
+      properties:
+        type:
+          type: string
+          enum: [and]
+        of:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/RuleExpr'
+          description: Children; at least one (an empty conjunction has no meaning to evaluate)
+
+    RuleExprOr:
+      type: object
+      required: [type, of]
+      description: |
+        Disjunction (`type: or`): at least one child must hold. Three-valued:
+        TRUE wins over UNKNOWN, but UNKNOWN wins over FALSE — one TRUE child
+        makes the node TRUE even if another child is UNKNOWN, while one UNKNOWN
+        child and no TRUE child makes the node UNKNOWN (never FALSE).
+      properties:
+        type:
+          type: string
+          enum: [or]
+        of:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/RuleExpr'
+          description: Children; at least one
+
+    RuleExprNot:
+      type: object
+      required: [type, of]
+      description: |
+        Negation (`type: not`). Swaps TRUE and FALSE; **UNKNOWN is passed
+        through unchanged** (`not(UNKNOWN) = UNKNOWN`) — see RuleExpr for why
+        negating ignorance must not manufacture certainty.
+      properties:
+        type:
+          type: string
+          enum: [not]
+        of:
+          $ref: '#/components/schemas/RuleExpr'
+
+    RuleExprPred:
+      type: object
+      required: [type, pred]
+      description: |
+        Leaf (`type: pred`) wrapping one RulePredicate — the points where the
+        tree actually touches candidate data, and the only nodes that can
+        produce UNKNOWN.
+      properties:
+        type:
+          type: string
+          enum: [pred]
+        pred:
+          $ref: '#/components/schemas/RulePredicate'
+
+    RulePredicate:
+      description: |
+        One leaf test over a candidate's list-row data, discriminated by `kind`.
+
+        Every predicate is three-valued: it answers TRUE, FALSE, or UNKNOWN when
+        the field it needs is missing from the list row. UNKNOWN propagates up
+        the tree (see RuleExpr) and finally selects `params.ambiguousPolicy`.
+        Predicates never guess — a missing value is never treated as "no match".
+      oneOf:
+        - $ref: '#/components/schemas/RulePredicateTag'
+        - $ref: '#/components/schemas/RulePredicateUploader'
+        - $ref: '#/components/schemas/RulePredicateTitle'
+        - $ref: '#/components/schemas/RulePredicateTitleRegex'
+        - $ref: '#/components/schemas/RulePredicateCategory'
+        - $ref: '#/components/schemas/RulePredicateMinRating'
+        - $ref: '#/components/schemas/RulePredicateLanguage'
+        - $ref: '#/components/schemas/RulePredicatePages'
+      discriminator:
+        propertyName: kind
+        mapping:
+          tag: '#/components/schemas/RulePredicateTag'
+          uploader: '#/components/schemas/RulePredicateUploader'
+          title: '#/components/schemas/RulePredicateTitle'
+          titleRegex: '#/components/schemas/RulePredicateTitleRegex'
+          category: '#/components/schemas/RulePredicateCategory'
+          minRating: '#/components/schemas/RulePredicateMinRating'
+          language: '#/components/schemas/RulePredicateLanguage'
+          pages: '#/components/schemas/RulePredicatePages'
+
+    RulePredicateTag:
+      type: object
+      required: [kind, value]
+      description: |
+        Tag membership (`kind: tag`), matching the same bare/namespaced rules as
+        `includeTags`.
+
+        A namespaced value such as `female:yuri` must match **that exact tag**
+        (full-string equality after lowercasing), so `misc:ntr` never satisfies
+        `misc:ntr2` and `female:yuri` never satisfies `mixed:yuri`. A bare value
+        such as `yuri` matches the tag name under **any namespace** — the common
+        way to write a rule, since users do not remember that `netorare` lives
+        under `misc`. Matching is case-insensitive throughout.
+
+        **When the candidate has no tag data the result is UNKNOWN, not false.**
+        List rows expose only a tag preview subset, so an absent tag is not proof
+        of absence; reporting FALSE here would silently reject galleries whose
+        tags simply were not listed.
+      properties:
+        kind:
+          type: string
+          enum: [tag]
+        value:
+          type: string
+          minLength: 1
+          example: female:yuri
+
+    RulePredicateUploader:
+      type: object
+      required: [kind, value]
+      description: |
+        Uploader match (`kind: uploader`): **exact, case-insensitive** equality
+        with the candidate's uploader — not a substring test, so `foo` does not
+        match `foobar`.
+      properties:
+        kind:
+          type: string
+          enum: [uploader]
+        value:
+          type: string
+          minLength: 1
+
+    RulePredicateTitle:
+      type: object
+      required: [kind, value]
+      description: |
+        Title substring (`kind: title`): case-insensitive substring search over
+        the title **or** the Japanese title — a hit on either one satisfies the
+        predicate.
+      properties:
+        kind:
+          type: string
+          enum: [title]
+        value:
+          type: string
+          minLength: 1
+
+    RulePredicateTitleRegex:
+      type: object
+      required: [kind, value]
+      description: |
+        Title regex (`kind: titleRegex`): a **Java** regular expression compiled
+        with `CASE_INSENSITIVE` and applied with **`find()` (unanchored
+        substring) semantics**, not `matches()`.
+
+        Unanchored is the intended behaviour: a rule author writing
+        `^Original .* Album` means "the title contains this pattern", and
+        whole-string matching would reject almost everything. Add `^`/`$`
+        explicitly when a full-string match is wanted.
+      properties:
+        kind:
+          type: string
+          enum: [titleRegex]
+        value:
+          type: string
+          minLength: 1
+
+    RulePredicateCategory:
+      type: object
+      required: [kind, mask]
+      description: |
+        Category **exclusion** bitmask (`kind: category`) — the same polarity as
+        the flat `category` field and quick search. A candidate is rejected when
+        `(candidate.category AND mask) != 0`; i.e. the mask lists categories to
+        keep OUT, not the ones to keep. `mask: 0` excludes nothing.
+      properties:
+        kind:
+          type: string
+          enum: [category]
+        mask:
+          type: integer
+          minimum: 0
+          maximum: 1023
+          description: EXCLUDE bitmask over the 10 gallery category bits (0 = no category predicate)
+
+    RulePredicateMinRating:
+      type: object
+      required: [kind, value]
+      description: |
+        Minimum rating (`kind: minRating`): the candidate's rating must be
+        **greater than or equal to** `value`. An unrated gallery reports rating
+        0, so any `value > 0` excludes it.
+      properties:
+        kind:
+          type: string
+          enum: [minRating]
+        value:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 5
+
+    RulePredicateLanguage:
+      type: object
+      required: [kind, value]
+      description: |
+        Language match (`kind: language`): accepts either the 2-letter code
+        (`ZH`, `EN`) or the readable name the form shows (`chinese`); names are
+        normalized to the code before comparing, and the comparison itself is
+        case-insensitive.
+
+        **An unknown language → UNKNOWN**, not false: when the row carries no
+        language tag and none can be inferred, the predicate cannot be decided
+        and defers to `ambiguousPolicy`.
+      properties:
+        kind:
+          type: string
+          enum: [language]
+        value:
+          type: string
+          minLength: 1
+          example: chinese
+
+    RulePredicatePages:
+      type: object
+      required: [kind, min, max]
+      description: |
+        Page-count window (`kind: pages`): the candidate's page count must fall
+        inside `[min, max]` inclusive. **0 means unbounded** on either side
+        (`min: 0` = no lower bound, `max: 0` = no upper bound), so `{min: 20,
+        max: 0}` reads "20 pages or more".
+
+        **An unknown page count → UNKNOWN**, not false.
+      properties:
+        kind:
+          type: string
+          enum: [pages]
+        min:
+          type: integer
+          minimum: 0
+          description: Inclusive lower bound; 0 = unbounded below
+        max:
+          type: integer
+          minimum: 0
+          description: Inclusive upper bound; 0 = unbounded above
 
     SubscriptionRuleDto:
       type: object
@@ -7431,6 +7871,13 @@ components:
           type: integer
           nullable: true
           minimum: 15
+        expr:
+          allOf:
+            - $ref: '#/components/schemas/RuleExpr'
+          nullable: true
+          description: |
+            可选逻辑表达式（与 SubscriptionRuleParams.expr 同形）。设置后取代本请求里的
+            全部扁平谓词字段；null/缺省时行为与加这个字段之前完全一致。
 
     TagSuggestionDto:
       type: object
@@ -7558,6 +8005,45 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SubscriptionRuleDto'
+
+    SubscriptionRuleExport:
+      type: object
+      required: [schemaVersion, rule]
+      description: >
+        Rule export document (GET /api/v1/subscription/{id}/export) and the body
+        POST /api/v1/subscription/import accepts back. Self-contained on purpose:
+        one rule is shareable as a single JSON file, and `rule.params.expr`
+        travels verbatim so an expression tree survives the round trip instead of
+        being retyped.
+      properties:
+        schemaVersion:
+          type: integer
+          example: 1
+          description: >
+            Version of THIS document's shape, independent of the API version. A
+            file outlives the server that wrote it, so the importer reads this
+            instead of assuming the current layout. The only value emitted today
+            is 1.
+        rule:
+          $ref: '#/components/schemas/SubscriptionRuleDto'
+
+    SubscriptionImportRequest:
+      type: object
+      required: [rule]
+      description: >
+        Import body (POST /api/v1/subscription/import) — the same document
+        GET /api/v1/subscription/{id}/export produces. The exported `id` is
+        ignored: import always creates a new row, never an upsert, so a
+        colliding name is 409.
+      properties:
+        schemaVersion:
+          type: integer
+          default: 1
+          description: >
+            Document shape version; optional and defaulted to 1, so a
+            hand-written `{rule: {...}}` without it is accepted.
+        rule:
+          $ref: '#/components/schemas/SubscriptionRuleDto'
 
     TriageDecideRequest:
       type: object
