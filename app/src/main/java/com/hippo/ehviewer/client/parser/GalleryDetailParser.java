@@ -80,8 +80,10 @@ public class GalleryDetailParser {
     private static final Pattern PATTERN_NORMAL_PREVIEW = Pattern.compile("<div class=\"gdtm\"[^<>]*><div[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*-(\\d+)px[^<>]*><a[^<>]*href=\"(.+?)\"[^<>]*><img alt=\"([\\d,]+)\"");
     private static final Pattern PATTERN_NORMAL_PREVIEW_NEW = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*\"></div>[^<>]*</a>");
     private static final Pattern PATTERN_NORMAL_PREVIEW_NEW_WITH_LABEL = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div>[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*\">");
-    private static final Pattern PATTERN_SMALL_PREVIEW = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*-(\\d+)px[^<>]*>");
-    private static final Pattern PATTERN_SMALL_PREVIEW_WITH_LABEL = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div>[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*-(\\d+)px[^<>]*>");
+    // 新缩略图是雪碧图。位移写成 "-200px 0" 或 "-0px -292px"，横纵都要取到。
+    // 超过约 20 张会换行，只认最后一个 -Npx 会把纵向偏移当成横向，后面的格子裁切越界。
+    private static final Pattern PATTERN_SMALL_PREVIEW = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*?(-?\\d+)px\\s+(-?\\d+)(?:px)?");
+    private static final Pattern PATTERN_SMALL_PREVIEW_WITH_LABEL = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div>[^<>]*<div[^<>]*title=\"Page (\\d+):[^<>]*width:(\\d+)[^<>]*height:(\\d+)[^<>]*\\((.+?)\\)[^<>]*?(-?\\d+)px\\s+(-?\\d+)(?:px)?");
     private static final Pattern PATTERN_LARGE_PREVIEW = Pattern.compile("<div class=\"gdtl\".+?<a href=\"(.+?)\"><img alt=\"([\\d,]+)\".+?src=\"(.+?)\"");
     private static final Pattern PATTERN_LARGE_PREVIEW_NEW = Pattern.compile("<a href=\"(.+?)\">[^<>]*<div title=\"Page (\\d+):[^<>]*\\((.+?)\\)[^<>]*0 0[^<>]*>");
     private static final Pattern PATTERN_ARCHIVE_DOWNLOAD = Pattern.compile("onclick=\"return popUp('(.*)',480,320)\">Archive Download</a>");
@@ -774,14 +776,15 @@ public class GalleryDetailParser {
                 continue;
             }
             String imageUrl = ParserUtils.trim(m.group(5));
-            int xOffset;
-            if (m.groupCount() < 6) {
-                xOffset = 0;
-            } else {
-                xOffset = ParserUtils.parseInt(m.group(6), 0);
-            }
-
+            // 旧单图没有位移分组，偏移保持 0。雪碧图的 CSS 位移是负数，裁切时用绝对值。
+            int xOffset = 0;
             int yOffset = 0;
+            if (m.groupCount() >= 6 && m.group(6) != null) {
+                xOffset = Math.abs(ParserUtils.parseInt(m.group(6), 0));
+            }
+            if (m.groupCount() >= 7 && m.group(7) != null) {
+                yOffset = Math.abs(ParserUtils.parseInt(m.group(7), 0));
+            }
             int width = ParserUtils.parseInt(m.group(3), 0);
             if (width <= 0) {
                 continue;

@@ -88,7 +88,8 @@ public class NormalPreviewSet extends PreviewSet {
     public void load(LoadImageView view, long gid, int index) {
         view.setClip(mOffsetXList.get(index), mOffsetYList.get(index),
                 mClipWidthList.get(index), mClipHeightList.get(index));
-        view.load(mImageKeyList.get(index), mImageUrlList.get(index));
+        // 雪碧图在 *.hath.network 上，请求需要画廊页来源；这里把单页地址交给加载器做 Referer。
+        view.load(mImageKeyList.get(index), mImageUrlList.get(index), mPageUrlList.get(index));
     }
 
     @Override

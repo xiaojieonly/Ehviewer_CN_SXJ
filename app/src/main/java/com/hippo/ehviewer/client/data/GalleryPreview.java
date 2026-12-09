@@ -38,7 +38,8 @@ public class GalleryPreview implements Parcelable {
 
     public void load(LoadImageView view) {
         view.setClip(offsetX, offsetY, clipWidth, clipHeight);
-        view.load(imageKey, imageUrl);
+        // pageUrl 用作 hath 雪碧图的 Referer，避免直接用 /s/ 地址被拒。
+        view.load(imageKey, imageUrl, pageUrl);
     }
 
     @Override

@@ -31,7 +31,9 @@ import java.io.IOException;
 public class ImageBitmapHelper implements ValueHelper<Image> {
     private static final String TAG = "ImageBitmapHelper";
 
-    private static final int MAX_CACHE_SIZE = 512 * 512;
+    // 一张约 4000×292 的雪碧图解码后大约 5MB。放进内存缓存后，同一页的格子共用一次解码。
+    // 阅读页原图更大，仍然不进这块缓存。
+    private static final int MAX_CACHE_BYTE_COUNT = 8 * 1024 * 1024;
 
     @Nullable
     @Override
@@ -89,8 +91,7 @@ public class ImageBitmapHelper implements ValueHelper<Image> {
     @Override
     public boolean useMemoryCache(@NonNull String key, Image value) {
         if (value != null) {
-            return value.getWidth() * value.getHeight() <= MAX_CACHE_SIZE
-                    /* value.getByteCount() <= MAX_CACHE_BYTE_COUNT TODO Update Image */;
+            return value.getWidth() * value.getHeight() * 4 <= MAX_CACHE_BYTE_COUNT;
         } else {
             return true;
         }
