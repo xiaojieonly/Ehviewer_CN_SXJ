@@ -21,14 +21,28 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 点击前往下载：
 
 [//]: # (- [Appteka]&#40;https://appteka.store/app/acdr168648&#41;)
-- [百度云](https://pan.baidu.com/s/1s0TFiOEm7EbkqZYUD6n38Q) 提取码：1ck3
-- [夸克网盘](https://pan.quark.cn/s/b0242bf50531) 提取码：Mfwv
-- [蓝奏云](https://wwbfg.lanzoum.com/iw6C74i26idc)，电脑端可正常下载 提取码：60u7
+- [百度云](https://pan.baidu.com/s/12cKJbgqPPrxRPg5zZ4xWqQ) 提取码：buhq
+- [夸克网盘](https://pan.quark.cn/s/4f16744bc329) 提取码：NH8T
+- [蓝奏云](https://wwbfg.lanzoum.com/iZKxz4j5jvrg)，电脑端可正常下载 提取码：b61c
 - [GitHub](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases)
-- Torrent链接:magnet:?xt=urn:btih:63f945e7ce4190746b3d0570c6d28f3be1893388&xt=urn:btmh:1220c0645a177992eaa12e699a4afd80ffb3cf17c13f4a405e6be3a577aa246f8979&dn=EhViewer-2.0.2.9.apk&xl=28213483
+- Torrent链接:magnet:?xt=urn:btih:5e74b9af4bb32ad886dae3d7c0e50cdcee55d0c1&xt=urn:btmh:1220d8e716668addf8d4e8dc03cbcf592878d5f72b6d1980e221e7a4126ef5337bde&dn=EhViewer-2.0.2.11.apk&xl=28230220
 
 
 # Changelog
+
+## 2026/12/09
+### 新版发布2.0.2.11
+- 修复详情页新版雪碧图预览裁切错位，同一页缩略图共用一次解码
+- 预览图请求补齐Headers，避免图床拒绝访问
+- 图片下载失败后先重试原地址，超时再换源，并识别被劫持的图片链接
+- 取图地址失败时，从多页查看器补取 pToken
+- 下载超时默认改为 10 秒；DNS 查询增加超时，避免请求卡死
+- 图片解码遇到内存不足时不再直接崩溃
+- 归档下载对话框显示画廊名称，页面没有余额时改读侧栏配额
+- 修复列表恢复时页边界与已加载数据不一致的问题
+- 更新 Android Gradle 插件至 9.5.3
+
+
 
 ## 2026/12/01
 ### 新版发布2.0.2.9
@@ -37,7 +51,11 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 - 增加分页分割检查与复制方法，改进状态管理
 - 更新下载超时设置并改进相关界面处理
 - 重构 DownloadsScene 与 DownloadPaginationController 的分页处理
-
+- [百度云](https://pan.baidu.com/s/12cKJbgqPPrxRPg5zZ4xWqQ) 提取码：buhq
+- [夸克网盘](https://pan.quark.cn/s/4f16744bc329) 提取码：NH8T
+- [蓝奏云](https://wwbfg.lanzoum.com/iZKxz4j5jvrg)，电脑端可正常下载 提取码：b61c
+- [GitHub](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases)
+- Torrent链接:magnet:?xt=urn:btih:5e74b9af4bb32ad886dae3d7c0e50cdcee55d0c1&xt=urn:btmh:1220d8e716668addf8d4e8dc03cbcf592878d5f72b6d1980e221e7a4126ef5337bde&dn=EhViewer-2.0.2.11.apk&xl=28230220
 
 ## 2026/11/02
 ### 新版发布2.0.2.7
