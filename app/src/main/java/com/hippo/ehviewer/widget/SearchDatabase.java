@@ -27,8 +27,12 @@ import android.util.Log;
 
 import com.hippo.util.SqlUtils;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 
 public final class SearchDatabase {
 
@@ -38,15 +42,25 @@ public final class SearchDatabase {
     public static final String COLUMN_DATE = "date";
 
     private static final String DATABASE_NAME = "search_database.db";
-    private static final String TABLE_SUGGESTIONS = "suggestions";
+    static final String TABLE_SUGGESTIONS = "suggestions";
 
-    private static final int MAX_HISTORY = 100;
+    static final int MAX_HISTORY = 100;
+
+    static final class HistoryEntry {
+        final String query;
+        final long date;
+
+        HistoryEntry(String query, long date) {
+            this.query = query;
+            this.date = date;
+        }
+    }
 
     private final SQLiteDatabase mDatabase;
 
     private static SearchDatabase sInstance;
 
-    public static SearchDatabase getInstance(Context context) {
+    public static synchronized SearchDatabase getInstance(Context context) {
         if (sInstance == null) {
             sInstance = new SearchDatabase(context.getApplicationContext());
         }
@@ -58,7 +72,7 @@ public final class SearchDatabase {
         mDatabase = databaseHelper.getWritableDatabase();
     }
 
-    public String[] getSuggestions(String prefix, int limit) {
+    public synchronized String[] getSuggestions(String prefix, int limit) {
         List<String> queryList = new LinkedList<>();
         limit = Math.max(0, limit);
 
@@ -90,7 +104,7 @@ public final class SearchDatabase {
         }
     }
 
-    public void addQuery(final String query) {
+    public synchronized void addQuery(final String query) {
         if (!TextUtils.isEmpty(query)) {
             // Delete old first
             deleteQuery(query);
@@ -104,12 +118,150 @@ public final class SearchDatabase {
         }
     }
 
-    public void deleteQuery(final String query) {
+    public synchronized void deleteQuery(final String query) {
         mDatabase.delete(TABLE_SUGGESTIONS, COLUMN_QUERY + "=?", new String[]{query});
     }
 
-    public void clearQuery() {
+    public synchronized void clearQuery() {
         truncateHistory(0);
+    }
+
+    /**
+     * Exports search history rows into the given backup SQLite database.
+     */
+    public synchronized boolean exportToDB(SQLiteDatabase targetDb) {
+        if (targetDb == null) {
+            return false;
+        }
+        try {
+            List<HistoryEntry> entries = readEntries(mDatabase);
+            writeEntries(targetDb, entries, true);
+            return true;
+        } catch (RuntimeException e) {
+            Log.e(TAG, "exportToDB", e);
+            return false;
+        }
+    }
+
+    /**
+     * Merges search history rows from an imported backup SQLite database if the suggestions table exists.
+     */
+    public synchronized void importFromDB(SQLiteDatabase sourceDb) {
+        if (sourceDb == null) {
+            return;
+        }
+        try {
+            List<HistoryEntry> imported = readEntries(sourceDb);
+            if (imported.isEmpty()) {
+                return;
+            }
+            List<HistoryEntry> existing = readEntries(mDatabase);
+            List<HistoryEntry> merged = mergeHistoryEntries(existing, imported, MAX_HISTORY);
+            writeEntries(mDatabase, merged, false);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "importFromDB", e);
+        }
+    }
+
+    static List<HistoryEntry> mergeHistoryEntries(
+            List<HistoryEntry> existing,
+            List<HistoryEntry> imported,
+            int maxEntries) {
+        if (maxEntries <= 0) {
+            return Collections.emptyList();
+        }
+        Map<String, Long> mergedMap = new LinkedHashMap<>();
+        appendEntries(mergedMap, existing);
+        appendEntries(mergedMap, imported);
+
+        List<HistoryEntry> mergedList = new ArrayList<>(mergedMap.size());
+        for (Map.Entry<String, Long> entry : mergedMap.entrySet()) {
+            mergedList.add(new HistoryEntry(entry.getKey(), entry.getValue()));
+        }
+        Collections.sort(mergedList, (a, b) -> Long.compare(b.date, a.date));
+        if (mergedList.size() > maxEntries) {
+            return new ArrayList<>(mergedList.subList(0, maxEntries));
+        }
+        return mergedList;
+    }
+
+    private static void appendEntries(Map<String, Long> target, List<HistoryEntry> source) {
+        if (source == null) {
+            return;
+        }
+        for (HistoryEntry entry : source) {
+            if (entry == null || entry.query == null || entry.query.isEmpty()) {
+                continue;
+            }
+            Long prevDate = target.get(entry.query);
+            if (prevDate == null || entry.date > prevDate) {
+                target.put(entry.query, entry.date);
+            }
+        }
+    }
+
+    private static boolean hasSuggestionsTable(SQLiteDatabase db) {
+        try (Cursor cursor = db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                new String[]{TABLE_SUGGESTIONS})) {
+            return cursor != null && cursor.moveToFirst();
+        }
+    }
+
+    private static List<HistoryEntry> readEntries(SQLiteDatabase db) {
+        List<HistoryEntry> result = new ArrayList<>();
+        if (!hasSuggestionsTable(db)) {
+            return result;
+        }
+        String sql = "SELECT " + COLUMN_QUERY + ", " + COLUMN_DATE +
+                " FROM " + TABLE_SUGGESTIONS +
+                " ORDER BY " + COLUMN_DATE + " DESC";
+        try (Cursor cursor = db.rawQuery(sql, null)) {
+            if (cursor == null) {
+                return result;
+            }
+            int queryIndex = cursor.getColumnIndex(COLUMN_QUERY);
+            int dateIndex = cursor.getColumnIndex(COLUMN_DATE);
+            if (queryIndex < 0) {
+                return result;
+            }
+            while (cursor.moveToNext()) {
+                String query = cursor.getString(queryIndex);
+                if (query == null || query.isEmpty()) {
+                    continue;
+                }
+                long date = (dateIndex >= 0 && !cursor.isNull(dateIndex))
+                        ? cursor.getLong(dateIndex)
+                        : 0L;
+                result.add(new HistoryEntry(query, date));
+            }
+        }
+        return result;
+    }
+
+    private static void writeEntries(SQLiteDatabase db, List<HistoryEntry> entries, boolean recreateTable) {
+        db.beginTransaction();
+        try {
+            if (recreateTable) {
+                db.execSQL("DROP TABLE IF EXISTS " + TABLE_SUGGESTIONS);
+                db.execSQL("CREATE TABLE " + TABLE_SUGGESTIONS + " (" +
+                        "_id INTEGER PRIMARY KEY" +
+                        "," + COLUMN_QUERY + " TEXT" +
+                        "," + COLUMN_DATE + " LONG" +
+                        ");");
+            } else {
+                db.delete(TABLE_SUGGESTIONS, null, null);
+            }
+            for (HistoryEntry entry : entries) {
+                ContentValues values = new ContentValues();
+                values.put(COLUMN_QUERY, entry.query);
+                values.put(COLUMN_DATE, entry.date);
+                db.insert(TABLE_SUGGESTIONS, null, values);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     /**
