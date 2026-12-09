@@ -970,7 +970,7 @@
     <string name="download_label_archiver">档案</string>
     <string name="cookie_in_clipboard_incorrect">Cookie格式不正确</string>
     <string name="settings_download_timeout">下载超时时间</string>
-    <string name="download_timeout_unlimited">无上限</string>
+    <string name="download_timeout_unlimited">默认（10 秒）</string>
     <string name="settings_download_timeout_summary">连续 %s 秒没有新数据则中断当前图片。</string>
     <string name="settings_download_timeout_summary_default">连续 10 秒没有新数据则中断当前图片。</string>
     <string name="have_new_version">点击查看新的画廊版本</string>

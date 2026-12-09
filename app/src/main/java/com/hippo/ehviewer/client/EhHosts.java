@@ -37,6 +37,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import okhttp3.Dns;
 import okhttp3.HttpUrl;
@@ -45,6 +53,30 @@ import okhttp3.dnsoverhttps.DnsOverHttps;
 
 
 public class EhHosts implements Dns {
+
+    private static final int DNS_LOOKUP_POOL_SIZE = 4;
+
+    /**
+     * 系统 DNS 和 DoH 共用的查找线程。上限很小，避免直连卡死时无限建线程。
+     */
+    private static final ThreadPoolExecutor DNS_LOOKUP_EXECUTOR;
+
+    static {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                1,
+                DNS_LOOKUP_POOL_SIZE,
+                30L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "EhHosts-dns");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        DNS_LOOKUP_EXECUTOR = executor;
+    }
 
     private static final Map<String, List<InetAddress>> builtInHosts;
 
@@ -155,19 +187,66 @@ public class EhHosts implements Dns {
             }
         }
         if (Settings.getDoH()) {
-            inetAddresses = dnsOverHttps.lookup(hostname);
+            inetAddresses = lookupWithTimeout(() -> dnsOverHttps.lookup(hostname));
             if (!inetAddresses.isEmpty()) {
                 Collections.shuffle(inetAddresses, new Random(System.currentTimeMillis()));
                 return inetAddresses;
             }
         }
+        inetAddresses = lookupWithTimeout(() -> {
+            try {
+                return Arrays.asList(InetAddress.getAllByName(hostname));
+            } catch (NullPointerException e) {
+                UnknownHostException unknownHostException =
+                        new UnknownHostException("Broken system behaviour for dns lookup of " + hostname);
+                unknownHostException.initCause(e);
+                throw unknownHostException;
+            }
+        });
+        Collections.shuffle(inetAddresses, new Random(System.currentTimeMillis()));
+        return inetAddresses;
+    }
+
+    /**
+     * 在有界线程池里做 DNS，最多等待下载设置的有效超时秒数。
+     * 池子占满或超时时抛出 {@link UnknownHostException}。取消后 {@code getAllByName} 仍可能要等系统 DNS 返回。
+     */
+    @NonNull
+    private List<InetAddress> lookupWithTimeout(@NonNull Callable<List<InetAddress>> lookup) throws UnknownHostException {
+        int timeoutSeconds = Settings.getEffectiveDownloadTimeout();
+        Future<List<InetAddress>> future;
         try {
-            inetAddresses = Arrays.asList(InetAddress.getAllByName(hostname));
-            Collections.shuffle(inetAddresses, new Random(System.currentTimeMillis()));
-            return inetAddresses;
-        } catch (NullPointerException e) {
-            UnknownHostException unknownHostException =
-                    new UnknownHostException("Broken system behaviour for dns lookup of " + hostname);
+            future = DNS_LOOKUP_EXECUTOR.submit(lookup);
+        } catch (RejectedExecutionException e) {
+            UnknownHostException unknownHostException = new UnknownHostException("DNS lookup pool is full");
+            unknownHostException.initCause(e);
+            throw unknownHostException;
+        }
+        try {
+            List<InetAddress> addresses = future.get(timeoutSeconds, TimeUnit.SECONDS);
+            if (addresses == null) {
+                return Collections.emptyList();
+            }
+            return addresses;
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            UnknownHostException unknownHostException = new UnknownHostException("DNS lookup timed out");
+            unknownHostException.initCause(e);
+            throw unknownHostException;
+        } catch (ExecutionException e) {
+            future.cancel(true);
+            Throwable cause = e.getCause();
+            if (cause instanceof UnknownHostException) {
+                throw (UnknownHostException) cause;
+            }
+            UnknownHostException unknownHostException = new UnknownHostException(
+                    cause == null ? "DNS lookup failed" : cause.getMessage());
+            unknownHostException.initCause(cause);
+            throw unknownHostException;
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            UnknownHostException unknownHostException = new UnknownHostException("DNS lookup interrupted");
             unknownHostException.initCause(e);
             throw unknownHostException;
         }

@@ -896,7 +896,7 @@
     <string name="download_label_archiver">アーカイブ</string>
     <string name="cookie_in_clipboard_incorrect">Cookie の形式が正しくありません</string>
     <string name="settings_download_timeout">ダウンロードのタイムアウト</string>
-    <string name="download_timeout_unlimited">無制限</string>
+    <string name="download_timeout_unlimited">デフォルト（10秒）</string>
     <string name="settings_download_timeout_summary">画像のダウンロードを許可する最大時間 (%s 秒単位)</string>
     <string name="have_new_version">タップで新しいギャラリーのバージョンを表示</string>
     <string name="appwidget_text">例</string>

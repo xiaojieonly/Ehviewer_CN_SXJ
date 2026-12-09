@@ -934,7 +934,7 @@
     <string name="download_label_archiver">아카이버</string>
     <string name="cookie_in_clipboard_incorrect">쿠키 형식이 올바르지 않습니다</string>
     <string name="settings_download_timeout">다운로드 타임아웃</string>
-    <string name="download_timeout_unlimited">무제한</string>
+    <string name="download_timeout_unlimited">기본값(10초)</string>
     <string name="settings_download_timeout_summary">%s(초), 이미지 다운로드에 허용되는 최대 시간.</string>
     <string name="have_new_version">새 갤러리 버전 보기</string>
     <string name="appwidget_text">예제</string>

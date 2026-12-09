@@ -1560,6 +1560,14 @@ public class Settings {
         return timeout < 0 ? DEFAULT_DOWNLOAD_TIMEOUT : timeout;
     }
 
+    /**
+     * 实际用来中断卡住请求的秒数。0 表示沿用默认 10 秒，避免 OkHttp 把 0 当成不限时。
+     */
+    public static int getEffectiveDownloadTimeout() {
+        int timeout = getDownloadTimeout();
+        return timeout <= 0 ? DEFAULT_DOWNLOAD_TIMEOUT : timeout;
+    }
+
     public static void setDownloadTimeout(int value) {
         putIntToStr(KEY_DOWNLOAD_TIMEOUT, value);
     }
