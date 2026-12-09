@@ -31,7 +31,7 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 # Changelog
 
 ## 2026/12/09
-### 新版发布2.0.2.11
+### 紧急更新2.0.2.11
 - 修复详情页新版雪碧图预览裁切错位，同一页缩略图共用一次解码
 - 预览图请求补齐Headers，避免图床拒绝访问
 - 图片下载失败后先重试原地址，超时再换源，并识别被劫持的图片链接
