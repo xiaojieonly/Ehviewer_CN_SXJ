@@ -524,6 +524,7 @@
     <!-- Filter -->
     <string name="filter">Block gallery</string>
     <string name="no_filter">Blockers will be shown here</string>
+    <string name="no_filter_search_result">No matching blockers</string>
     <string name="filter_title">Title</string>
     <string name="filter_uploader">Uploader</string>
     <string name="filter_tag">Tag</string>
