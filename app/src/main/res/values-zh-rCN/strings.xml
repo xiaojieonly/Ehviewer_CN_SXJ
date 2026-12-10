@@ -642,6 +642,9 @@
     <string name="settings_download_download_list_pagination">列表分页</string>
     <string name="settings_download_download_list_pagination_summary">在列表长度大于500时分页功能才会生效</string>
     <string name="settings_download_download_origin_image_summary">这很危险！勾选此项会导致下载配额与GP迅速流失</string>
+    <string name="settings_download_save_origin_image_on_long_press">阅读页长按保存原图</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">长按保存单图时获取原图（会消耗配额与 GP）</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">已开启全局「下载原图」，长按保存将直接导出已缓存原图</string>
     <string name="settings_download_download_order_by_asc">正序下载</string>
     <string name="settings_download_download_order_by_asc_summary">下载全部画廊时正序下载</string>
     <string name="settings_download_sync_while_reading">观看时同步下载</string>

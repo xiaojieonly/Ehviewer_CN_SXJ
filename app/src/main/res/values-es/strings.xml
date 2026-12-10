@@ -615,6 +615,9 @@
     <string name="settings_download_download_list_pagination">Lista paginada</string>
     <string name="settings_download_download_list_pagination_summary">La función de paginación solo tendrá efecto cuando la longitud de la lista sea mayor a 500</string>
     <string name="settings_download_download_origin_image_summary">¡Es peligroso! Puede obtener error 509</string>
+    <string name="settings_download_save_origin_image_on_long_press">Guardar original al mantener pulsado</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">Obtener la imagen original al guardar una sola página (consume cuota y GP)</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">La descarga global de originales está activada; se guardará el original en caché</string>
     <string name="settings_download_download_order_by_asc">Orden de descarga ascendente</string>
     <string name="settings_download_download_order_by_asc_summary">Descargar en secuencia al descargar todas las galerías</string>
     <string name="settings_download_sync_while_reading">Descarga sincronizada al leer</string>

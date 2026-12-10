@@ -608,6 +608,9 @@
     <string name="settings_download_image_resolution_auto">Auto</string>
     <string name="settings_download_download_origin_image">Télécharger l\'images originales</string>
     <string name="settings_download_download_origin_image_summary">Vous allez obtenir l\'erreur 509 plus facilement</string>
+    <string name="settings_download_save_origin_image_on_long_press">Enregistrer l\'original par appui long</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">Récupérer l\'image originale lors de l\'enregistrement d\'une page (consomme quota &amp; GP)</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">Le téléchargement global des originaux est activé ; l\'original en cache sera utilisé</string>
     <string name="settings_download_download_list_pagination">Liste paginée</string>
     <string name="settings_download_download_list_pagination_summary">La fonction de pagination ne prendra effet que lorsque la longueur de la liste est supérieure à 500</string>
     <string name="settings_download_download_order_by_asc">Ordre de téléchargement croissant</string>

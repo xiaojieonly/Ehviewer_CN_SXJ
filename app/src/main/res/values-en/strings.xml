@@ -632,6 +632,9 @@
     <string name="settings_download_image_resolution_auto">Auto</string>
     <string name="settings_download_download_origin_image">Download original image</string>
     <string name="settings_download_download_origin_image_summary">It is dangerous! You may get 509 error</string>
+    <string name="settings_download_save_origin_image_on_long_press">Save original on long press</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">Fetch original image on single-page save (consumes quota &amp; GP)</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">Global &quot;Download original image&quot; is enabled; cached original will be saved</string>
     <string name="settings_download_restore_download_items">Restore download items</string>
     <string name="settings_download_restore_download_items_summary">Restore all download items in download location</string>
     <string name="settings_download_restoring">Restoring</string>

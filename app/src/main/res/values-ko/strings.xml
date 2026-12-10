@@ -661,6 +661,9 @@
     <string name="settings_download_download_list_pagination">페이지 목록</string>
     <string name="settings_download_download_list_pagination_summary">페이지 기능은 목록 길이가 500보다 클 때만 작동합니다</string>
     <string name="settings_download_download_origin_image_summary">이 옵션은 위험합니다! 509 오류가 발생할 수 있습니다.</string>
+    <string name="settings_download_save_origin_image_on_long_press">뷰어에서 길게 눌러 원본 저장</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">단일 페이지 저장 시 원본 이미지를 가져옵니다 (할당량 및 GP 소모)</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">전체 &quot;원본 이미지 다운로드&quot;가 켜져 있어 캐시된 원본만 저장됩니다</string>
     <string name="settings_download_download_order_by_asc">오름차순으로 다운로드</string>
     <string name="settings_download_download_order_by_asc_summary">모든 갤러리를 다운로드할 때 순서대로 다운로드</string>
     <string name="settings_download_sync_while_reading">읽기 중 동기화 다운로드</string>

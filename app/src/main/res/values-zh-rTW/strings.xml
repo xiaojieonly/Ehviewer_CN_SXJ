@@ -640,6 +640,9 @@
     <string name="settings_download_image_resolution_auto">自動</string>
     <string name="settings_download_download_origin_image">下載原圖</string>
     <string name="settings_download_download_origin_image_summary">這很危險！勾選這個選項會導致圖片流量配額與GP快速耗用</string>
+    <string name="settings_download_save_origin_image_on_long_press">閱讀頁長按儲存原圖</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary">長按儲存單張圖片時取得原圖（會消耗配額與 GP）</string>
+    <string name="settings_download_save_origin_image_on_long_press_summary_disabled">已開啟全域「下載原圖」，長按儲存將直接匯出已快取原圖</string>
     <string name="settings_download_download_list_pagination">分頁列表</string>
     <string name="settings_download_download_list_pagination_summary">分頁功能僅在列表長度大於 500 時生效</string>
     <string name="settings_download_download_order_by_asc">以升序下載</string>
