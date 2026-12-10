@@ -32,6 +32,7 @@ import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import com.hippo.anotherviewer.web.service.BlockFilterService
 import com.hippo.anotherviewer.web.service.BlockedUploaderCleanupService
 import com.hippo.anotherviewer.web.service.SubscriptionBackfillService
+import com.hippo.anotherviewer.web.service.SubscriptionMetaCacheService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import com.hippo.anotherviewer.web.service.TagDictionaryService
 import com.hippo.anotherviewer.web.service.TagSuggestService
@@ -69,6 +70,7 @@ class SubscriptionController(
     private val blockFilterService: BlockFilterService,
     private val blockedUploaderCleanupService: BlockedUploaderCleanupService,
     private val backfillService: SubscriptionBackfillService,
+    private val metaCacheService: SubscriptionMetaCacheService,
 ) {
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
@@ -263,6 +265,7 @@ class SubscriptionController(
             ruleId = ruleId,
             postedAfter = request?.postedAfter,
             startPage = request?.startPage,
+            cacheOnly = request?.cacheOnly ?: false,
         )
         return ResponseEntity.ok(
             SubscriptionBackfillResultDto(
@@ -284,6 +287,49 @@ class SubscriptionController(
     @GetMapping("/backfill/{ruleId}/cursor")
     fun backfillCursor(@PathVariable ruleId: Long): ResponseEntity<Map<String, Any>> =
         ResponseEntity.ok(mapOf("ruleId" to ruleId, "nextPage" to backfillService.cursorOf(ruleId)))
+
+    /**
+     * 元数据缓存概况：已缓存多少条、其中多少带标签。
+     *
+     * 带标签的比例决定标签谓词有多可靠（列表页只给预览子集）。
+     */
+    @GetMapping("/meta-cache/stats")
+    fun metaCacheStats(): ResponseEntity<Map<String, Long>> =
+        ResponseEntity.ok(metaCacheService.stats())
+
+    /**
+     * 离线批筛：只查本地缓存，不请求 EH。
+     *
+     * 这是「先抓元数据、再筛选」的第二段：可以反复换规则跑，零额外请求。
+     * `autoDownload=false` 时只记账不下载，适合先看规则效果再决定。
+     */
+    @PostMapping("/meta-cache/evaluate/{ruleId}")
+    fun evaluateFromCache(
+        @PathVariable ruleId: Long,
+        @RequestParam(defaultValue = "200") batchSize: Int,
+        @RequestParam(defaultValue = "true") autoDownload: Boolean,
+    ): ResponseEntity<*> {
+        val rule = ruleRepository.findById(ruleId).orElse(null)
+            ?.takeIf { !it.deleted }
+            ?: return errorEnvelope(HttpStatus.NOT_FOUND, "RULE_NOT_FOUND", "rule $ruleId not found")
+        val params = mapper.readValue(rule.params ?: "{}", SubscriptionRuleParams::class.java)
+        val result = metaCacheService.evaluatePending(
+            rule = rule,
+            params = params,
+            batchSize = batchSize.coerceIn(1, 2_000),
+            autoDownload = autoDownload,
+        )
+        return ResponseEntity.ok(
+            mapOf(
+                "examined" to result.examined,
+                "accepted" to result.accepted,
+                "rejected" to result.rejected,
+                "ambiguous" to result.ambiguous,
+                "downloadsStarted" to result.downloadsStarted,
+                "remaining" to result.remaining,
+            ),
+        )
+    }
 
     /** 候选收件箱：triage_decision 行（state 过滤 ACCEPT/REJECT/PENDING/SKIP/all），分页。 */
     @GetMapping("/candidates")

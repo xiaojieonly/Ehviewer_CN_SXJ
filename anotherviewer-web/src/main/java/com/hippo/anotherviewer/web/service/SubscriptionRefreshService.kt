@@ -56,6 +56,8 @@ class SubscriptionRefreshService(
     private val usernameProvider: CurrentUsernameProvider,
     private val ruleEngine: SubscriptionRuleEngine,
     private val blockFilterService: BlockFilterService,
+    /** 元数据缓存：先缓存再筛选（本地评估不额外请求 EH）。 */
+    private val metaCache: SubscriptionMetaCacheService,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionRefreshService::class.java)
@@ -188,16 +190,23 @@ class SubscriptionRefreshService(
             if (items.isEmpty()) break // 无更多结果
             var processedThisPage = 0
             for (info in items) {
+                // 先缓存元数据（本地写入，不请求 EH）：被拒的条目也留下，
+                // 之后换规则重筛时不必再拉一次列表。
+                runCatching { metaCache.cache(info, rule.id) }
                 if (seenGids.contains(info.gid)) continue // 已见 gid 跳过
                 if (processedThisPage >= MAX_CANDIDATES_PER_RULE) break // 单轮上限
                 processedThisPage++
                 newCandidates++
                 val verdict = ruleEngine.evaluate(info, params, blocked)
+                // 是否已「处理完毕」：只有处理完才记入 seen 水位。
+                // 预算耗尽导致没下载的候选**必须留着重试**，否则会被永久丢弃
+                // （日上限 30 部一到，后续命中的作品既不下也不再看）。
+                var handled = true
                 when (verdict.verdict) {
                     SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
                         accepted++
                         val rowId = tryAutoDownload(rule, info)
-                        if (rowId != null) downloadsStarted++
+                        if (rowId != null) downloadsStarted++ else handled = false
                         recordDecision(rule, info, verdict, "ACCEPT", 1.0f, actedOn = rowId)
                     }
                     SubscriptionRuleEngine.RuleVerdict.REJECT -> {
@@ -212,10 +221,12 @@ class SubscriptionRefreshService(
                         ambiguous++
                         val rowId = if (policy == AmbiguousPolicy.SKIP) null else tryAutoDownload(rule, info)
                         if (rowId != null) downloadsStarted++
+                        // SKIP 是用户的明确选择 → 算处理完毕；DOWNLOAD 却没下成 → 留待重试。
+                        else if (policy != AmbiguousPolicy.SKIP) handled = false
                         recordDecision(rule, info, verdict, "PENDING", 0.0f, actedOn = rowId)
                     }
                 }
-                markSeen(rule.id, info.gid)
+                if (handled) markSeen(rule.id, info.gid)
             }
             page++
             if (result.pages <= page) break // 已到末页
@@ -262,8 +273,17 @@ class SubscriptionRefreshService(
         } else {
             existing?.id
         } ?: return null
-        runCatching { downloadService.startDownload(rowId) }.onFailure {
-            logger.warn("自动下载启动失败 gid={}：{}", info.gid, it.message)
+
+        // 职责边界：订阅只负责「发现并入队一次」。
+        // - 新行（added=true）：启动它。
+        // - 已存在的行：只有 state=0（空闲）才启动；排队/下载中的不能被打断，
+        //   state=4（失败）交给下载模块的自动重试，订阅不越权重启
+        //   （否则每轮刷新都会绕过重试上限反复拉起同一个失败行）。
+        val shouldStart = added || existing?.state == 0
+        if (shouldStart) {
+            runCatching { downloadService.startDownload(rowId) }.onFailure {
+                logger.warn("自动下载启动失败 gid={}：{}", info.gid, it.message)
+            }
         }
         budget.recordAutoDownload()
         return rowId

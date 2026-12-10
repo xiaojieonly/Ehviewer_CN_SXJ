@@ -290,6 +290,13 @@ data class BlockedCleanupResultDto(
 data class SubscriptionBackfillRequest(
     val postedAfter: String? = null,
     val startPage: Int? = null,
+    /**
+     * 只缓存元数据、不判定不下载。
+     *
+     * 配合 `POST /subscription/meta-cache/evaluate/{ruleId}` 使用：先把订阅流抓完
+     * （受 EH 频率限制，慢），再离线反复用不同规则筛选（纯本地，零请求）。
+     */
+    val cacheOnly: Boolean = false,
 )
 
 data class SubscriptionBackfillResultDto(
