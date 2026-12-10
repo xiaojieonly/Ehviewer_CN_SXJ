@@ -1023,7 +1023,7 @@
     <string name="download_label_archiver">歸檔器</string>
     <string name="cookie_in_clipboard_incorrect">Cookie 格式不正確</string>
     <string name="settings_download_timeout">下載逾時</string>
-    <string name="download_timeout_unlimited">預設（10 秒）</string>
+    <string name="download_timeout_unlimited">無限制</string>
     <string name="settings_download_timeout_summary">%s（秒），允許下載一張圖片的最大時間。</string>
     <string name="have_new_version">點擊查看新畫廊版本</string>
     <string name="appwidget_text">範例</string>

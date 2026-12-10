@@ -861,7 +861,7 @@
     <string name="download_label_archiver">Archiver</string>
     <string name="cookie_in_clipboard_incorrect">รูปแบบ Cookie ไม่ถูกต้อง</string>
     <string name="settings_download_timeout">หมดเวลาการดาวน์โหลด</string>
-    <string name="download_timeout_unlimited">ค่าเริ่มต้น (10 วินาที)</string>
+    <string name="download_timeout_unlimited">ไม่จำกัด</string>
     <string name="settings_download_timeout_summary">%s(วินาที), เวลาสูงสุดที่อนุญาตให้ดาวน์โหลดรูปภาพหนึ่งรูป</string>
     <string name="have_new_version">คลิกเพื่อดูเวอร์ชั่นแกลเลอรี่ใหม่</string>
     <string name="appwidget_text">ตัวอย่าง</string>

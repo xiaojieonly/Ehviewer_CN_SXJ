@@ -1056,7 +1056,7 @@
     <string name="download_label_archiver">Archiver</string>
     <string name="cookie_in_clipboard_incorrect">Cookie format is incorrect</string>
     <string name="settings_download_timeout">Download timeout</string>
-    <string name="download_timeout_unlimited">Default (10 s)</string>
+    <string name="download_timeout_unlimited">Unlimited</string>
     <string name="settings_download_timeout_summary">Abort the current image after %s s with no new data.</string>
     <string name="settings_download_timeout_summary_default">Abort the current image after the default 10 s with no new data.</string>
     <string name="have_new_version">Click to see new gallery version</string>

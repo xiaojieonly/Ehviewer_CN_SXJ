@@ -864,7 +864,7 @@
     <string name="download_label_archiver">Archiver</string>
     <string name="cookie_in_clipboard_incorrect">Le format du cookie est incorrect</string>
     <string name="settings_download_timeout">Délai d\'expiration du téléchargement</string>
-    <string name="download_timeout_unlimited">Par défaut (10 s)</string>
+    <string name="download_timeout_unlimited">Illimité</string>
     <string name="settings_download_timeout_summary">%s (S), Temps maximum autorisé pour télécharger une image.</string>
     <string name="have_new_version">Cliquez pour voir la nouvelle version de la galerie</string>
     <string name="archiver_downloading">Téléchargement d\'archive %s</string>
