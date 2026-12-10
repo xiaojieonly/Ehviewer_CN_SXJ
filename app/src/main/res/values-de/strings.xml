@@ -419,6 +419,11 @@
     <string name="page_menu_save">Speichern</string>
     <string name="page_menu_save_to">Speichern unter …</string>
     <string name="page_menu_add_bookmark">Zu Lesezeichen hinzufügen</string>
+    <string name="error_origin_not_logged_in">Bitte melde dich an, bevor du Originalbilder speicherst</string>
+    <string name="origin_save_cancelled">Abgebrochen</string>
+    <string name="error_origin_gp_insufficient">Nicht genügend GP</string>
+    <string name="error_origin_hijacked">Link steht im Verdacht, umgeleitet worden zu sein</string>
+    <string name="error_origin_unknown_rejection">Originalbild konnte nicht abgerufen werden (Anfrage abgelehnt)</string>
     <string name="gallery_menu_title">Menü</string>
     <string name="share_image">Das Bild teilen</string>
     <string name="image_saved">Das Bild wurde zu %s gespeichert</string>

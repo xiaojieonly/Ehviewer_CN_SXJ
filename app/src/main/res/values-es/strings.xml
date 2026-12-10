@@ -466,6 +466,11 @@
     <string name="page_menu_save">Guardar</string>
     <string name="page_menu_save_to">Guardar en…</string>
     <string name="page_menu_add_bookmark">Añadir a marcadores</string>
+    <string name="error_origin_not_logged_in">Inicia sesión antes de guardar imágenes originales</string>
+    <string name="origin_save_cancelled">Cancelado</string>
+    <string name="error_origin_gp_insufficient">GP insuficientes</string>
+    <string name="error_origin_hijacked">El enlace podría estar secuestrado</string>
+    <string name="error_origin_unknown_rejection">No se pudo obtener la imagen original (solicitud rechazada)</string>
     <string name="gallery_menu_title">Menú</string>
     <string name="share_image">Compartir imagen</string>
     <string name="image_saved">Imagen guardada en  %s</string>

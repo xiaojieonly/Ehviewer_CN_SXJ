@@ -82,6 +82,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Queue;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
@@ -98,7 +99,6 @@ import okhttp3.Call;
 import okhttp3.Connection;
 import okhttp3.Interceptor;
 import okhttp3.MediaType;
-import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -132,6 +132,8 @@ public final class SpiderQueen implements Runnable {
     private static final int SAME_URL_RETRY_LIMIT = 2;
     private static final SparseJLArray<SpiderQueen> sQueenMap = new SparseJLArray<>();
     @NonNull
+    private final EhApplication mApplication;
+    @NonNull
     private final OkHttpClient mHttpClient;
     @NonNull
     private final OkHttpClient mHttpImageClient;
@@ -142,6 +144,7 @@ public final class SpiderQueen implements Runnable {
     @NonNull
     private final SpiderDen mSpiderDen;
     private final Object mQueenLock = new Object();
+    private final Object mSpiderInfoFetchLock = new Object();
     private final Thread[] mDecodeThreadArray = new Thread[DECODE_THREAD_NUM];
     private final int[] mDecodeIndexArray = new int[DECODE_THREAD_NUM];
     private final Queue<Integer> mDecodeRequestQueue = new LinkedList<>();
@@ -163,6 +166,10 @@ public final class SpiderQueen implements Runnable {
     private final ConcurrentHashMap<Integer, String> mPageErrorMap = new ConcurrentHashMap<>();
     // Store page download percent
     private final ConcurrentHashMap<Integer, Float> mPagePercentMap = new ConcurrentHashMap<>();
+    // Store parsed origin url / skipHathKey per page to avoid duplicate page requests
+    private final ConcurrentHashMap<Integer, PageOriginMeta> mPageOriginMetaMap = new ConcurrentHashMap<>();
+    // Track pages whose normal reading/download cache was actually downloaded as original image
+    private final Set<Integer> mOriginDownloadedPages = ConcurrentHashMap.newKeySet();
     private final List<OnSpiderListener> mSpiderListeners = new ArrayList<>();
     private final int mWorkerMaxCount;
     private final int mPreloadNumber;
@@ -185,6 +192,7 @@ public final class SpiderQueen implements Runnable {
     private long receiveBytesBefore;
 
     private SpiderQueen(EhApplication application, @NonNull GalleryInfo galleryInfo) {
+        mApplication = application;
         mHttpClient = EhApplication.getOkHttpClient(application);
         mHttpImageClient = EhApplication.getImageOkHttpClient(application);
         mSpiderInfoCache = EhApplication.getSpiderInfoCache(application);
@@ -757,6 +765,446 @@ public final class SpiderQueen implements Runnable {
         }
     }
 
+    public void onPageCacheRemoved(int index) {
+        mOriginDownloadedPages.remove(index);
+        mPageOriginMetaMap.remove(index);
+    }
+
+    public boolean hasCachedOriginImage(int index) {
+        return mSpiderDen.containOriginInCache(index)
+                || (mOriginDownloadedPages.contains(index)
+                && getPageState(index) == STATE_FINISHED
+                && mSpiderDen.contain(index));
+    }
+
+    /**
+     * 按需保存原图并支持进度与取消（必须在后台线程调用）。
+     * 优先复用专用原图缓存或以原图模式下载完成的普通缓存，避免重复请求 fullimg.php 扣费 GP。
+     */
+    @NonNull
+    public GalleryProvider2.OriginSaveResult saveOrigin(
+            int index,
+            @NonNull UniFile dir,
+            @NonNull String filename,
+            @Nullable OriginImageHelper.ProgressListener progressListener,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        boolean hasOriginCache = mSpiderDen.containOriginInCache(index);
+        boolean hasStandardOriginalDownloaded = mOriginDownloadedPages.contains(index)
+                && getPageState(index) == STATE_FINISHED;
+        OriginImageHelper.OriginSaveAction action = OriginImageHelper.decideOriginSaveAction(
+                true,
+                Settings.getDownloadOriginImage(),
+                Settings.getSaveOriginImageOnLongPress(),
+                hasOriginCache,
+                hasStandardOriginalDownloaded,
+                mSpiderDen.contain(index)
+        );
+
+        if (action == OriginImageHelper.OriginSaveAction.USE_STANDARD_SAVE) {
+            UniFile file = save(index, dir, filename);
+            return file != null
+                    ? GalleryProvider2.OriginSaveResult.success(file)
+                    : GalleryProvider2.OriginSaveResult.failure(
+                            OriginImageHelper.OriginErrorCode.WRITE_FAILED,
+                            GetText.getString(R.string.error_cant_save_image));
+        }
+        if (action == OriginImageHelper.OriginSaveAction.USE_ORIGIN_CACHE) {
+            InputStreamPipe pipe = mSpiderDen.openOriginCacheInputStreamPipe(index);
+            if (pipe != null) {
+                return exportOriginPipeToDir(pipe, dir, filename);
+            }
+        }
+        if (action == OriginImageHelper.OriginSaveAction.USE_STANDARD_CACHE_AS_ORIGIN) {
+            InputStreamPipe pipe = mSpiderDen.openInputStreamPipe(index);
+            if (pipe != null) {
+                return exportOriginPipeToDir(pipe, dir, filename);
+            }
+        }
+
+        if (isSaveOriginCancelled(cancelHandle)) {
+            return originCancelledResult();
+        }
+        if (!EhApplication.getEhCookieStore(mApplication).hasSignedIn()) {
+            return GalleryProvider2.OriginSaveResult.failure(
+                    OriginImageHelper.OriginErrorCode.NOT_LOGGED_IN,
+                    GetText.getString(R.string.error_origin_not_logged_in));
+        }
+
+        String pToken = getOrFetchPToken(index);
+        if (isSaveOriginCancelled(cancelHandle)) {
+            return originCancelledResult();
+        }
+        if (pToken == null) {
+            return GalleryProvider2.OriginSaveResult.failure(
+                    OriginImageHelper.OriginErrorCode.READ_FAILED,
+                    GetText.getString(R.string.error_get_ptoken_error));
+        }
+
+        String referer = EhUrl.getPageUrl(mGalleryInfo.gid, index, pToken);
+        PageOriginMeta meta = mPageOriginMetaMap.get(index);
+        String fallbackImageUrl = null;
+        if (meta == null) {
+            PageMetaFetchResult metaResult = fetchPageOriginMeta(index, pToken, cancelHandle);
+            if (metaResult.error != null) {
+                return GalleryProvider2.OriginSaveResult.failure(metaResult.errorCode, metaResult.error);
+            }
+            meta = metaResult.meta;
+            fallbackImageUrl = metaResult.fallbackImageUrl;
+        }
+
+        if (isSaveOriginCancelled(cancelHandle)) {
+            return originCancelledResult();
+        }
+
+        boolean resolveRedirect = meta != null && !TextUtils.isEmpty(meta.originImageUrl);
+        String fetchUrl;
+        if (resolveRedirect) {
+            fetchUrl = meta.originImageUrl;
+        } else {
+            // 页面无 Download original 链接，当前图即原图：仅当普通缓存已完成时才直接复用，防止导出半成品
+            if (getPageState(index) == STATE_FINISHED) {
+                InputStreamPipe stdPipe = mSpiderDen.openInputStreamPipe(index);
+                if (stdPipe != null) {
+                    return exportOriginPipeToDir(stdPipe, dir, filename);
+                }
+            }
+            if (TextUtils.isEmpty(fallbackImageUrl)) {
+                PageMetaFetchResult metaResult = fetchPageOriginMeta(index, pToken, cancelHandle);
+                if (metaResult.error != null) {
+                    return GalleryProvider2.OriginSaveResult.failure(metaResult.errorCode, metaResult.error);
+                }
+                fallbackImageUrl = metaResult.fallbackImageUrl;
+            }
+            if (TextUtils.isEmpty(fallbackImageUrl)) {
+                return GalleryProvider2.OriginSaveResult.failure(
+                        OriginImageHelper.OriginErrorCode.READ_FAILED,
+                        GetText.getString(R.string.error_reading_failed));
+            }
+            fetchUrl = fallbackImageUrl;
+        }
+
+        OriginImageHelper.OriginFetchResult fetchResult = fetchOriginToDen(
+                index,
+                fetchUrl,
+                meta != null ? meta.skipHathKey : null,
+                referer,
+                resolveRedirect,
+                pToken,
+                progressListener,
+                cancelHandle);
+        if (!fetchResult.success) {
+            if (fetchResult.errorCode != OriginImageHelper.OriginErrorCode.CANCELLED
+                    && !fetchResult.errorCode.shouldAbortRemainingQueue()) {
+                mPageOriginMetaMap.remove(index);
+            }
+            return GalleryProvider2.OriginSaveResult.failure(
+                    fetchResult.errorCode,
+                    resolveOriginErrorMessage(fetchResult.errorCode, fetchResult.detail));
+        }
+
+        if (isSaveOriginCancelled(cancelHandle)) {
+            mSpiderDen.removeOriginFromCache(index);
+            return originCancelledResult();
+        }
+
+        InputStreamPipe originPipe = mSpiderDen.openOriginCacheInputStreamPipe(index);
+        if (originPipe == null) {
+            return GalleryProvider2.OriginSaveResult.failure(
+                    OriginImageHelper.OriginErrorCode.READ_FAILED,
+                    GetText.getString(R.string.error_reading_failed));
+        }
+        return exportOriginPipeToDir(originPipe, dir, filename);
+    }
+
+    @NonNull
+    private static GalleryProvider2.OriginSaveResult exportOriginPipeToDir(
+            @NonNull InputStreamPipe pipe,
+            @NonNull UniFile dir,
+            @NonNull String filename) {
+        UniFile file = OriginImageHelper.writePipeToDir(pipe, dir, filename);
+        return file != null
+                ? GalleryProvider2.OriginSaveResult.success(file)
+                : GalleryProvider2.OriginSaveResult.failure(
+                        OriginImageHelper.OriginErrorCode.WRITE_FAILED,
+                        GetText.getString(R.string.error_write_failed));
+    }
+
+    @NonNull
+    private static GalleryProvider2.OriginSaveResult originCancelledResult() {
+        return GalleryProvider2.OriginSaveResult.failure(
+                OriginImageHelper.OriginErrorCode.CANCELLED,
+                GetText.getString(R.string.origin_save_cancelled));
+    }
+
+    private static boolean isSaveOriginCancelled(@Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        return Thread.currentThread().isInterrupted()
+                || (cancelHandle != null && cancelHandle.isCancelled());
+    }
+
+    @Nullable
+    private SpiderInfo ensureSpiderInfo() {
+        SpiderInfo spiderInfo = mSpiderInfo.get();
+        if (spiderInfo != null) {
+            return spiderInfo;
+        }
+        synchronized (mSpiderInfoFetchLock) {
+            spiderInfo = mSpiderInfo.get();
+            if (spiderInfo != null) {
+                return spiderInfo;
+            }
+            spiderInfo = readSpiderInfoFromLocal();
+            if (spiderInfo != null) {
+                mSpiderInfo.compareAndSet(null, spiderInfo);
+                return spiderInfo;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return null;
+            }
+            spiderInfo = readSpiderInfoFromInternet();
+            if (spiderInfo != null) {
+                mSpiderInfo.compareAndSet(null, spiderInfo);
+                writeSpiderInfoToLocal(spiderInfo);
+            }
+            return spiderInfo;
+        }
+    }
+
+    @Nullable
+    private String getOrFetchPToken(int index) {
+        SpiderInfo spiderInfo = ensureSpiderInfo();
+        if (spiderInfo == null) {
+            return null;
+        }
+        String pToken;
+        synchronized (mPTokenLock) {
+            pToken = spiderInfo.pTokenMap.get(index);
+            if (SpiderInfo.TOKEN_FAILED.equals(pToken)) {
+                spiderInfo.pTokenMap.remove(index);
+                pToken = null;
+            }
+        }
+        if (pToken == null) {
+            pToken = getPTokenFromInternet(index);
+            if (pToken == null) {
+                pToken = getPTokenFromInternet(index);
+            }
+        }
+        if (pToken == null || SpiderInfo.TOKEN_FAILED.equals(pToken)) {
+            return null;
+        }
+        return pToken;
+    }
+
+    @NonNull
+    private PageMetaFetchResult fetchPageOriginMeta(
+            int index,
+            @NonNull String pToken,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        if (isSaveOriginCancelled(cancelHandle)) {
+            return new PageMetaFetchResult(null, null,
+                    OriginImageHelper.OriginErrorCode.CANCELLED,
+                    GetText.getString(R.string.origin_save_cancelled));
+        }
+        String previousPToken = null;
+        if (index > 0) {
+            SpiderInfo spiderInfo = mSpiderInfo.get();
+            if (spiderInfo != null) {
+                synchronized (mPTokenLock) {
+                    previousPToken = spiderInfo.pTokenMap.get(index - 1);
+                }
+            }
+        }
+
+        String localShowKey;
+        synchronized (showKeyLock) {
+            localShowKey = showKey.get();
+        }
+        if (localShowKey != null && (index == 0 || previousPToken != null)) {
+            try {
+                GalleryPageApiParser.Result result = fetchPageResultFromApi(
+                        mGalleryInfo.gid, index, pToken, localShowKey, previousPToken, cancelHandle);
+                String imageUrl = result.imageUrl != null ? result.imageUrl : result.otherImageUrl;
+                PageOriginMeta meta = new PageOriginMeta(result.originImageUrl, result.skipHathKey);
+                mPageOriginMetaMap.put(index, meta);
+                return new PageMetaFetchResult(meta, imageUrl, OriginImageHelper.OriginErrorCode.NONE, null);
+            } catch (Image509Exception e) {
+                return new PageMetaFetchResult(null, null,
+                        OriginImageHelper.OriginErrorCode.QUOTA_509,
+                        GetText.getString(R.string.error_509));
+            } catch (ParseException e) {
+                ExceptionUtils.throwIfFatal(e);
+                if ("Key mismatch".equals(e.getMessage())) {
+                    showKey.compareAndSet(localShowKey, null);
+                } else {
+                    return new PageMetaFetchResult(null, null,
+                            OriginImageHelper.OriginErrorCode.READ_FAILED,
+                            ExceptionUtils.getReadableString(e));
+                }
+            } catch (Throwable e) {
+                ExceptionUtils.throwIfFatal(e);
+                if (isSaveOriginCancelled(cancelHandle)) {
+                    return new PageMetaFetchResult(null, null,
+                            OriginImageHelper.OriginErrorCode.CANCELLED,
+                            GetText.getString(R.string.origin_save_cancelled));
+                }
+                return new PageMetaFetchResult(null, null,
+                        OriginImageHelper.OriginErrorCode.READ_FAILED,
+                        ExceptionUtils.getReadableString(e));
+            }
+        }
+
+        String pageUrl = EhUrl.getPageUrl(mGalleryInfo.gid, index, pToken);
+        try {
+            GalleryPageParser.Result result = fetchPageResultFromHtml(index, pageUrl, cancelHandle);
+            if (!TextUtils.isEmpty(result.showKey)) {
+                showKey.lazySet(result.showKey);
+            }
+            PageOriginMeta meta = new PageOriginMeta(result.originImageUrl, result.skipHathKey);
+            mPageOriginMetaMap.put(index, meta);
+            return new PageMetaFetchResult(meta, result.imageUrl, OriginImageHelper.OriginErrorCode.NONE, null);
+        } catch (Image509Exception e) {
+            return new PageMetaFetchResult(null, null,
+                    OriginImageHelper.OriginErrorCode.QUOTA_509,
+                    GetText.getString(R.string.error_509));
+        } catch (Throwable e) {
+            ExceptionUtils.throwIfFatal(e);
+            if (isSaveOriginCancelled(cancelHandle)) {
+                return new PageMetaFetchResult(null, null,
+                        OriginImageHelper.OriginErrorCode.CANCELLED,
+                        GetText.getString(R.string.origin_save_cancelled));
+            }
+            return new PageMetaFetchResult(null, null,
+                    OriginImageHelper.OriginErrorCode.READ_FAILED,
+                    ExceptionUtils.getReadableString(e));
+        }
+    }
+
+    @NonNull
+    private OriginImageHelper.OriginFetchResult fetchOriginToDen(
+            int index,
+            @NonNull String url,
+            @Nullable String skipHathKey,
+            @NonNull String referer,
+            boolean resolveRedirect,
+            @NonNull String pToken,
+            @Nullable OriginImageHelper.ProgressListener progressListener,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        OriginImageHelper.SourceReloader reloader = !resolveRedirect ? null : currentSkipKey -> {
+            if (isSaveOriginCancelled(cancelHandle)) {
+                return new OriginImageHelper.OriginPageSource(
+                        null, null,
+                        OriginImageHelper.OriginErrorCode.CANCELLED,
+                        GetText.getString(R.string.origin_save_cancelled));
+            }
+            String reloadUrl = getPageUrl(mGalleryInfo.gid, index, pToken, null, true, currentSkipKey);
+            try {
+                GalleryPageParser.Result result = fetchPageResultFromHtml(index, reloadUrl, cancelHandle);
+                if (!TextUtils.isEmpty(result.showKey)) {
+                    showKey.lazySet(result.showKey);
+                }
+                mPageOriginMetaMap.put(index, new PageOriginMeta(result.originImageUrl, result.skipHathKey));
+                return new OriginImageHelper.OriginPageSource(result.originImageUrl, result.skipHathKey);
+            } catch (Image509Exception e) {
+                return new OriginImageHelper.OriginPageSource(
+                        null, null,
+                        OriginImageHelper.OriginErrorCode.QUOTA_509,
+                        GetText.getString(R.string.error_509));
+            } catch (Throwable e) {
+                ExceptionUtils.throwIfFatal(e);
+                if (isSaveOriginCancelled(cancelHandle)) {
+                    return new OriginImageHelper.OriginPageSource(
+                            null, null,
+                            OriginImageHelper.OriginErrorCode.CANCELLED,
+                            GetText.getString(R.string.origin_save_cancelled));
+                }
+                return new OriginImageHelper.OriginPageSource(
+                        null, null,
+                        OriginImageHelper.OriginErrorCode.READ_FAILED,
+                        ExceptionUtils.getReadableString(e));
+            }
+        };
+
+        OkHttpClient redirectClient = mHttpImageClient.newBuilder()
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build();
+        return OriginImageHelper.fetchOriginImage(
+                url,
+                skipHathKey,
+                referer,
+                resolveRedirect,
+                redirectClient,
+                newImageDownloadClient(),
+                mSpiderDen,
+                index,
+                reloader,
+                progressListener,
+                cancelHandle
+        );
+    }
+
+    @NonNull
+    private static String resolveOriginErrorMessage(
+            @NonNull OriginImageHelper.OriginErrorCode code,
+            @Nullable String detail) {
+        switch (code) {
+            case CANCELLED:
+                return GetText.getString(R.string.origin_save_cancelled);
+            case NOT_LOGGED_IN:
+                return GetText.getString(R.string.error_origin_not_logged_in);
+            case GP_INSUFFICIENT:
+                return GetText.getString(R.string.error_origin_gp_insufficient);
+            case QUOTA_509:
+                return GetText.getString(R.string.error_509);
+            case HIJACKED:
+                return GetText.getString(R.string.error_origin_hijacked);
+            case NETWORK_TIMEOUT:
+                return GetText.getString(R.string.error_socket);
+            case WRITE_FAILED:
+                return GetText.getString(R.string.error_write_failed);
+            case READ_FAILED:
+                return GetText.getString(R.string.error_reading_failed);
+            case HTTP_ERROR:
+                return detail != null ? detail : GetText.getString(R.string.error_reading_failed);
+            case UNKNOWN:
+            default:
+                return detail != null ? detail : GetText.getString(R.string.error_origin_unknown_rejection);
+        }
+    }
+
+    private static final class PageOriginMeta {
+        @Nullable
+        final String originImageUrl;
+        @Nullable
+        final String skipHathKey;
+
+        PageOriginMeta(@Nullable String originImageUrl, @Nullable String skipHathKey) {
+            this.originImageUrl = originImageUrl;
+            this.skipHathKey = skipHathKey;
+        }
+    }
+
+    private static final class PageMetaFetchResult {
+        @Nullable
+        final PageOriginMeta meta;
+        @Nullable
+        final String fallbackImageUrl;
+        @NonNull
+        final OriginImageHelper.OriginErrorCode errorCode;
+        @Nullable
+        final String error;
+
+        PageMetaFetchResult(
+                @Nullable PageOriginMeta meta,
+                @Nullable String fallbackImageUrl,
+                @NonNull OriginImageHelper.OriginErrorCode errorCode,
+                @Nullable String error) {
+            this.meta = meta;
+            this.fallbackImageUrl = fallbackImageUrl;
+            this.errorCode = errorCode;
+            this.error = error;
+        }
+    }
+
     @Nullable
     public String getExtension(int index) {
         int state = getPageState(index);
@@ -1040,30 +1488,11 @@ public final class SpiderQueen implements Runnable {
     }
 
     private void runInternal() {
-        // Read spider info
-        SpiderInfo spiderInfo = readSpiderInfoFromLocal();
-
-        // Check interrupted
-        if (Thread.currentThread().isInterrupted()) {
-            return;
-        }
-
-        // Spider info from internet
-        if (spiderInfo == null) {
-            spiderInfo = readSpiderInfoFromInternet();
-        }
-
+        SpiderInfo spiderInfo = ensureSpiderInfo();
         // Error! Can't get spiderInfo
-        if (spiderInfo == null) {
+        if (spiderInfo == null || Thread.currentThread().isInterrupted()) {
             return;
         }
-        mSpiderInfo.lazySet(spiderInfo);
-
-        // Check interrupted
-        if (Thread.currentThread().isInterrupted()) {
-            return;
-        }
-
         // Write spider info to file
         writeSpiderInfoToLocal(spiderInfo);
 
@@ -1315,27 +1744,6 @@ public final class SpiderQueen implements Runnable {
         }
 
         /**
-         * 拼图片页地址。只有换源时才附加 nl，刷新 showkey 不带这个参数。
-         */
-        private String getPageUrl(long gid, int index, String pToken,
-                                  String oldPageUrl, boolean reloadSource, String skipHathKey) {
-            String pageUrl;
-            if (oldPageUrl != null) {
-                pageUrl = oldPageUrl;
-            } else {
-                pageUrl = EhUrl.getPageUrl(gid, index, pToken);
-            }
-            if (reloadSource && skipHathKey != null) {
-                if (pageUrl.contains("?")) {
-                    pageUrl += "&nl=" + skipHathKey;
-                } else {
-                    pageUrl += "?nl=" + skipHathKey;
-                }
-            }
-            return pageUrl;
-        }
-
-        /**
          * 图片字节下载失败后的下一步。先重下同一地址，换源每页只允许一次。
          * 已经换过源后再失败则结束本页，避免反复打开图片页。
          *
@@ -1378,103 +1786,15 @@ public final class SpiderQueen implements Runnable {
             return ImageByteNext.FAIL;
         }
 
-        /**
-         * 判断图片响应是否被劫持。跳转链的第一个地址必须是请求的图片地址，
-         * 最终主机也必须是已知图床或 IP。普通重定向不算劫持。
-         */
-        private boolean isImageResponseHijacked(String targetImageUrl, Response response) {
-            Response first = response;
-            while (first.priorResponse() != null) {
-                first = first.priorResponse();
-            }
-            HttpUrl expected = HttpUrl.parse(targetImageUrl);
-            HttpUrl original = first.request().url();
-            if (expected == null || !original.equals(expected)) {
-                return true;
-            }
-            return !isAllowedImageHost(response.request().url().host());
-        }
-
-        /**
-         * 已知图片主机：H@H、E 站图床及其子域，以及直接用 IP 出图的源站。
-         */
-        private boolean isAllowedImageHost(String host) {
-            if (TextUtils.isEmpty(host)) {
-                return false;
-            }
-            String normalized = host.toLowerCase(Locale.US);
-            if (normalized.indexOf(':') >= 0) {
-                return true;
-            }
-            if (normalized.matches("\\d{1,3}(?:\\.\\d{1,3}){3}")) {
-                return true;
-            }
-            return normalized.equals("hath.network") || normalized.endsWith(".hath.network")
-                    || normalized.equals("ehgt.org") || normalized.endsWith(".ehgt.org")
-                    || normalized.equals("e-hentai.org") || normalized.endsWith(".e-hentai.org")
-                    || normalized.equals("exhentai.org") || normalized.endsWith(".exhentai.org");
-        }
-
-        /**
-         * 在发图片页或 showpage 之前占住下一个时间片。等待被提前唤醒时继续等到预定时间。
-         */
-        private void waitBeforePageRequest() {
-            if (mDownloadDelay <= 0) {
-                return;
-            }
-            synchronized (mPageRequestPaceLock) {
-                long now = System.currentTimeMillis();
-                long scheduled = Math.max(now, mLastPageRequestTime + mDownloadDelay);
-                mLastPageRequestTime = scheduled;
-                while (true) {
-                    now = System.currentTimeMillis();
-                    long wait = scheduled - now;
-                    if (wait <= 0) {
-                        break;
-                    }
-                    try {
-                        mPageRequestPaceLock.wait(wait);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-            }
-        }
-
-        private GalleryPageParser.Result fetchPageResultFromHtml(int index, String pageUrl) throws Throwable {
-            waitBeforePageRequest();
-            GalleryPageParser.Result result = EhEngine.getGalleryPage(null, mHttpClient, pageUrl, mGalleryInfo.gid, mGalleryInfo.token);
-            if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
-                // Get 509
-                // Notify listeners
-                notifyGet509(index);
-                throw new Image509Exception();
-            }
-
-            return result;
-        }
-
-        private GalleryPageApiParser.Result fetchPageResultFromApi(long gid, int index, String pToken, String showKey, String previousPToken) throws Throwable {
-            waitBeforePageRequest();
-            GalleryPageApiParser.Result result = EhEngine.getGalleryPageApi(null, mHttpClient, gid, index, pToken, showKey, previousPToken);
-            if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
-                // Get 509
-                // Notify listeners
-                notifyGet509(index);
-                throw new Image509Exception();
-            }
-
-            return result;
-        }
-
         // false for stop
         private boolean downloadImage(long gid, int index, String pToken, String previousPToken, boolean force) {
+            mOriginDownloadedPages.remove(index);
             List<String> skipHathKeys = new ArrayList<>(5);
             String originImageUrl = null;
             String error = null;
             boolean interrupt = false;
             boolean leakSkipHathKey = false;
+            boolean downloadedOrigin = false;
             String targetImageUrl = null;
             String referer = EhUrl.getPageUrl(gid, index, pToken);
             PageFetch fetch = new PageFetch();
@@ -1500,6 +1820,7 @@ public final class SpiderQueen implements Runnable {
                             fetch.skipHathKey = result.skipHathKey;
                             originImageUrl = result.originImageUrl;
                             localShowKey = result.showKey;
+                            mPageOriginMetaMap.put(index, new PageOriginMeta(originImageUrl, fetch.skipHathKey));
 
                             if (!TextUtils.isEmpty(fetch.skipHathKey)) {
                                 if (skipHathKeys.contains(fetch.skipHathKey)) {
@@ -1546,6 +1867,7 @@ public final class SpiderQueen implements Runnable {
                         }
                         fetch.skipHathKey = result.skipHathKey;
                         originImageUrl = result.originImageUrl;
+                        mPageOriginMetaMap.put(index, new PageOriginMeta(originImageUrl, fetch.skipHathKey));
                     } catch (Image509Exception e) {
                         error = GetText.getString(R.string.error_509);
                         break;
@@ -1573,18 +1895,8 @@ public final class SpiderQueen implements Runnable {
                 }
 
                 if (Settings.getDownloadOriginImage() && !TextUtils.isEmpty(originImageUrl)) {
-                    targetImageUrl = originImageUrl;
-//                    String refNew;
-//                    if (targetImageUrl.contains("?")) {
-//                        refNew = referer + "&nl=" + skipHathKey;
-//                    } else {
-//                        refNew = referer + "?nl=" + skipHathKey;
-//                    }
-                    if (targetImageUrl.contains("?")) {
-                        targetImageUrl = targetImageUrl + "&nl=" + fetch.skipHathKey;
-                    } else {
-                        targetImageUrl = targetImageUrl + "?nl=" + fetch.skipHathKey;
-                    }
+                    downloadedOrigin = true;
+                    targetImageUrl = OriginImageHelper.buildOriginRequestUrl(originImageUrl, fetch.skipHathKey);
 
                     Call call = mHttpImageClient.newBuilder()
                             .callTimeout(30, TimeUnit.SECONDS).build()
@@ -1600,6 +1912,7 @@ public final class SpiderQueen implements Runnable {
                         break;
                     }
                 } else {
+                    downloadedOrigin = false;
                     targetImageUrl = imageUrl;
                 }
 
@@ -1631,7 +1944,7 @@ public final class SpiderQueen implements Runnable {
                     ResponseBody responseBody = response.body();
 
                     // 重定向到已知图床不算劫持，命中后直接失败，不再打开图片页
-                    if (isImageResponseHijacked(targetImageUrl, response)) {
+                    if (OriginImageHelper.isImageResponseHijacked(targetImageUrl, response)) {
                         error = "链接疑似被劫持\nThe link is suspected to be hijacked";
                         response.close();
                         break;
@@ -1795,6 +2108,11 @@ public final class SpiderQueen implements Runnable {
                     }
 
                     // Download finished
+                    if (downloadedOrigin) {
+                        mOriginDownloadedPages.add(index);
+                    } else {
+                        mOriginDownloadedPages.remove(index);
+                    }
                     updatePageState(index, STATE_FINISHED);
                     return true;
                 } catch (IOException | NoSuchElementException e) {
@@ -1813,6 +2131,7 @@ public final class SpiderQueen implements Runnable {
             }
 
             // Remove download failed image
+            mOriginDownloadedPages.remove(index);
             mSpiderDen.remove(index);
 
             updatePageState(index, STATE_FAILED, error);
@@ -2131,6 +2450,109 @@ public final class SpiderQueen implements Runnable {
         return mHttpClient.newBuilder()
                 .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
                 .addNetworkInterceptor(chain -> applyHttp1ReadTimeout(chain, readTimeoutSeconds))
+                .build();
+    }
+
+    /**
+     * 拼图片页地址。只有换源时才附加 nl，刷新 showkey 不带这个参数。
+     */
+    private static String getPageUrl(long gid, int index, String pToken,
+                                     @Nullable String oldPageUrl, boolean reloadSource, @Nullable String skipHathKey) {
+        String pageUrl = oldPageUrl != null ? oldPageUrl : EhUrl.getPageUrl(gid, index, pToken);
+        if (reloadSource && skipHathKey != null && !skipHathKey.isEmpty()) {
+            pageUrl += (pageUrl.contains("?") ? "&nl=" : "?nl=") + skipHathKey;
+        }
+        return pageUrl;
+    }
+
+    /**
+     * 在发图片页或 showpage 之前占住下一个时间片。等待被提前唤醒时继续等到预定时间。
+     */
+    private void waitBeforePageRequest() {
+        if (mDownloadDelay <= 0) {
+            return;
+        }
+        synchronized (mPageRequestPaceLock) {
+            long now = System.currentTimeMillis();
+            long scheduled = Math.max(now, mLastPageRequestTime + mDownloadDelay);
+            mLastPageRequestTime = scheduled;
+            while (true) {
+                now = System.currentTimeMillis();
+                long wait = scheduled - now;
+                if (wait <= 0) {
+                    break;
+                }
+                try {
+                    mPageRequestPaceLock.wait(wait);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+    }
+
+    private GalleryPageParser.Result fetchPageResultFromHtml(int index, String pageUrl) throws Throwable {
+        return fetchPageResultFromHtml(index, pageUrl, null);
+    }
+
+    private GalleryPageParser.Result fetchPageResultFromHtml(
+            int index,
+            String pageUrl,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) throws Throwable {
+        waitBeforePageRequest();
+        GalleryPageParser.Result result = EhEngine.getGalleryPage(null,
+                withCancelHandle(mHttpClient, cancelHandle),
+                pageUrl, mGalleryInfo.gid, mGalleryInfo.token);
+        if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
+            notifyGet509(index);
+            throw new Image509Exception();
+        }
+        return result;
+    }
+
+    private GalleryPageApiParser.Result fetchPageResultFromApi(long gid, int index, String pToken, String showKey, String previousPToken) throws Throwable {
+        return fetchPageResultFromApi(gid, index, pToken, showKey, previousPToken, null);
+    }
+
+    private GalleryPageApiParser.Result fetchPageResultFromApi(
+            long gid,
+            int index,
+            String pToken,
+            String showKey,
+            String previousPToken,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) throws Throwable {
+        waitBeforePageRequest();
+        GalleryPageApiParser.Result result = EhEngine.getGalleryPageApi(null,
+                withCancelHandle(mHttpClient, cancelHandle),
+                gid, index, pToken, showKey, previousPToken);
+        if (StringUtils.endsWith(result.imageUrl, URL_509_SUFFIX_ARRAY)) {
+            notifyGet509(index);
+            throw new Image509Exception();
+        }
+        return result;
+    }
+
+    @NonNull
+    private static OkHttpClient withCancelHandle(
+            @NonNull OkHttpClient base,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        if (cancelHandle == null) {
+            return base;
+        }
+        return base.newBuilder()
+                .addInterceptor(chain -> {
+                    if (cancelHandle.isCancelled()) {
+                        chain.call().cancel();
+                        throw new IOException("Cancelled");
+                    }
+                    cancelHandle.register(chain.call());
+                    try {
+                        return chain.proceed(chain.request());
+                    } finally {
+                        cancelHandle.clear(chain.call());
+                    }
+                })
                 .build();
     }
 

@@ -905,7 +905,7 @@ public class Settings {
         putString(KEY_IMAGE_RESOLUTION, value);
     }
 
-    private static final String KEY_DOWNLOAD_ORIGIN_IMAGE = "download_origin_image";
+    public static final String KEY_DOWNLOAD_ORIGIN_IMAGE = "download_origin_image";
     private static final boolean DEFAULT_DOWNLOAD_ORIGIN_IMAGE = false;
 
     public static boolean getDownloadOriginImage() {
@@ -914,6 +914,17 @@ public class Settings {
 
     public static void putDownloadOriginImage(boolean value) {
         putBoolean(KEY_DOWNLOAD_ORIGIN_IMAGE, value);
+    }
+
+    public static final String KEY_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS = "save_origin_image_on_long_press";
+    private static final boolean DEFAULT_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS = false;
+
+    public static boolean getSaveOriginImageOnLongPress() {
+        return getBoolean(KEY_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS, DEFAULT_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS);
+    }
+
+    public static void putSaveOriginImageOnLongPress(boolean value) {
+        putBoolean(KEY_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS, value);
     }
 
     /********************

@@ -574,6 +574,11 @@
     <string name="page_menu_save">Save</string>
     <string name="page_menu_save_to">Save to …</string>
     <string name="page_menu_add_bookmark">Add a bookmark</string>
+    <string name="error_origin_not_logged_in">Please sign in before saving original images</string>
+    <string name="origin_save_cancelled">Cancelled</string>
+    <string name="error_origin_gp_insufficient">Insufficient GP</string>
+    <string name="error_origin_hijacked">Link suspected of hijacking</string>
+    <string name="error_origin_unknown_rejection">Failed to fetch original image (request rejected)</string>
     <string name="gallery_menu_title">Menu</string>
     <string name="share_image">Share image</string>
     <string name="image_saved">Image saved to %s</string>

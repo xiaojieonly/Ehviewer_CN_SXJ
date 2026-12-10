@@ -483,6 +483,11 @@
     <string name="page_menu_save">保存</string>
     <string name="page_menu_save_to">保存到 …</string>
     <string name="page_menu_add_bookmark">添加书签</string>
+    <string name="error_origin_not_logged_in">请先登录账号后再保存原图</string>
+    <string name="origin_save_cancelled">已取消</string>
+    <string name="error_origin_gp_insufficient">GP 不足</string>
+    <string name="error_origin_hijacked">链接疑似被劫持</string>
+    <string name="error_origin_unknown_rejection">无法获取原图（请求被拒绝）</string>
     <string name="gallery_menu_title">菜单</string>
     <string name="share_image">分享图片</string>
     <string name="image_saved">图片已保存至 %s</string>

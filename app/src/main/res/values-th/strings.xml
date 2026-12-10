@@ -499,6 +499,11 @@
     <string name="page_menu_save">บันทึก</string>
     <string name="page_menu_save_to">บันทึกลงที่…</string>
     <string name="page_menu_add_bookmark">เพิ่มบุคมาร์ก</string>
+    <string name="error_origin_not_logged_in">โปรดเข้าสู่ระบบก่อนบันทึกภาพต้นฉบับ</string>
+    <string name="origin_save_cancelled">ยกเลิกแล้ว</string>
+    <string name="error_origin_gp_insufficient">GP ไม่เพียงพอ</string>
+    <string name="error_origin_hijacked">สงสัยว่าลิงก์ถูกแทรกแซง</string>
+    <string name="error_origin_unknown_rejection">ไม่สามารถดึงภาพต้นฉบับได้ (คำขอถูกปฏิเสธ)</string>
     <string name="gallery_menu_title">เมนู</string>
     <string name="share_image">แชร์รูปภาพ</string>
     <string name="image_saved">ภาพถูกบันทึกไปที่ %s</string>

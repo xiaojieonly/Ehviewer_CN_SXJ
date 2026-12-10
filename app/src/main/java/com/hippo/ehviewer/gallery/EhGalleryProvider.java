@@ -20,6 +20,7 @@ import android.content.Context;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.hippo.ehviewer.client.data.GalleryInfo;
+import com.hippo.ehviewer.spider.OriginImageHelper;
 import com.hippo.ehviewer.spider.SpiderQueen;
 import com.hippo.lib.glgallery.GalleryProvider;
 import com.hippo.lib.image.Image;
@@ -33,7 +34,7 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
     private final Context mContext;
     private final GalleryInfo mGalleryInfo;
     @Nullable
-    private SpiderQueen mSpiderQueen;
+    private volatile SpiderQueen mSpiderQueen;
 
     public EhGalleryProvider(Context context, GalleryInfo galleryInfo) {
         mContext = context;
@@ -91,6 +92,41 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
             return mSpiderQueen.save(index, dir, filename);
         } else {
             return null;
+        }
+    }
+
+    @Override
+    public boolean supportsOriginImageSave() {
+        return true;
+    }
+
+    @Override
+    public boolean hasCachedOriginImage(int index) {
+        SpiderQueen queen = mSpiderQueen;
+        return queen != null && queen.hasCachedOriginImage(index);
+    }
+
+    @NonNull
+    @Override
+    public OriginSaveResult saveOrigin(
+            int index,
+            @NonNull UniFile dir,
+            @NonNull String filename,
+            @Nullable OriginImageHelper.ProgressListener progressListener,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        SpiderQueen queen = mSpiderQueen;
+        if (queen != null) {
+            return queen.saveOrigin(index, dir, filename, progressListener, cancelHandle);
+        } else {
+            return OriginSaveResult.failure(getError());
+        }
+    }
+
+    @Override
+    public void removeCache(int index) {
+        super.removeCache(index);
+        if (mSpiderQueen != null) {
+            mSpiderQueen.onPageCacheRemoved(index);
         }
     }
 

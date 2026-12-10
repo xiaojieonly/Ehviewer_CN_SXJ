@@ -509,6 +509,11 @@
     <string name="page_menu_save">저장</string>
     <string name="page_menu_save_to">다른 이름으로 저장</string>
     <string name="page_menu_add_bookmark">북마크에 추가</string>
+    <string name="error_origin_not_logged_in">원본 이미지를 저장하려면 먼저 로그인해 주세요</string>
+    <string name="origin_save_cancelled">취소됨</string>
+    <string name="error_origin_gp_insufficient">GP 부족</string>
+    <string name="error_origin_hijacked">링크 변조가 의심됩니다</string>
+    <string name="error_origin_unknown_rejection">원본 이미지를 가져오지 못했습니다 (요청 거부됨)</string>
     <string name="gallery_menu_title">메뉴</string>
     <string name="share_image">이미지 공유</string>
     <string name="image_saved">이미지를 %s 경로에 저장함</string>

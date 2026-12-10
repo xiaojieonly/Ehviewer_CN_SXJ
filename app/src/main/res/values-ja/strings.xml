@@ -464,6 +464,11 @@
     <string name="page_menu_save">保存</string>
     <string name="page_menu_save_to">名前を付けて保存</string>
     <string name="page_menu_add_bookmark">ブックマークに追加</string>
+    <string name="error_origin_not_logged_in">オリジナル画像を保存する前にサインインしてください</string>
+    <string name="origin_save_cancelled">キャンセルしました</string>
+    <string name="error_origin_gp_insufficient">GP 不足</string>
+    <string name="error_origin_hijacked">リンクがハイジャックされた可能性があります</string>
+    <string name="error_origin_unknown_rejection">オリジナル画像を取得できませんでした（リクエスト拒否）</string>
     <string name="gallery_menu_title">メニュー</string>
     <string name="share_image">画像を共有</string>
     <string name="image_saved">画像は「%s」に保存されました</string>
