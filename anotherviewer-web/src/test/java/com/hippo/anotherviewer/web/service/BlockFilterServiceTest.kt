@@ -91,11 +91,12 @@ class BlockFilterServiceTest {
     @Test
     fun `install makes list filtering reject blocked tags and namespaces`() {
         repository.insert(BlockFilterService.MODE_TAG, "Netorare")
-        repository.insert(BlockFilterService.MODE_TAG_NAMESPACE, "male")
+        repository.insert(BlockFilterService.MODE_TAG_NAMESPACE, "ns")
 
         assertEquals(2, service.install())
         val filter = SiteFilter.getInstance()
         assertFalse(filter.filterGalleryInfo(gallery(tags = arrayOf("misc:netorare"))))
+        // 命名空间 ns 已被拉黑：该空间下任意标签都应被拒。
         assertFalse(filter.filterGalleryInfo(gallery(tags = arrayOf("ns:x1"))))
         assertTrue(filter.filterGalleryInfo(gallery(tags = arrayOf("female:yuri"))))
     }

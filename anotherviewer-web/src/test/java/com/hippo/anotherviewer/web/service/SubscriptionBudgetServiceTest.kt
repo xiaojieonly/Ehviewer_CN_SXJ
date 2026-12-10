@@ -55,88 +55,42 @@ class SubscriptionBudgetServiceTest {
 
     private fun nowMs(): Long = System.currentTimeMillis()
 
-    // ── 每小时上游请求上限 ──────────────────────────────────────────
+    // ── 配额已取消：只保留计数与限流冷却 ─────────────────────────────
+    //
+    // 用户明确要求订阅侧不设配额（找到可用条目即入下载队列），节流交给下载器
+    // 自身的并发/延迟。这里锁住「计数再高也不拦」，防止将来有人把上限加回来。
 
     @Test
-    fun `canFetch is false once the hourly fetch cap is reached in the current window`() {
+    fun `a high hourly request count does not block fetching`() {
         store[hourWindowStart] = nowMs().toString()
-        store[hourRequests] = SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR.toString()
+        store[hourRequests] = "9999"
 
-        assertFalse(service.canFetch())
-        assertEquals(SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR, service.hourRequestsUsed())
+        assertTrue(service.canFetch(), "配额取消后计数不再拦截请求")
+        assertEquals(9999L, service.hourRequestsUsed(), "计数本身仍可观测")
     }
 
     @Test
-    fun `canFetch is true one request below the hourly cap`() {
-        store[hourWindowStart] = nowMs().toString()
-        store[hourRequests] = (SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR - 1).toString()
-
-        assertTrue(service.canFetch())
-    }
-
-    @Test
-    fun `recordFetch increments the counter and the next canFetch sees the cap`() {
-        repeat(SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR.toInt()) {
-            assertTrue(service.canFetch(), "第 ${it + 1} 次请求仍应在预算内")
-            service.recordFetch()
-        }
-
-        assertFalse(service.canFetch(), "打满 $hourRequests 后 mustFetch=false")
-        assertEquals(
-            SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR.toString(),
-            store[hourRequests],
-        )
-    }
-
-    @Test
-    fun `an elapsed hour window resets the fetch counter`() {
-        // 窗口起点在一小时零一秒前：即使计数已打满，新窗口也允许请求。
-        store[hourWindowStart] = (nowMs() - 3_600_000L - 1_000L).toString()
-        store[hourRequests] = "99"
-
-        assertTrue(service.canFetch())
-        assertEquals(0L, service.hourRequestsUsed())
-
-        service.recordFetch()
-        assertEquals("1", store[hourRequests], "跨窗后的首次计数从 1 起")
-        assertTrue((nowMs() - (store[hourWindowStart]?.toLong() ?: 0L)) < 5_000L, "窗口起点被重写为 now")
-    }
-
-    // ── 每日自动下载上限 ────────────────────────────────────────────
-
-    @Test
-    fun `canAutoDownload is false once the daily cap is reached in the current day window`() {
+    fun `a high daily auto-download count does not block downloading`() {
         store[dayWindowStart] = nowMs().toString()
-        store[dayAutoDownloads] = SubscriptionBudgetService.MAX_AUTO_DOWNLOADS_PER_DAY.toString()
+        store[dayAutoDownloads] = "9999"
 
-        assertFalse(service.canAutoDownload())
-        assertEquals(SubscriptionBudgetService.MAX_AUTO_DOWNLOADS_PER_DAY, service.dayAutoDownloadsUsed())
+        assertTrue(service.canAutoDownload(), "配额取消后日计数不再拦截下载")
+        assertEquals(9999L, service.dayAutoDownloadsUsed())
     }
 
     @Test
-    fun `recordAutoDownload increments and caps out`() {
-        repeat(SubscriptionBudgetService.MAX_AUTO_DOWNLOADS_PER_DAY.toInt()) {
-            assertTrue(service.canAutoDownload())
-            service.recordAutoDownload()
-        }
+    fun `recordFetch still increments the counter`() {
+        service.recordFetch()
+        service.recordFetch()
 
-        assertFalse(service.canAutoDownload())
-        assertEquals(
-            SubscriptionBudgetService.MAX_AUTO_DOWNLOADS_PER_DAY.toString(),
-            store[dayAutoDownloads],
-        )
+        assertEquals(2L, service.hourRequestsUsed())
     }
 
     @Test
-    fun `an elapsed day window resets the auto-download counter`() {
-        store[dayWindowStart] = (nowMs() - 86_400_000L - 1_000L).toString()
-        store[dayAutoDownloads] = "99"
-
-        assertTrue(service.canAutoDownload())
-        assertEquals(0L, service.dayAutoDownloadsUsed())
-
+    fun `recordAutoDownload still increments the counter`() {
         service.recordAutoDownload()
-        assertEquals("1", store[dayAutoDownloads])
+
+        assertEquals(1L, service.dayAutoDownloadsUsed())
     }
 
     // ── 限流冷却 ────────────────────────────────────────────────────

@@ -66,6 +66,8 @@ class SubscriptionBackfillService(
     private val ruleEngine: SubscriptionRuleEngine,
     private val blockFilterService: BlockFilterService,
     private val budget: SubscriptionBudgetService,
+    /** 元数据缓存：先缓存再筛选（本地评估不额外请求 EH）。 */
+    private val metaCache: SubscriptionMetaCacheService,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionBackfillService::class.java)
@@ -101,11 +103,14 @@ class SubscriptionBackfillService(
      * @param ruleId 目标规则
      * @param postedAfter 早于该日期（`yyyy-MM-dd`）的作品停止翻页；null = 只受页数上限约束
      * @param startPage 起始页（0 基）；null = 从持久化断点续跑
+     * @param cacheOnly 只缓存元数据、不做判定。配合 `/meta-cache/evaluate` 就能
+     *   先把订阅流抓完（慢、受 EH 频率限制），再离线反复试不同规则（零请求）。
      */
     fun backfill(
         ruleId: Long,
         postedAfter: String? = null,
         startPage: Int? = null,
+        cacheOnly: Boolean = false,
     ): BackfillResult {
         val rule = ruleRepository.findById(ruleId).orElse(null)
             ?: return emptyResult(ruleId, "RULE_NOT_FOUND")
@@ -164,20 +169,28 @@ class SubscriptionBackfillService(
 
             var reachedCutoff = false
             for (info in items) {
+                // 先缓存元数据（纯本地写入，不请求 EH）：即便这条后面被规则拒掉，
+                // 它也留在本地，供之后换规则重筛，不必再拉一次列表。
+                runCatching { metaCache.cache(info, rule.id) }
                 // 倒序列表：遇到早于截止日期的条目即可停（保底再扫完当前页，
                 // 让截止日附近的边界条目都被判到）。
                 if (cutoff != null && isBefore(info.posted, cutoff)) {
                     reachedCutoff = true
                     continue
                 }
+                // 只缓存模式：不判定、不标记 seen、不下载——这样同一批条目
+                // 之后还能被任意规则重新筛（见 /meta-cache/evaluate）。
+                if (cacheOnly) continue
                 if (info.gid in seenGids) continue
                 newCandidates++
                 val verdict = ruleEngine.evaluate(info, params, blocked)
+                // 同上：预算耗尽而没下载的候选不能记入 seen，否则永久丢弃。
+                var handled = true
                 when (verdict.verdict) {
                     SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
                         accepted++
                         val rowId = tryAutoDownload(rule, info)
-                        if (rowId != null) downloadsStarted++
+                        if (rowId != null) downloadsStarted++ else handled = false
                         recordDecision(rule, info, verdict, "ACCEPT", 1.0f, rowId)
                     }
                     SubscriptionRuleEngine.RuleVerdict.REJECT -> {
@@ -188,27 +201,38 @@ class SubscriptionBackfillService(
                         ambiguous++
                         val rowId = if (policy == AmbiguousPolicy.SKIP) null else tryAutoDownload(rule, info)
                         if (rowId != null) downloadsStarted++
+                        else if (policy != AmbiguousPolicy.SKIP) handled = false
                         recordDecision(rule, info, verdict, "PENDING", 0.0f, rowId)
                     }
                 }
-                seenGids += info.gid
-                markSeen(rule.id, info.gid)
+                if (handled) {
+                    seenGids += info.gid
+                    markSeen(rule.id, info.gid)
+                }
             }
 
             pagesScanned++
-            page++
-            persistCursor(rule.id, page)
 
             if (reachedCutoff) {
                 stoppedReason = "CUTOFF_REACHED"
                 finished = true
                 break
             }
-            if (result.pages <= page) {
+
+            // 翻页必须跟随 EH 自己给的「下一页」游标，而不是 page+1。
+            //
+            // 为什么：搜索结果的分页不是连续页码可任意跳转的，nextPage 由页面里
+            // 的 next 链接解析而来（GalleryListParser:181-183）。用 page+1 猜下一页
+            // 时，第 2 页会拿到空列表，追补立刻误判 END_OF_LIST 而停下（实测：
+            // 只翻了 1 页就结束）。
+            val next = result.nextPage
+            if (next <= 0) {
                 stoppedReason = "END_OF_LIST"
                 finished = true
                 break
             }
+            page = next
+            persistCursor(rule.id, page)
 
             // 慢速节奏：EH 的限流看请求频率，5 秒/页足够安全（用户指定）。
             if (!sleepQuietly(pageDelayMs)) {

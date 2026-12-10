@@ -6,16 +6,17 @@ import org.springframework.stereotype.Service
 /**
  * 订阅预算器（docs/plan-2026-11-29-autoharvest-llm-triage.md §2.3 point 2 / §7.1）。
  *
- * 三道硬预算，全部状态存 server_config KV（经 [ServerConfigService]，键为本
- * 文件内 [KEYS] 字面量常量，不动 ServerConfigService 的 companion）：
- * 1. 每小时上游请求上限（[MAX_REQUESTS_PER_HOUR]，默认 12 次 = 每轮 1–2 页 ×
- *    保守频率）——超出即 [canFetch]=false，调度器沉默跳过本轮。
- * 2. 每日新增自动下载上限（[MAX_AUTO_DOWNLOADS_PER_DAY]，默认 30）——超出即
- *    [canAutoDownload]=false，规则 ACCEPT 的候选只记 triage_decision 行不触发
- *    下载（次日配额重置后不再补发，行留在收件箱供手动处理）。
- * 3. 509/限流计数 → 冷却：上游返回 509 或限流信号时 [noteRateLimited] 把
- *    subscription.last_scan 推后一个冷却窗（默认 30 分钟，计划 §7 保守默认
- *    30–60 分钟），避免与站点限流对顶。
+ * ## 当前策略：配额已取消，只保留限流冷却
+ *
+ * 用户要求订阅侧不设配额——找到可用条目就直接进下载队列，真正的节流由下载器
+ * 自身的并发上限与每页延迟负责。因此 [canFetch] / [canAutoDownload] 不再按计数
+ * 拦截，计数只保留作观测（WebUI 与日志仍可看到用量）。
+ *
+ * 唯一保留的闸是 **509/限流冷却**（[noteRateLimited]）：那是站点给我们的信号，
+ * 不是我们自己设的配额，撞上就该停一会儿。
+ *
+ * 历史背景：原设计有每小时请求上限（12）与每日自动下载上限（30），后者还是
+ * 硬编码常量、无法热调，导致当天用满后整日不再下载。
  *
  * 单用户部署，无属主维度。所有方法幂等、无副作用异常外泄（失败只 WARN）。
  */
@@ -48,11 +49,22 @@ class SubscriptionBudgetService(
             const val RATE_LIMIT_COOLDOWN_MINUTES = "subscription.budget.rate_limit_cooldown_minutes"
         }
 
-        /** 每小时上游请求上限（保守：每轮 1–2 页，30–60 分钟刷新频率）。 */
-        const val MAX_REQUESTS_PER_HOUR = 12L
+        /**
+         * 每小时上游请求上限。
+         *
+         * **已关闭（不再限制）**：用户明确要求订阅侧不设配额，找到可用条目就直接
+         * 入下载队列；真正的节流由下载器自己的并发/延迟控制负责。
+         * 计数仍保留（观测用），限流冷却也仍然生效。
+         */
+        const val MAX_REQUESTS_PER_HOUR = Long.MAX_VALUE
 
-        /** 每日新增自动下载上限。 */
-        const val MAX_AUTO_DOWNLOADS_PER_DAY = 30L
+        /**
+         * 每日新增自动下载上限。
+         *
+         * **已关闭（不再限制）**：原值 30 会在当天用完后再也不下载，而且实现是
+         * 硬编码常量、无法热调。用户要求「只要下载本身有速度限制即可」。
+         */
+        const val MAX_AUTO_DOWNLOADS_PER_DAY = Long.MAX_VALUE
 
         /** 默认刷新间隔（分钟）——计划 §7 保守默认。 */
         const val DEFAULT_REFRESH_INTERVAL_MINUTES = 60L
@@ -65,14 +77,15 @@ class SubscriptionBudgetService(
         private const val MINUTE_MS = 60_000L
     }
 
-    /** 是否允许发起上游请求（小时窗预算 + 限流冷却双闸）。 */
+    /**
+     * 是否允许发起上游请求。
+     *
+     * 配额已取消（见 [MAX_REQUESTS_PER_HOUR]），只保留限流冷却：上游明确回过
+     * 509/429 时仍要停一会儿，那是对站点信号的反应，不是我们自己设的配额。
+     */
     fun canFetch(): Boolean {
         val rateUntil = serverConfig.getLong(KEYS.RATE_LIMIT_UNTIL, 0L)
-        if (rateUntil > System.currentTimeMillis()) return false
-        val now = System.currentTimeMillis()
-        val windowStart = serverConfig.getLong(KEYS.HOUR_WINDOW_START, 0L)
-        if (now - windowStart >= HOUR_MS) return true // 新窗口，计数自然重置
-        return serverConfig.getLong(KEYS.HOUR_REQUESTS, 0L) < MAX_REQUESTS_PER_HOUR
+        return rateUntil <= System.currentTimeMillis()
     }
 
     /** 记一次上游请求（在 canFetch()=true 之后调用；跨窗时重置计数）。 */
@@ -88,13 +101,13 @@ class SubscriptionBudgetService(
         serverConfig.set(KEYS.HOUR_REQUESTS, (current + 1).toString())
     }
 
-    /** 是否允许触发新的自动下载（日窗预算）。 */
-    fun canAutoDownload(): Boolean {
-        val now = System.currentTimeMillis()
-        val dayStart = serverConfig.getLong(KEYS.DAY_WINDOW_START, 0L)
-        if (now - dayStart >= DAY_MS) return true // 新自然日，计数重置
-        return serverConfig.getLong(KEYS.DAY_AUTO_DOWNLOADS, 0L) < MAX_AUTO_DOWNLOADS_PER_DAY
-    }
+    /**
+     * 是否允许触发新的自动下载。
+     *
+     * 配额已取消（见 [MAX_AUTO_DOWNLOADS_PER_DAY]）：命中即入队，节流交给下载器
+     * 自身的并发上限与每页延迟。
+     */
+    fun canAutoDownload(): Boolean = true
 
     /** 记一次自动下载触发（跨日时重置计数）。 */
     fun recordAutoDownload() {

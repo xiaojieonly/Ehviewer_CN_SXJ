@@ -326,6 +326,7 @@ describe('ServerSubscriptionSettings 编辑保存不丢字段', () => {
           sort: 0,
           advanceSearch: 3,
           pageFrom: 7,
+          pageTo: 9,
           expr: exprSentinel,
         } as never,
         llmHint: 'keep-me',
@@ -358,6 +359,7 @@ describe('ServerSubscriptionSettings 编辑保存不丢字段', () => {
     // 表单不编辑的字段同样不能被抹成默认值。
     expect(payload.advanceSearch).toBe(3)
     expect(payload.pageFrom).toBe(7)
+    expect(payload.pageTo).toBe(9)
     expect(payload.llmHint).toBe('keep-me')
   })
 

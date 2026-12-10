@@ -13,6 +13,7 @@ import com.hippo.anotherviewer.web.service.EhAvailabilityService
 import com.hippo.anotherviewer.web.service.ServerConfigService
 import com.hippo.anotherviewer.web.service.SiteSessionManager
 import com.hippo.anotherviewer.web.service.SubscriptionBudgetService
+import com.hippo.anotherviewer.web.service.SubscriptionMetaCacheService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import com.hippo.anotherviewer.web.service.SubscriptionRuleEngine
 import com.hippo.anotherviewer.web.service.SyncClock
@@ -131,6 +132,8 @@ class AutoHarvestFlowTest {
                         ).thenReturn(emptyList())
                     },
             ),
+            // 元数据缓存：本用例只验证刷新编排，缓存用 mock（写入是副作用，不影响判定）。
+            metaCache = mock(SubscriptionMetaCacheService::class.java),
         )
     }
 
@@ -339,29 +342,54 @@ class AutoHarvestFlowTest {
     }
 
     @Test
-    fun `fetch budget exhaustion skips the rule with BUDGET_FETCH`() {
+    fun `request count no longer blocks fetching`() {
         ruleRepo.save(rule(id = 1L))
-        repeat(SubscriptionBudgetService.MAX_REQUESTS_PER_HOUR.toInt()) { budget.recordFetch() }
+        // 计数很高也不再拦截：配额已取消，只保留 509 冷却。
+        repeat(1_000) { budget.recordFetch() }
+        pages += page(listOf(gallery(7101L)))
 
         val summary = service.refresh()
 
-        assertEquals("BUDGET_FETCH", summary.skippedReason)
-        assertEquals(0L, fetchCount.get())
+        assertNull(summary.skippedReason, "计数不再触发 BUDGET_FETCH")
+        assertEquals(1L, fetchCount.get(), "仍然会去上游拉")
     }
 
     @Test
-    fun `auto-download budget exhaustion still records ACCEPT without starting a download`() {
+    fun `auto-download count no longer blocks downloading`() {
         ruleRepo.save(rule(id = 1L))
-        repeat(SubscriptionBudgetService.MAX_AUTO_DOWNLOADS_PER_DAY.toInt()) { budget.recordAutoDownload() }
+        repeat(1_000) { budget.recordAutoDownload() }
         pages += page(listOf(gallery(7001L)))
 
         val summary = service.refresh()
 
         assertEquals(1, summary.accepted)
-        assertEquals(0, summary.downloadsStarted, "日预算耗尽 → 不自动下载")
-        assertTrue(downloadService.addCalls.isEmpty())
+        assertEquals(
+            1,
+            summary.downloadsStarted,
+            "配额取消后命中即入队，不再受日计数限制",
+        )
+        assertEquals(1, downloadService.addCalls.size)
         assertEquals("ACCEPT", triageRepo.findByGid(7001L)!!.verdict)
-        assertNull(triageRepo.findByGid(7001L)!!.actedOn)
+        assertNotNull(triageRepo.findByGid(7001L)!!.actedOn)
+    }
+
+    @Test
+    fun `a candidate that could not be downloaded is retried on the next round`() {
+        ruleRepo.save(rule(id = 1L))
+        pages += page(listOf(gallery(7002L)))
+
+        // 让下载落地失败（模拟磁盘满/服务异常）：这一轮不该把它记入 seen。
+        downloadService.addResult = false
+        val first = service.refresh()
+        assertEquals(1, first.accepted)
+        assertEquals(0, first.downloadsStarted)
+
+        // 下一轮仍能看到同一个候选（没被 seen 水位吞掉）。
+        pages += page(listOf(gallery(7002L)))
+        downloadService.addResult = true
+        val second = service.refresh()
+        assertEquals(1, second.accepted, "失败的候选必须留着重试")
+        assertEquals(1, second.downloadsStarted)
     }
 
     @Test
