@@ -472,11 +472,15 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">Enregistrer</string>
     <string name="page_menu_add_bookmark">Ajouter un signet</string>
+    <string name="saving_origin_image_in_progress">Enregistrement de l\'image originale en cours, veuillez patienter…</string>
+    <string name="error_save_origin_image_failed">Échec de l\'enregistrement de l\'image originale : %s</string>
     <string name="error_origin_not_logged_in">Veuillez vous connecter avant d\'enregistrer des images originales</string>
     <string name="origin_save_cancelled">Annulé</string>
     <string name="error_origin_gp_insufficient">GP insuffisants</string>
     <string name="error_origin_hijacked">Le lien semble détourné</string>
     <string name="error_origin_unknown_rejection">Échec de récupération de l\'image originale (requête refusée)</string>
+    <string name="origin_save_enqueued">Ajoutée à la file d\'enregistrement des originaux (Page %d)</string>
+    <string name="origin_save_already_in_queue">La page %d est déjà dans la file d\'enregistrement</string>
     <string name="origin_save_page_succeeded">Image originale de la page %d enregistrée</string>
     <string name="origin_save_page_failed">Échec de l\'enregistrement de l\'image originale de la page %1$d : %2$s</string>
     <string name="origin_save_page_failed_aborted">Échec de l\'enregistrement de la page %1$d : %2$s (%3$d restantes en pause)</string>
@@ -495,6 +499,9 @@
     <string name="origin_save_summary_more">…et %d au total</string>
     <string name="origin_save_retry_failed">Réessayer les échecs</string>
     <string name="origin_save_retry_enqueued">Nouvelle tentative pour %d éléments échoués</string>
+    <string name="origin_save_to_dialog_message">Récupération de l\'image originale de la page %d…</string>
+    <string name="origin_save_to_dialog_progress_bytes">Récupération de l\'image originale (page %1$d)… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">Récupération de l\'image originale (page %1$d)… %2$s</string>
     <string name="gallery_menu_title">Menu</string>
     <string name="share_image">Partager l\'image</string>
     <string name="image_saved">Image sauvegardée à %s</string>

@@ -466,11 +466,15 @@
     <string name="page_menu_save">Guardar</string>
     <string name="page_menu_save_to">Guardar en…</string>
     <string name="page_menu_add_bookmark">Añadir a marcadores</string>
+    <string name="saving_origin_image_in_progress">Guardando imagen original, espere…</string>
+    <string name="error_save_origin_image_failed">Error al guardar la imagen original: %s</string>
     <string name="error_origin_not_logged_in">Inicia sesión antes de guardar imágenes originales</string>
     <string name="origin_save_cancelled">Cancelado</string>
     <string name="error_origin_gp_insufficient">GP insuficientes</string>
     <string name="error_origin_hijacked">El enlace podría estar secuestrado</string>
     <string name="error_origin_unknown_rejection">No se pudo obtener la imagen original (solicitud rechazada)</string>
+    <string name="origin_save_enqueued">Añadida a la cola de guardado original (Página %d)</string>
+    <string name="origin_save_already_in_queue">La página %d ya está en la cola de guardado</string>
     <string name="origin_save_page_succeeded">Imagen original de la página %d guardada</string>
     <string name="origin_save_page_failed">Error al guardar la imagen original de la página %1$d: %2$s</string>
     <string name="origin_save_page_failed_aborted">Error al guardar la imagen original de la página %1$d: %2$s (%3$d restantes pausadas)</string>
@@ -489,6 +493,9 @@
     <string name="origin_save_summary_more">…y %d en total</string>
     <string name="origin_save_retry_failed">Reintentar fallidas</string>
     <string name="origin_save_retry_enqueued">Reintentando %d elementos fallidos</string>
+    <string name="origin_save_to_dialog_message">Obteniendo imagen original de la página %d…</string>
+    <string name="origin_save_to_dialog_progress_bytes">Obteniendo imagen original de la página %1$d… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">Obteniendo imagen original de la página %1$d… %2$s</string>
     <string name="gallery_menu_title">Menú</string>
     <string name="share_image">Compartir imagen</string>
     <string name="image_saved">Imagen guardada en  %s</string>

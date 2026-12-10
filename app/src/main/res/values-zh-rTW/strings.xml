@@ -487,11 +487,15 @@
     <string name="page_menu_save">儲存</string>
     <string name="page_menu_save_to">儲存至 …</string>
     <string name="page_menu_add_bookmark">新增書籤</string>
+    <string name="saving_origin_image_in_progress">正在儲存原圖，請稍候…</string>
+    <string name="error_save_origin_image_failed">儲存原圖失敗：%s</string>
     <string name="error_origin_not_logged_in">請先登入帳號後再儲存原圖</string>
     <string name="origin_save_cancelled">已取消</string>
     <string name="error_origin_gp_insufficient">GP 不足</string>
     <string name="error_origin_hijacked">連結疑似遭到劫持</string>
     <string name="error_origin_unknown_rejection">無法取得原圖（請求被拒絕）</string>
+    <string name="origin_save_enqueued">已加入原圖儲存佇列（第 %d 頁）</string>
+    <string name="origin_save_already_in_queue">第 %d 頁已在儲存佇列中</string>
     <string name="origin_save_page_succeeded">第 %d 頁原圖已儲存</string>
     <string name="origin_save_page_failed">第 %1$d 頁原圖儲存失敗：%2$s</string>
     <string name="origin_save_page_failed_aborted">第 %1$d 頁原圖儲存失敗：%2$s，已暫停剩餘 %3$d 張</string>
@@ -510,6 +514,9 @@
     <string name="origin_save_summary_more">…等共 %d 項</string>
     <string name="origin_save_retry_failed">重試失敗項目</string>
     <string name="origin_save_retry_enqueued">已重新加入 %d 個失敗項目</string>
+    <string name="origin_save_to_dialog_message">正在取得第 %d 頁原圖…</string>
+    <string name="origin_save_to_dialog_progress_bytes">正在取得第 %1$d 頁原圖… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">正在取得第 %1$d 頁原圖… %2$s</string>
     <string name="gallery_menu_title">選單</string>
     <string name="share_image">分享圖片</string>
     <string name="image_saved">已將圖片儲存至 %s</string>

@@ -464,11 +464,15 @@
     <string name="page_menu_save">保存</string>
     <string name="page_menu_save_to">名前を付けて保存</string>
     <string name="page_menu_add_bookmark">ブックマークに追加</string>
+    <string name="saving_origin_image_in_progress">オリジナル画像を保存中です。しばらくお待ちください…</string>
+    <string name="error_save_origin_image_failed">オリジナル画像の保存に失敗しました：%s</string>
     <string name="error_origin_not_logged_in">オリジナル画像を保存する前にサインインしてください</string>
     <string name="origin_save_cancelled">キャンセルしました</string>
     <string name="error_origin_gp_insufficient">GP 不足</string>
     <string name="error_origin_hijacked">リンクがハイジャックされた可能性があります</string>
     <string name="error_origin_unknown_rejection">オリジナル画像を取得できませんでした（リクエスト拒否）</string>
+    <string name="origin_save_enqueued">オリジナル画像の保存キューに追加しました（%d ページ目）</string>
+    <string name="origin_save_already_in_queue">%d ページ目はすでに保存キューにあります</string>
     <string name="origin_save_page_succeeded">%d ページ目のオリジナル画像を保存しました</string>
     <string name="origin_save_page_failed">%1$d ページ目のオリジナル画像の保存に失敗：%2$s</string>
     <string name="origin_save_page_failed_aborted">%1$d ページ目のオリジナル画像の保存に失敗：%2$s（残り %3$d 枚を一時停止）</string>
@@ -487,6 +491,9 @@
     <string name="origin_save_summary_more">…ほか計 %d 件</string>
     <string name="origin_save_retry_failed">失敗した項目を再試行</string>
     <string name="origin_save_retry_enqueued">%d 件の失敗項目を再追加しました</string>
+    <string name="origin_save_to_dialog_message">%d ページ目のオリジナル画像を取得中…</string>
+    <string name="origin_save_to_dialog_progress_bytes">%1$d ページ目のオリジナル画像を取得中… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">%1$d ページ目のオリジナル画像を取得中… %2$s</string>
     <string name="gallery_menu_title">メニュー</string>
     <string name="share_image">画像を共有</string>
     <string name="image_saved">画像は「%s」に保存されました</string>

@@ -419,11 +419,15 @@
     <string name="page_menu_save">Speichern</string>
     <string name="page_menu_save_to">Speichern unter …</string>
     <string name="page_menu_add_bookmark">Zu Lesezeichen hinzufügen</string>
+    <string name="saving_origin_image_in_progress">Originalbild wird gespeichert, bitte warten…</string>
+    <string name="error_save_origin_image_failed">Originalbild konnte nicht gespeichert werden: %s</string>
     <string name="error_origin_not_logged_in">Bitte melde dich an, bevor du Originalbilder speicherst</string>
     <string name="origin_save_cancelled">Abgebrochen</string>
     <string name="error_origin_gp_insufficient">Nicht genügend GP</string>
     <string name="error_origin_hijacked">Link steht im Verdacht, umgeleitet worden zu sein</string>
     <string name="error_origin_unknown_rejection">Originalbild konnte nicht abgerufen werden (Anfrage abgelehnt)</string>
+    <string name="origin_save_enqueued">Zur Originalbild-Speicherwarteschlange hinzugefügt (Seite %d)</string>
+    <string name="origin_save_already_in_queue">Seite %d ist bereits in der Speicherwarteschlange</string>
     <string name="origin_save_page_succeeded">Originalbild von Seite %d gespeichert</string>
     <string name="origin_save_page_failed">Originalbild von Seite %1$d konnte nicht gespeichert werden: %2$s</string>
     <string name="origin_save_page_failed_aborted">Originalbild von Seite %1$d konnte nicht gespeichert werden: %2$s (%3$d verbleibende pausiert)</string>
@@ -442,6 +446,9 @@
     <string name="origin_save_summary_more">…und %d insgesamt</string>
     <string name="origin_save_retry_failed">Fehlgeschlagene wiederholen</string>
     <string name="origin_save_retry_enqueued">%d fehlgeschlagene Elemente werden erneut versucht</string>
+    <string name="origin_save_to_dialog_message">Originalbild für Seite %d wird abgerufen…</string>
+    <string name="origin_save_to_dialog_progress_bytes">Originalbild für Seite %1$d wird abgerufen… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">Originalbild für Seite %1$d wird abgerufen… %2$s</string>
     <string name="gallery_menu_title">Menü</string>
     <string name="share_image">Das Bild teilen</string>
     <string name="image_saved">Das Bild wurde zu %s gespeichert</string>

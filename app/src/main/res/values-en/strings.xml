@@ -486,11 +486,15 @@
     <string name="page_menu_save">Save</string>
     <string name="page_menu_save_to">Save to...</string>
     <string name="page_menu_add_bookmark">Add a bookmark</string>
+    <string name="saving_origin_image_in_progress">Original image is being saved, please wait…</string>
+    <string name="error_save_origin_image_failed">Failed to save original image: %s</string>
     <string name="error_origin_not_logged_in">Please sign in before saving original images</string>
     <string name="origin_save_cancelled">Cancelled</string>
     <string name="error_origin_gp_insufficient">Insufficient GP</string>
     <string name="error_origin_hijacked">Link suspected of hijacking</string>
     <string name="error_origin_unknown_rejection">Failed to fetch original image (request rejected)</string>
+    <string name="origin_save_enqueued">Added to original save queue (Page %d)</string>
+    <string name="origin_save_already_in_queue">Page %d is already in the save queue</string>
     <string name="origin_save_page_succeeded">Page %d original image saved</string>
     <string name="origin_save_page_failed">Failed to save Page %1$d original image: %2$s</string>
     <string name="origin_save_page_failed_aborted">Failed to save Page %1$d original image: %2$s (paused %3$d remaining)</string>
@@ -509,6 +513,9 @@
     <string name="origin_save_summary_more">…and %d more</string>
     <string name="origin_save_retry_failed">Retry failed</string>
     <string name="origin_save_retry_enqueued">Retrying %d failed items</string>
+    <string name="origin_save_to_dialog_message">Fetching original image for Page %d…</string>
+    <string name="origin_save_to_dialog_progress_bytes">Fetching Page %1$d original image… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">Fetching Page %1$d original image… %2$s</string>
     <string name="gallery_menu_title">Menu</string>
     <string name="share_image">Share image</string>
     <string name="image_saved">Image saved to %s</string>

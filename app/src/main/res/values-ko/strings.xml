@@ -509,11 +509,15 @@
     <string name="page_menu_save">저장</string>
     <string name="page_menu_save_to">다른 이름으로 저장</string>
     <string name="page_menu_add_bookmark">북마크에 추가</string>
+    <string name="saving_origin_image_in_progress">원본 이미지를 저장하는 중입니다. 잠시만 기다려 주세요…</string>
+    <string name="error_save_origin_image_failed">원본 이미지 저장 실패: %s</string>
     <string name="error_origin_not_logged_in">원본 이미지를 저장하려면 먼저 로그인해 주세요</string>
     <string name="origin_save_cancelled">취소됨</string>
     <string name="error_origin_gp_insufficient">GP 부족</string>
     <string name="error_origin_hijacked">링크 변조가 의심됩니다</string>
     <string name="error_origin_unknown_rejection">원본 이미지를 가져오지 못했습니다 (요청 거부됨)</string>
+    <string name="origin_save_enqueued">원본 저장 대기열에 추가됨 (%d페이지)</string>
+    <string name="origin_save_already_in_queue">%d페이지는 이미 저장 대기열에 있습니다</string>
     <string name="origin_save_page_succeeded">%d페이지 원본 이미지를 저장했습니다</string>
     <string name="origin_save_page_failed">%1$d페이지 원본 이미지 저장 실패: %2$s</string>
     <string name="origin_save_page_failed_aborted">%1$d페이지 원본 이미지 저장 실패: %2$s (남은 %3$d장 일시 중지)</string>
@@ -532,6 +536,9 @@
     <string name="origin_save_summary_more">…외 총 %d개</string>
     <string name="origin_save_retry_failed">실패 항목 재시도</string>
     <string name="origin_save_retry_enqueued">실패한 %d개 항목을 다시 추가했습니다</string>
+    <string name="origin_save_to_dialog_message">%d페이지 원본 이미지를 가져오는 중…</string>
+    <string name="origin_save_to_dialog_progress_bytes">%1$d페이지 원본 이미지 가져오는 중… %2$s / %3$s (%4$d%%)</string>
+    <string name="origin_save_to_dialog_progress_unknown">%1$d페이지 원본 이미지 가져오는 중… %2$s</string>
     <string name="gallery_menu_title">메뉴</string>
     <string name="share_image">이미지 공유</string>
     <string name="image_saved">이미지를 %s 경로에 저장함</string>
