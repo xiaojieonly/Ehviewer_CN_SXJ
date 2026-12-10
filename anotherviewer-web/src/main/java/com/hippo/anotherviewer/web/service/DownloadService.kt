@@ -22,7 +22,10 @@ import com.fasterxml.jackson.core.type.TypeReference
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
+import org.springframework.boot.context.event.ApplicationReadyEvent
 import org.springframework.context.ApplicationEventPublisher
+import org.springframework.context.event.EventListener
+import org.springframework.dao.CannotAcquireLockException
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Pageable
 import org.springframework.data.domain.Sort
@@ -105,6 +108,26 @@ class DownloadService(
 
     /** In-flight download tasks, keyed by download id. */
     private val tasks = ConcurrentHashMap<Long, DownloadTask>()
+
+    /**
+     * 每个下载行的自动重试次数（失败后递增，成功后清零）。
+     *
+     * 只在内存里：重启后归零，等于给用户一次「重启后重新开始计数」的机会，
+     * 而不是让一个反复失败的条目永久耗尽重试额度。
+     */
+    private val retryAttempts = ConcurrentHashMap<Long, Int>()
+
+    /**
+     * 延迟动作调度器：自动重试入队 + 启动时的孤儿行恢复。
+     *
+     * 独立于 [workerPool]：这两件事都只是「稍后再入队」，不该占用真正干活的
+     * 线程，也不该因为排队而拖慢正在下载的任务。单线程即可——动作本身只做一次
+     * 数据库查询和少量入队。
+     */
+    private val delayedScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "download-delayed-actions").apply { isDaemon = true }
+        }
 
     /**
      * Bounded gallery worker pool — at most [maxConcurrentGalleries] galleries
@@ -573,6 +596,80 @@ class DownloadService(
     fun startAllDownloads() {
         val waiting = downloadRepository.findByStateAndDeletedFalse(0)
         waiting.forEach { startDownload(it.id) }
+    }
+
+    /**
+     * 启动恢复：把数据库里停在「排队(1)/下载中(2)」、但内存里已没有对应任务的
+     * 孤儿行重新入队。
+     *
+     * 为什么需要：worker 队列只在内存里，部署/重启后队列随进程消失，行却仍停在
+     * state=1。线上实测每次部署都会留下 8 条这样的僵尸行——日志毫无动静、行永远
+     * 停在 Wait，只能人工点「全部下载」才动。这些行本来就是「等待执行」的语义，
+     * 启动时重建队列是唯一正确的收敛方向。
+     *
+     * 边界：
+     * - 只处理 1/2。state=0 是用户主动暂停，启动不能擅自续跑。
+     * - state=2（崩溃/重启时正在下）重置为 1 后按断点续传语义续跑；已有页会被跳过。
+     * - EH 判定 DOWN 时整体跳过：`startDownload` 对 DOWN 会直接置 FAILED，批量把
+     *   排队的行判死比让它们继续排队更糟（用户手动 probe 恢复后再开始即可）。
+     * - 登录过期时中止并保留剩余排队行：这不是任务本身的问题，恢复登录后一条
+     *   「全部下载」即可接上，不该把行标成失败。
+     *
+     * @return 实际重新入队的行数（测试与日志断言用）
+     */
+    fun recoverOrphanedDownloads(): Int {
+        if (availability.isBlocked()) {
+            logger.warn("启动恢复跳过：EH 当前不可达，保留排队行等待手动恢复")
+            return 0
+        }
+        // A7-2：仅存活行；墓碑行不参与恢复。
+        val orphans = downloadRepository.findByStateAndDeletedFalse(1) +
+            downloadRepository.findByStateAndDeletedFalse(2)
+        if (orphans.isEmpty()) return 0
+        var resumed = 0
+        for (row in orphans) {
+            // 已有内存任务的行走正常队列，不重复入队（并发调用/重启后二次触发时）。
+            if (tasks.containsKey(row.id)) continue
+            try {
+                if (row.state == 2) {
+                    updateEntity(row.id) { it.state = 1 }
+                }
+                if (startDownload(row.id)) resumed++
+            } catch (e: SiteSessionExpiredException) {
+                logger.warn(
+                    "启动恢复中止：站点登录已过期，{} 条排队行保留待恢复登录后手动开始",
+                    orphans.size - resumed
+                )
+                break
+            } catch (e: Exception) {
+                logger.warn("启动恢复单行失败 id={} gid={}: {}", row.id, row.gid, e.message)
+            }
+        }
+        logger.info("启动恢复：孤儿排队行 {}/{} 已重新入队", resumed, orphans.size)
+        return resumed
+    }
+
+    /**
+     * 应用就绪后延迟触发 [recoverOrphanedDownloads]。
+     *
+     * 为什么延迟而不是在 Bean 初始化时做：启动早期 SQLite 写锁还被 TOFU 回填/
+     * 目录索引/配置回喂占着（历史 BUSY_SNAPSHOT 的教训），此刻批量写 row 状态
+     * 会互相打架；等就绪事件后再给几秒，让这些一次性启动写先落地。
+     */
+    @EventListener(ApplicationReadyEvent::class)
+    fun onApplicationReady() {
+        try {
+            delayedScheduler.schedule({
+                try {
+                    recoverOrphanedDownloads()
+                } catch (e: Exception) {
+                    logger.warn("启动恢复执行失败: {}", e.message, e)
+                }
+            }, STARTUP_RECOVERY_DELAY_MS, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            // 关停过程中收到就绪事件（测试上下文/极端时序）：不恢复即可，无需报错。
+            logger.debug("启动恢复未能排定: {}", e.message)
+        }
     }
 
     /**
@@ -1046,6 +1143,8 @@ class DownloadService(
                 it.error = null
             }
             publishProgress(task, 3, completed, totalPages)
+            // 成功即清零重试计数：下次失败重新从第 1 次算起（额度不跨成功累积）。
+            retryAttempts.remove(task.id)
             // 评论随下载完成抓一次（2026-12-06）：刚下载完的作品此前一条评论都不会
             // 有，详情页永远空着。评论是元数据的一部分，但下载路径手里没有详情页，
             // 只能自己补一次——异步独立线程，绝不拖慢收尾。失败无害，巡检会再接住。
@@ -1059,6 +1158,50 @@ class DownloadService(
                 it.error = "Download incomplete: $completed of $totalPages pages completed"
             }
             publishProgress(task, 4, completed, totalPages)
+            // 自动续传：失败的页留在磁盘上，下次启动会跳过已有页（collectExistingPages），
+            // 所以重跑等于「接着下」。手动重试对几百页的大画廊太痛，这里自动排一次。
+            scheduleAutoRetry(task.id)
+        }
+    }
+
+    /**
+     * 失败后自动重排一次下载。
+     *
+     * 为什么需要：下载失败（连接中断/509/超时）会把整行置为 state=4 停在那里，
+     * 而页级断点续传的机制其实已经具备（已有页会被跳过）——缺的只是「谁来再跑一次」。
+     * 上千页的库靠人手点重试不现实。
+     *
+     * 退避：第 N 次重试等 N × [AUTO_RETRY_BASE_DELAY_MS]，最多 [MAX_AUTO_RETRIES] 次。
+     * 用独立的调度器而不是 workerPool，避免重试排队把正在下载的任务挤掉。
+     * 每次重试前重置错误与页计数，并重新扫描目录（新的页会算进 done）。
+     */
+    private fun scheduleAutoRetry(id: Long) {
+        val attempt = retryAttempts.merge(id, 1, Int::plus) ?: 1
+        val delay = AutoRetryPolicy.delayFor(attempt)
+        if (delay == null) {
+            retryAttempts.remove(id)
+            logger.info("下载 id={} 已达自动重试上限（{} 次），停止", id, AutoRetryPolicy.MAX_RETRIES)
+            return
+        }
+        logger.info("下载 id={} 失败，{} ms 后自动重试（第 {} 次）", id, delay, attempt)
+        try {
+            delayedScheduler.schedule({
+                try {
+                    // 只在仍是失败态时重跑：用户可能已经手动删除/取消了。
+                    val row = downloadRepository.findById(id).orElse(null)
+                    if (row != null && !row.deleted && row.state == 4) {
+                        if (startDownload(id)) {
+                            logger.info("自动重试已入队 id={}", id)
+                        } else {
+                            logger.info("自动重试未能启动 id={}（行状态已变）", id)
+                        }
+                    }
+                } catch (e: Exception) {
+                    logger.warn("自动重试失败 id={}: {}", id, e.message)
+                }
+            }, delay, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            logger.warn("无法排定自动重试 id={}: {}", id, e.message)
         }
     }
 
@@ -1533,17 +1676,37 @@ class DownloadService(
      * lastModified（state/error 是同步可见字段），绝不写 username。
      */
     private fun updateEntity(id: Long, transform: (DownloadInfoEntity) -> Unit) {
-        try {
-            downloadRepository.findById(id).ifPresent { e ->
-                if (e.deleted) return@ifPresent
-                transform(e)
-                // v4：worker 线程无 SyncClock 依赖问题（clock 是进程级单例、线程安全），
-                // 水位一律走服务器打戳。
-                e.lastModified = stamp()
-                downloadRepository.save(e)
+        // SQLITE_BUSY_SNAPSHOT 重试：WAL 下只允许一个写者，读事务快照升级为写事务
+        // 时另一连接已经写过就立即失败——busy_timeout 只等纯写锁，对这类冲突无效。
+        // 并发写场景（启动恢复批量入队、进度落库、EH 探测写配置、定时任务）里这
+        // 种失败是瞬时的，重试即可落地。**不能只打日志**：2026-12-10 实测重启后
+        // 正在下载的行因 state=2 这一写撞上快照锁而没落库，UI 一直显示 Wait，
+        // 看起来就像僵尸行没恢复——状态写失败必须兜住。
+        var attempt = 0
+        while (true) {
+            try {
+                downloadRepository.findById(id).ifPresent { e ->
+                    if (e.deleted) return@ifPresent
+                    transform(e)
+                    // v4：worker 线程无 SyncClock 依赖问题（clock 是进程级单例、线程安全），
+                    // 水位一律走服务器打戳。
+                    e.lastModified = stamp()
+                    downloadRepository.save(e)
+                }
+                return
+            } catch (e: Exception) {
+                if (e is CannotAcquireLockException && attempt < LOCK_RETRY_ATTEMPTS) {
+                    attempt++
+                    logger.debug(
+                        "Transient lock updating download row id={}; retry {}/{}",
+                        id, attempt, LOCK_RETRY_ATTEMPTS
+                    )
+                    Thread.sleep(30L * attempt)
+                    continue
+                }
+                logger.warn("Failed to update download row id={}", id, e)
+                return
             }
-        } catch (e: Exception) {
-            logger.warn("Failed to update download row id={}", id, e)
         }
     }
 
@@ -1774,6 +1937,8 @@ class DownloadService(
     override fun destroy() {
         tasks.values.forEach { it.requestStop() }
         workerPool.shutdownNow()
+        // 停掉延迟动作（自动重试/启动恢复）：关停后不该再有任务被排进来。
+        delayedScheduler.shutdownNow()
         tasks.values.forEach { it.pageExecutor.shutdownNow() }
         // P-S8 批量：关停兜底——把全部在途内存进度立即落库（批量件自身 destroy
         // 亦会 flushAll，双保险幂等）。
@@ -1792,6 +1957,14 @@ class DownloadService(
 
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000
+
+        /**
+         * 启动恢复的延迟。
+         *
+         * 就绪事件之后还要给启动期的一次性写（TOFU 回填、目录索引、配置回喂）
+         * 让几秒路，避免在同一时刻抢 SQLite 写锁。
+         */
+        private const val STARTUP_RECOVERY_DELAY_MS = 5_000L
 
         /** 多标签分隔（Android `splitSearchTags` 兼容：双空格起算，单空格属标签名）。 */
         private val MULTI_TAG_SEPARATOR = Regex("\\s{2,}")
@@ -1839,5 +2012,41 @@ class DownloadService(
         // 画廊并发边界：与 DownloadSettings 的 maxConcurrentGalleries 校验一致。
         private const val MIN_GALLERY_CONCURRENCY = 1
         private const val MAX_GALLERY_CONCURRENCY = 20
+
+        /** 状态写撞上 SQLITE_BUSY_SNAPSHOT 时的重试次数（瞬时冲突，重试即落地）。 */
+        private const val LOCK_RETRY_ATTEMPTS = 2
+    }
+}
+
+/**
+ * 下载失败后的自动重试策略。
+ *
+ * 抽成纯对象而非埋在 [DownloadService] 里，是为了让「第几次等多久、什么时候放弃」
+ * 这条规则能直接被单测验证——它决定了几百页的大画廊会不会无限重试。
+ *
+ * 退避取线性（第 N 次等 N × 基准），不是指数：下载失败多半是瞬时的网络抖动或
+ * 短时限流，1/2/3 分钟的梯度已经足够，指数退避会让第三次等到十几分钟后才跑。
+ */
+internal object AutoRetryPolicy {
+
+    /** 基准退避：第 N 次重试等 N × 此值。 */
+    const val BASE_DELAY_MS = 60_000L
+
+    /**
+     * 单行最多自动重试几次。
+     *
+     * 3 次足够扛过短暂抖动与限流，又不至于让一个真坏的文件无限重试、
+     * 反复占满下载队列。
+     */
+    const val MAX_RETRIES = 3
+
+    /**
+     * 第 [attempt] 次重试的延迟；超出上限返回 null（调用方据此停止）。
+     *
+     * @param attempt 从 1 开始。
+     */
+    fun delayFor(attempt: Int): Long? {
+        if (attempt < 1 || attempt > MAX_RETRIES) return null
+        return BASE_DELAY_MS * attempt
     }
 }
