@@ -28,7 +28,9 @@ import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.times
 import org.springframework.context.ApplicationEventPublisher
+import org.springframework.dao.CannotAcquireLockException
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 /**
@@ -974,6 +976,106 @@ class DownloadServiceTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    // ── 启动恢复：部署/重启后 DB 里残留的僵尸排队行（2026-12-10 线上实测） ──
+
+    @Test
+    fun `startup recovery re-enqueues rows stuck in queued state`() {
+        // 线上现象：部署后 8 条行停在 state=1，内存 worker 队列随进程消失，
+        // 行永远不会自己恢复。启动恢复必须把它们重新入队。
+        val zombie = DownloadInfoEntity().apply {
+            id = 42L; gid = 7001L; state = 1
+        }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(listOf(zombie))
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(42L)
+
+        assertEquals(1, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(42L)
+    }
+
+    @Test
+    fun `startup recovery resets crashed downloading rows to queued before resuming`() {
+        // 崩溃时正在下载的行停在 state=2：先归一到排队态（避免 UI 永远显示
+        // 「下载中」），再按断点续传语义续跑。
+        val crashed = DownloadInfoEntity().apply {
+            id = 43L; gid = 7002L; state = 2
+        }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(listOf(crashed))
+        `when`(downloadRepository.findById(43L)).thenReturn(Optional.of(crashed))
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(43L)
+
+        assertEquals(1, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(43L)
+        verify(downloadRepository).save(
+            argThatK<DownloadInfoEntity> { it.id == 43L && it.state == 1 }
+        )
+    }
+
+    @Test
+    fun `startup recovery is a no-op while EH is down`() {
+        // `startDownload` 在 EH DOWN 时会把行直接置 FAILED；启动恢复批量这么做
+        // 等于把用户排队的行一把判死，所以必须整体跳过、保持原状。
+        `when`(availability.isBlocked()).thenReturn(true)
+        val spied = org.mockito.Mockito.spy(service)
+
+        assertEquals(0, spied.recoverOrphanedDownloads())
+        verify(spied, never()).startDownload(org.mockito.ArgumentMatchers.anyLong())
+        verify(downloadRepository, never()).findByStateAndDeletedFalse(1)
+    }
+
+    @Test
+    fun `startup recovery stops on expired session and keeps the rest queued`() {
+        // 登录过期不是「任务失败」：中止恢复、保留剩余排队行，恢复登录后一条
+        // 「全部下载」即可接上。
+        val first = DownloadInfoEntity().apply { id = 44L; gid = 7003L; state = 1 }
+        val second = DownloadInfoEntity().apply { id = 45L; gid = 7004L; state = 1 }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(listOf(first, second))
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doThrow(SiteSessionExpiredException())
+            .`when`(spied).startDownload(44L)
+
+        assertEquals(0, spied.recoverOrphanedDownloads())
+        verify(spied, never()).startDownload(45L)
+    }
+
+    @Test
+    fun `startup recovery never resumes user-paused rows`() {
+        // state=0 是用户主动暂停：恢复只读 1/2，不得把暂停的行拉起来。
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        val spied = org.mockito.Mockito.spy(service)
+
+        assertEquals(0, spied.recoverOrphanedDownloads())
+        verify(downloadRepository, never()).findByStateAndDeletedFalse(0)
+        verify(spied, never()).startDownload(org.mockito.ArgumentMatchers.anyLong())
+    }
+
+    @Test
+    fun `state write retries a transient SQLite snapshot lock`() {
+        // 2026-12-10 线上实测：WAL 下并发写让 updateEntity 的 state 写瞬时失败
+        // （CannotAcquireLockException/SQLITE_BUSY_SNAPSHOT），行 UI 一直停在旧状态。
+        // 这类冲突是瞬时的，重试必须落地——只打 WARN 等于把状态丢了。
+        val row = DownloadInfoEntity().apply {
+            id = 46L
+            gid = 7005L
+            state = 2
+            done = 5
+            total = 10
+        }
+        `when`(downloadRepository.findById(46L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java)))
+            .thenThrow(CannotAcquireLockException("SQLITE_BUSY_SNAPSHOT"))
+            .thenAnswer { it.getArgument(0) }
+
+        assertTrue(service.pauseDownload(46L))
+        assertEquals(0, row.state)
+        verify(downloadRepository, times(2)).save(any(DownloadInfoEntity::class.java))
     }
 
     /** 测试辅助：构造同 id 的独立副本（startDownload 会把 state 写进加载的行）。 */
