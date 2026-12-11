@@ -51,6 +51,7 @@ import android.webkit.MimeTypeMap;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -68,14 +69,18 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.hippo.android.resource.AttrResources;
 import com.hippo.ehviewer.AppConfig;
+import com.hippo.ehviewer.EhApplication;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.data.GalleryInfo;
+import com.hippo.ehviewer.download.OriginImageSaveQueue;
+import com.hippo.ehviewer.download.OriginSaveQueueCoordinator;
 import com.hippo.ehviewer.event.GalleryActivityEvent;
 import com.hippo.ehviewer.gallery.ArchiveGalleryProvider;
 import com.hippo.ehviewer.gallery.DirGalleryProvider;
 import com.hippo.ehviewer.gallery.EhGalleryProvider;
 import com.hippo.ehviewer.gallery.GalleryProvider2;
+import com.hippo.ehviewer.spider.OriginImageHelper;
 import com.hippo.ehviewer.widget.GalleryGuideView;
 import com.hippo.ehviewer.widget.GalleryHeader;
 import com.hippo.ehviewer.widget.ReversibleSeekBar;
@@ -86,10 +91,12 @@ import com.hippo.lib.glview.view.GLRootView;
 import com.hippo.unifile.UniFile;
 import com.hippo.ehviewer.util.ReadingRefreshRate;
 import com.hippo.util.ExceptionUtils;
+import com.hippo.util.IoThreadPoolExecutor;
 import com.hippo.util.SystemUiHelper;
 import com.hippo.widget.ColorView;
 import com.hippo.lib.yorozuya.AnimationUtils;
 import com.hippo.lib.yorozuya.ConcurrentPool;
+import com.hippo.lib.yorozuya.FileUtils;
 import com.hippo.lib.yorozuya.IOUtils;
 import com.hippo.lib.yorozuya.MathUtils;
 import com.hippo.lib.yorozuya.ResourcesUtils;
@@ -109,6 +116,7 @@ import java.io.OutputStream;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLContext;
@@ -126,6 +134,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
     public static final String DATA_IN_EVENT = "data_in_event";
     public static final String KEY_PAGE = "page";
     public static final String KEY_CURRENT_INDEX = "current_index";
+    private static final String KEY_CACHE_FILE_NAME = "cache_file_name";
 
     private static final long SLIDER_ANIMATION_DURING = 150;
     private static final long HIDE_SLIDER_DELAY = 3000;
@@ -138,6 +147,11 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
     private GalleryInfo mGalleryInfo;
     private int mPage;
     private String mCacheFileName;
+    @Nullable
+    private AlertDialog mSaveToProgressDialog;
+    @Nullable
+    private OriginImageHelper.CallCancelHandle mSaveToCancelHandle;
+    private boolean mSavingToDocument;
 
     @Nullable
     private GLRootView mGLRootView;
@@ -306,6 +320,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         mGalleryInfo = savedInstanceState.getParcelable(KEY_GALLERY_INFO);
         mPage = savedInstanceState.getInt(KEY_PAGE, -1);
         mCurrentIndex = savedInstanceState.getInt(KEY_CURRENT_INDEX);
+        mCacheFileName = savedInstanceState.getString(KEY_CACHE_FILE_NAME);
         buildProvider();
     }
 
@@ -320,6 +335,9 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         }
         outState.putInt(KEY_PAGE, mPage);
         outState.putInt(KEY_CURRENT_INDEX, mCurrentIndex);
+        if (mCacheFileName != null) {
+            outState.putString(KEY_CACHE_FILE_NAME, mCacheFileName);
+        }
     }
 
     @Override
@@ -514,6 +532,11 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         if (transferService != null && !transferService.isShutdown()) {
             transferService.shutdown();
             transferService = null;
+        }
+
+        cancelSaveToTask();
+        if (isFinishing()) {
+            deleteCachedSaveFile();
         }
 
         super.onDestroy();
@@ -997,6 +1020,58 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         }
     }
 
+    private boolean shouldSaveOriginImage(@NonNull GalleryProvider2 provider) {
+        return provider.supportsOriginImageSave()
+                && (Settings.getSaveOriginImageOnLongPress() || Settings.getDownloadOriginImage());
+    }
+
+    private void showSaveOriginError(@Nullable String error) {
+        if (TextUtils.isEmpty(error)) {
+            Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, getString(R.string.error_save_origin_image_failed, error), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void deleteCachedSaveFile() {
+        if (mCacheFileName != null) {
+            File cacheFile = new File(getCacheDir(), mCacheFileName);
+            if (cacheFile.exists()) {
+                cacheFile.delete();
+            }
+            mCacheFileName = null;
+        }
+    }
+
+    private void launchCreateDocumentForCachedImage(@NonNull String filename) {
+        mCacheFileName = filename;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        intent.putExtra(Intent.EXTRA_TITLE, filename);
+        try {
+            startActivityForResult(intent, WRITE_REQUEST_CODE);
+        } catch (Throwable e) {
+            ExceptionUtils.throwIfFatal(e);
+            deleteCachedSaveFile();
+            Toast.makeText(this, R.string.error_cant_find_activity, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void cancelSaveToTask() {
+        if (mSaveToCancelHandle != null) {
+            mSaveToCancelHandle.cancel();
+            mSaveToCancelHandle = null;
+        }
+        if (mSaveToProgressDialog != null) {
+            if (mSaveToProgressDialog.isShowing()) {
+                mSaveToProgressDialog.dismiss();
+            }
+            mSaveToProgressDialog = null;
+        }
+        mSavingToDocument = false;
+    }
+
     private void saveImage(int page) {
         if (null == mGalleryProvider) {
             return;
@@ -1007,16 +1082,59 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
             return;
         }
-        UniFile file;
-        if (null == (file = mGalleryProvider.save(page, UniFile.fromFile(dir), mGalleryProvider.getImageFilename(page)))) {
+
+        if (!shouldSaveOriginImage(mGalleryProvider)) {
+            UniFile file;
+            if (null == (file = mGalleryProvider.save(page, UniFile.fromFile(dir), mGalleryProvider.getImageFilename(page)))) {
+                Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            Toast.makeText(this, getString(R.string.image_saved, file.getUri()), Toast.LENGTH_SHORT).show();
+
+            // Sync media store
+            sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, file.getUri()));
+            return;
+        }
+
+        final GalleryProvider2 provider = mGalleryProvider;
+        final String filename = provider.getImageFilename(page);
+        if (provider.hasCachedOriginImage(page)) {
+            IoThreadPoolExecutor.Companion.getInstance().execute(() -> {
+                GalleryProvider2.OriginSaveResult result = provider.saveOrigin(
+                        page, UniFile.fromFile(dir), filename, null, null);
+                SimpleHandler.getInstance().post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (result.file != null) {
+                        Toast.makeText(GalleryActivity.this,
+                                getString(R.string.image_saved, result.file.getUri()), Toast.LENGTH_SHORT).show();
+                        sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, result.file.getUri()));
+                    } else {
+                        showSaveOriginError(result.error);
+                    }
+                });
+            });
+            return;
+        }
+
+        if (!EhApplication.getEhCookieStore(this).hasSignedIn()) {
+            Toast.makeText(this, R.string.error_origin_not_logged_in, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (mGalleryInfo == null) {
             Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
             return;
         }
 
-        Toast.makeText(this, getString(R.string.image_saved, file.getUri()), Toast.LENGTH_SHORT).show();
-
-        // Sync media store
-        sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, file.getUri()));
+        OriginSaveQueueCoordinator.EnqueueStatus status = OriginImageSaveQueue.getInstance(this)
+                .enqueue(mGalleryInfo, page, filename, UniFile.fromFile(dir));
+        if (status == OriginSaveQueueCoordinator.EnqueueStatus.ALREADY_QUEUED) {
+            Toast.makeText(this, getString(R.string.origin_save_already_in_queue, page + 1), Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, getString(R.string.origin_save_enqueued, page + 1), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void saveImageTo(int page) {
@@ -1024,37 +1142,143 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             return;
         }
         File dir = getCacheDir();
-        UniFile file;
-        if (null == (file = mGalleryProvider.save(page, UniFile.fromFile(dir), mGalleryProvider.getImageFilename(page)))) {
-            Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+
+        if (!shouldSaveOriginImage(mGalleryProvider)) {
+            UniFile file;
+            if (null == (file = mGalleryProvider.save(page, UniFile.fromFile(dir), mGalleryProvider.getImageFilename(page)))) {
+                Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String filename = file.getName();
+            if (filename == null) {
+                Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            launchCreateDocumentForCachedImage(filename);
             return;
         }
-        String filename = file.getName();
-        if (filename == null) {
-            Toast.makeText(this, R.string.error_cant_save_image, Toast.LENGTH_SHORT).show();
+
+        if (mSavingToDocument) {
+            Toast.makeText(this, R.string.saving_origin_image_in_progress, Toast.LENGTH_SHORT).show();
             return;
         }
-        mCacheFileName = filename;
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/*");
-        intent.putExtra(Intent.EXTRA_TITLE, filename);
-        try {
-            startActivityForResult(intent, WRITE_REQUEST_CODE);
-//            registerForActivityResult(intent, WRITE_REQUEST_CODE);
-//            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), this::saveImageDats)
-//                    .launch(intent);
-        } catch (Throwable e) {
-            ExceptionUtils.throwIfFatal(e);
-            Toast.makeText(this, R.string.error_cant_find_activity, Toast.LENGTH_SHORT).show();
+
+        final GalleryProvider2 provider = mGalleryProvider;
+        final String baseFilename = provider.getImageFilename(page);
+        if (provider.hasCachedOriginImage(page)) {
+            mSavingToDocument = true;
+            IoThreadPoolExecutor.Companion.getInstance().execute(() -> {
+                GalleryProvider2.OriginSaveResult result = provider.saveOrigin(
+                        page, UniFile.fromFile(dir), baseFilename, null, null);
+                String savedName = result.file != null ? result.file.getName() : null;
+                SimpleHandler.getInstance().post(() -> {
+                    mSavingToDocument = false;
+                    if (isFinishing() || isDestroyed()) {
+                        deleteOrphanCacheFile(dir, savedName);
+                        return;
+                    }
+                    if (result.file == null || savedName == null) {
+                        showSaveOriginError(result.error);
+                        return;
+                    }
+                    launchCreateDocumentForCachedImage(savedName);
+                });
+            });
+            return;
+        }
+
+        if (!EhApplication.getEhCookieStore(this).hasSignedIn()) {
+            Toast.makeText(this, R.string.error_origin_not_logged_in, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        mSavingToDocument = true;
+        final OriginImageHelper.CallCancelHandle cancelHandle = new OriginImageHelper.CallCancelHandle();
+        mSaveToCancelHandle = cancelHandle;
+
+        View dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_origin_save_progress, null);
+        TextView progressText = dialogView.findViewById(R.id.origin_save_progress_text);
+        ProgressBar progressBar = dialogView.findViewById(R.id.origin_save_progress_bar);
+        progressText.setText(getString(R.string.origin_save_to_dialog_message, page + 1));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.page_menu_save_to)
+                .setView(dialogView)
+                .setNegativeButton(android.R.string.cancel, (d, which) -> cancelSaveToTask())
+                .create();
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnCancelListener(d -> cancelSaveToTask());
+        mSaveToProgressDialog = dialog;
+        dialog.show();
+
+        final AtomicBoolean taskDone = new AtomicBoolean(false);
+        OriginImageHelper.ProgressListener progressListener = (downloadedBytes, totalBytes) ->
+                SimpleHandler.getInstance().post(() -> {
+                    if (taskDone.get() || cancelHandle.isCancelled() || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (totalBytes > 0L) {
+                        int percent = (int) Math.min(100L, Math.max(0L, (downloadedBytes * 100L) / totalBytes));
+                        progressBar.setIndeterminate(false);
+                        progressBar.setProgress(percent);
+                        progressText.setText(getString(
+                                R.string.origin_save_to_dialog_progress_bytes,
+                                page + 1,
+                                FileUtils.humanReadableByteCount(downloadedBytes, false),
+                                FileUtils.humanReadableByteCount(totalBytes, false),
+                                percent));
+                    } else {
+                        progressBar.setIndeterminate(true);
+                        progressText.setText(getString(
+                                R.string.origin_save_to_dialog_progress_unknown,
+                                page + 1,
+                                FileUtils.humanReadableByteCount(downloadedBytes, false)));
+                    }
+                });
+
+        IoThreadPoolExecutor.Companion.getInstance().execute(() -> {
+            GalleryProvider2.OriginSaveResult result = provider.saveOrigin(
+                    page, UniFile.fromFile(dir), baseFilename, progressListener, cancelHandle);
+            String savedName = result.file != null ? result.file.getName() : null;
+            SimpleHandler.getInstance().post(() -> {
+                taskDone.set(true);
+                if (mSaveToCancelHandle == cancelHandle) {
+                    mSaveToCancelHandle = null;
+                    mSavingToDocument = false;
+                }
+                if (mSaveToProgressDialog == dialog) {
+                    if (dialog.isShowing()) {
+                        dialog.dismiss();
+                    }
+                    mSaveToProgressDialog = null;
+                }
+                if (cancelHandle.isCancelled() || isFinishing() || isDestroyed()) {
+                    deleteOrphanCacheFile(dir, savedName);
+                    return;
+                }
+                if (result.file == null || savedName == null) {
+                    showSaveOriginError(result.error);
+                    return;
+                }
+                launchCreateDocumentForCachedImage(savedName);
+            });
+        });
+    }
+
+    private static void deleteOrphanCacheFile(@NonNull File dir, @Nullable String savedName) {
+        if (savedName != null) {
+            File orphan = new File(dir, savedName);
+            if (orphan.exists()) {
+                orphan.delete();
+            }
         }
     }
 
     @Override
     public void onActivityResult(int requestCode, int resultCode, Intent resultData) {
         super.onActivityResult(requestCode, resultCode, resultData);
-        if (requestCode == WRITE_REQUEST_CODE && resultCode == Activity.RESULT_OK) {
-            if (resultData != null) {
+        if (requestCode == WRITE_REQUEST_CODE) {
+            if (resultCode == Activity.RESULT_OK && resultData != null && resultData.getData() != null && mCacheFileName != null) {
                 Uri uri = resultData.getData();
                 String filepath = getCacheDir() + "/" + mCacheFileName;
                 File cacheFile = new File(filepath);
@@ -1062,11 +1286,16 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
                 InputStream is = null;
                 OutputStream os = null;
                 ContentResolver resolver = getContentResolver();
+                boolean copied = false;
 
                 try {
                     is = new FileInputStream(cacheFile);
                     os = resolver.openOutputStream(uri);
-                    IOUtils.copy(is, os);
+                    if (os != null) {
+                        IOUtils.copy(is, os);
+                        os.flush();
+                        copied = true;
+                    }
                 } catch (IOException e) {
                     e.printStackTrace();
                 } finally {
@@ -1075,10 +1304,17 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
                 }
 
                 cacheFile.delete();
+                mCacheFileName = null;
 
-                Toast.makeText(this, getString(R.string.image_saved, uri.getPath()), Toast.LENGTH_SHORT).show();
-                // Sync media store
-                sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
+                if (copied) {
+                    Toast.makeText(this, getString(R.string.image_saved, uri.getPath()), Toast.LENGTH_SHORT).show();
+                    // Sync media store
+                    sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, uri));
+                } else {
+                    Toast.makeText(this, R.string.error_write_failed, Toast.LENGTH_SHORT).show();
+                }
+            } else {
+                deleteCachedSaveFile();
             }
         }
     }

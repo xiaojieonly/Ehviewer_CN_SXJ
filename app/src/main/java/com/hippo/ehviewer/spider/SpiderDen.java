@@ -261,6 +261,44 @@ public final class SpiderDen {
         return sCache.contain(key);
     }
 
+    public boolean containOriginInCache(int index) {
+        if (sCache == null) {
+            return false;
+        }
+
+        String key = EhCacheKeyFactory.getOriginImageKey(mGid, index);
+        return sCache.contain(key);
+    }
+
+    @Nullable
+    public InputStreamPipe openOriginCacheInputStreamPipe(int index) {
+        if (sCache == null) {
+            return null;
+        }
+
+        String key = EhCacheKeyFactory.getOriginImageKey(mGid, index);
+        return sCache.getInputStreamPipe(key);
+    }
+
+    @Nullable
+    public OutputStreamPipe openOriginCacheOutputStreamPipe(int index) {
+        if (sCache == null) {
+            return null;
+        }
+
+        String key = EhCacheKeyFactory.getOriginImageKey(mGid, index);
+        return sCache.getOutputStreamPipe(key);
+    }
+
+    public boolean removeOriginFromCache(int index) {
+        if (sCache == null) {
+            return false;
+        }
+
+        String key = EhCacheKeyFactory.getOriginImageKey(mGid, index);
+        return sCache.remove(key);
+    }
+
     /**
      * @param extension with dot
      */

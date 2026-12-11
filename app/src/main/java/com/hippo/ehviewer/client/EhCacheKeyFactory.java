@@ -37,4 +37,8 @@ public class EhCacheKeyFactory {
     public static String getImageKey(long gid, int index) {
         return "image:" + gid + ":" + index;
     }
+
+    public static String getOriginImageKey(long gid, int index) {
+        return "origin_image:" + gid + ":" + index;
+    }
 }

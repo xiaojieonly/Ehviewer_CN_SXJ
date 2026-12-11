@@ -254,6 +254,10 @@
             android:foregroundServiceType="dataSync"
             android:label="@string/archiver_download_service_label" />
 
+        <receiver
+            android:name=".download.OriginImageSaveNotificationReceiver"
+            android:exported="false" />
+
         <provider
             android:name="com.hippo.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

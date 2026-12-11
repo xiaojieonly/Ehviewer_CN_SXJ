@@ -18,6 +18,7 @@ package com.hippo.ehviewer.gallery;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import com.hippo.ehviewer.spider.OriginImageHelper;
 import com.hippo.lib.glgallery.GalleryProvider;
 import com.hippo.unifile.UniFile;
 
@@ -51,4 +52,55 @@ public abstract class GalleryProvider2 extends GalleryProvider {
      */
     @Nullable
     public abstract UniFile save(int index, @NonNull UniFile dir, @NonNull String filename);
+
+    public boolean supportsOriginImageSave() {
+        return false;
+    }
+
+    public boolean hasCachedOriginImage(int index) {
+        return false;
+    }
+
+    @NonNull
+    public OriginSaveResult saveOrigin(
+            int index,
+            @NonNull UniFile dir,
+            @NonNull String filename,
+            @Nullable OriginImageHelper.ProgressListener progressListener,
+            @Nullable OriginImageHelper.CallCancelHandle cancelHandle) {
+        UniFile file = save(index, dir, filename);
+        return file != null ? OriginSaveResult.success(file) : OriginSaveResult.failure(null);
+    }
+
+    public static final class OriginSaveResult {
+        @Nullable
+        public final UniFile file;
+        @NonNull
+        public final OriginImageHelper.OriginErrorCode errorCode;
+        @Nullable
+        public final String error;
+
+        private OriginSaveResult(
+                @Nullable UniFile file,
+                @NonNull OriginImageHelper.OriginErrorCode errorCode,
+                @Nullable String error) {
+            this.file = file;
+            this.errorCode = errorCode;
+            this.error = error;
+        }
+
+        public static OriginSaveResult success(@NonNull UniFile file) {
+            return new OriginSaveResult(file, OriginImageHelper.OriginErrorCode.NONE, null);
+        }
+
+        public static OriginSaveResult failure(@Nullable String error) {
+            return new OriginSaveResult(null, OriginImageHelper.OriginErrorCode.UNKNOWN, error);
+        }
+
+        public static OriginSaveResult failure(
+                @NonNull OriginImageHelper.OriginErrorCode errorCode,
+                @Nullable String error) {
+            return new OriginSaveResult(null, errorCode, error);
+        }
+    }
 }

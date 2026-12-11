@@ -69,6 +69,8 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
 
     @Nullable
     private Preference mDownloadLocation;
+    @Nullable
+    private Preference mSaveOriginOnLongPress;
 
     @Override
     public void onCreatePreferences(@Nullable Bundle savedInstanceState, @Nullable String rootKey) {
@@ -78,6 +80,8 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
         Preference downloadThread = findPreference("download_thread");
         Preference imageResolution = findPreference(Settings.KEY_IMAGE_RESOLUTION);
         Preference downloadTimeout = findPreference(Settings.KEY_DOWNLOAD_TIMEOUT);
+        Preference downloadOriginImage = findPreference(Settings.KEY_DOWNLOAD_ORIGIN_IMAGE);
+        mSaveOriginOnLongPress = findPreference(Settings.KEY_SAVE_ORIGIN_IMAGE_ON_LONG_PRESS);
         mDownloadLocation = findPreference(KEY_DOWNLOAD_LOCATION);
         Preference exportDownloadItems = findPreference(KEY_EXPORT_DOWNLOAD_ITEMS);
         Preference importDownloadItems = findPreference(KEY_IMPORT_DOWNLOAD_ITEMS);
@@ -112,6 +116,10 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
         if (downloadTimeout != null) {
             downloadTimeout.setOnPreferenceChangeListener(this);
         }
+        if (downloadOriginImage != null) {
+            downloadOriginImage.setOnPreferenceChangeListener(this);
+        }
+        updateSaveOriginOnLongPressState(Settings.getDownloadOriginImage());
 
         if (mDownloadLocation != null) {
             mDownloadLocation.setOnPreferenceClickListener(this);
@@ -128,9 +136,16 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        updateSaveOriginOnLongPressState(Settings.getDownloadOriginImage());
+    }
+
+    @Override
     public void onDestroy() {
         super.onDestroy();
         mDownloadLocation = null;
+        mSaveOriginOnLongPress = null;
     }
 
     public void onUpdateDownloadLocation() {
@@ -329,14 +344,47 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
                 Settings.putImageResolution((String) newValue);
             }
             return true;
-        }else if (Settings.KEY_DOWNLOAD_TIMEOUT.equals(key)) {
+        } else if (Settings.KEY_DOWNLOAD_TIMEOUT.equals(key)) {
             if (newValue instanceof String) {
                 Settings.setDownloadTimeout(toTimeoutTime(newValue));
                 updateDownloadTimeoutSummary(preference);
             }
             return true;
+        } else if (Settings.KEY_DOWNLOAD_ORIGIN_IMAGE.equals(key)) {
+            if (newValue instanceof Boolean) {
+                updateSaveOriginOnLongPressState((Boolean) newValue);
+            }
+            return true;
         }
         return false;
+    }
+
+    private void updateSaveOriginOnLongPressState(boolean downloadOriginEnabled) {
+        if (mSaveOriginOnLongPress == null) {
+            return;
+        }
+        SaveOriginPreferenceState state = resolveSaveOriginPreferenceState(downloadOriginEnabled);
+        mSaveOriginOnLongPress.setEnabled(state.enabled);
+        mSaveOriginOnLongPress.setSummary(state.summaryResId);
+    }
+
+    static SaveOriginPreferenceState resolveSaveOriginPreferenceState(boolean downloadOriginEnabled) {
+        return new SaveOriginPreferenceState(
+                !downloadOriginEnabled,
+                downloadOriginEnabled
+                        ? R.string.settings_download_save_origin_image_on_long_press_summary_disabled
+                        : R.string.settings_download_save_origin_image_on_long_press_summary
+        );
+    }
+
+    static final class SaveOriginPreferenceState {
+        final boolean enabled;
+        final int summaryResId;
+
+        SaveOriginPreferenceState(boolean enabled, int summaryResId) {
+            this.enabled = enabled;
+            this.summaryResId = summaryResId;
+        }
     }
 
     /**

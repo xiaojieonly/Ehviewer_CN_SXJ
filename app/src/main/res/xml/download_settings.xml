@@ -74,6 +74,12 @@
         android:summary="@string/settings_download_download_origin_image_summary"
         android:title="@string/settings_download_download_origin_image" />
 
+    <com.hippo.preference.SwitchPreference
+        android:defaultValue="false"
+        android:key="save_origin_image_on_long_press"
+        android:summary="@string/settings_download_save_origin_image_on_long_press_summary"
+        android:title="@string/settings_download_save_origin_image_on_long_press" />
+
     <com.hippo.preference.ListPreference
         android:defaultValue="10"
         android:key="download_timeout"
