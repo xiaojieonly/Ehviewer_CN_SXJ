@@ -27,6 +27,10 @@
         name="cache"
         path="EhViewer/cache" />
 
+    <cache-path
+        name="shared_pages"
+        path="shared-pages" />
+
     <external-path
         name="temp"
         path="EhViewer/temp" />
