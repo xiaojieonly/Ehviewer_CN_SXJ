@@ -103,7 +103,13 @@ class AutoHarvestFlowTest {
 
         engine = stubEngine { _ ->
             val idx = (fetchCount.getAndIncrement()).toInt()
-            pages.getOrElse(idx) { page(emptyList()) }
+            pages.getOrElse(idx) { page(emptyList()) }.also { r ->
+                // 真实解析器从 a#unext 读 nextHref；fake 必须同样广播“还有下一页”，
+                // 否则刷新服务的 URL 游标会认为列表已到底。
+                if (r.pages > idx + 1 && r.galleryInfoList.isNotEmpty()) {
+                    r.nextHref = "https://e-hentai.org/?page=${idx + 2}"
+                }
+            }
         }
 
         service = SubscriptionRefreshService(
