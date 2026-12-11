@@ -68,6 +68,8 @@ class SubscriptionBackfillService(
     private val budget: SubscriptionBudgetService,
     /** 元数据缓存：先缓存再筛选（本地评估不额外请求 EH）。 */
     private val metaCache: SubscriptionMetaCacheService,
+    /** EH 可用性/封禁状态：封禁页识别与到期自动恢复。 */
+    private val availability: EhAvailabilityService,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionBackfillService::class.java)
@@ -126,14 +128,19 @@ class SubscriptionBackfillService(
 
         val seenGids = seenRepository.findBySubscriptionId(rule.id).map { it.gid }.toMutableSet()
 
-        // 断点：未显式给起始页时读持久化水位。
-        var page = startPage ?: run {
-            if (serverConfig.getLong(keyRule(rule.id), -1L) == rule.id) {
-                serverConfig.getLong(keyPage(rule.id), 0L).toInt()
-            } else {
-                0
-            }
+        // 断点：未显式给起始页时读持久化水位。旧格式存页码数字，新格式存
+        // EH 给出的 next 链接（搜索结果分页不能用 page+1 猜测）。
+        val savedCursor = if (serverConfig.getLong(keyRule(rule.id), -1L) == rule.id) {
+            serverConfig.get(keyPage(rule.id), "")
+        } else {
+            ""
         }
+        var nextUrl: String? = when {
+            startPage != null -> buildRuleUrl(rule, params, startPage)
+            savedCursor.startsWith("http") -> savedCursor
+            else -> buildRuleUrl(rule, params, savedCursor.toIntOrNull() ?: 0)
+        }
+        var page = savedCursor.toIntOrNull() ?: 0
 
         var pagesScanned = 0
         var newCandidates = 0
@@ -144,21 +151,24 @@ class SubscriptionBackfillService(
         var stoppedReason = "MAX_PAGES"
         var finished = false
 
-        while (pagesScanned < maxPages) {
-            val url = buildRuleUrl(rule, params, page)
+        while (nextUrl != null && pagesScanned < maxPages) {
+            val url = nextUrl
             val result = runCatching {
                 SiteEngine.getGalleryList(null, sessionManager.okHttpClient, url, ruleMode(rule))
             }.getOrElse { t ->
-                stoppedReason = if (isRateLimited(t)) {
+                stoppedReason = when {
                     // 撞限流：记冷却让常规刷新也停一停，本轮回滚到当前页以便续跑。
-                    budget.noteRateLimited()
-                    "RATE_LIMITED"
-                } else {
-                    "FETCH_FAILED"
+                    isRateLimited(t) -> {
+                        budget.noteRateLimited()
+                        "RATE_LIMITED"
+                    }
+                    availability.onUpstreamError(t.message) -> "BANNED"
+                    else -> "FETCH_FAILED"
                 }
                 logger.warn("追补 rule={} 第 {} 页拉取失败：{}", rule.id, page, t.message)
                 break
             }
+            pagesScanned++
 
             val items = result.galleryInfoList ?: emptyList()
             if (items.isEmpty()) {
@@ -211,28 +221,23 @@ class SubscriptionBackfillService(
                 }
             }
 
-            pagesScanned++
-
             if (reachedCutoff) {
                 stoppedReason = "CUTOFF_REACHED"
                 finished = true
                 break
             }
 
-            // 翻页必须跟随 EH 自己给的「下一页」游标，而不是 page+1。
-            //
-            // 为什么：搜索结果的分页不是连续页码可任意跳转的，nextPage 由页面里
-            // 的 next 链接解析而来（GalleryListParser:181-183）。用 page+1 猜下一页
-            // 时，第 2 页会拿到空列表，追补立刻误判 END_OF_LIST 而停下（实测：
-            // 只翻了 1 页就结束）。
-            val next = result.nextPage
-            if (next <= 0) {
+            // 翻页必须跟随 EH 自己给的「下一页」链接，而不是 page+1。
+            // 实测用 page+1 时第 2 页拿到空列表，追补只翻了 1 页就误判结束。
+            val next = result.nextHref?.takeIf { it.isNotBlank() }?.let { resolveUrl(it) }
+            if (next == null) {
                 stoppedReason = "END_OF_LIST"
                 finished = true
                 break
             }
-            page = next
-            persistCursor(rule.id, page)
+            nextUrl = next
+            page = PAGE_IN_URL.find(next)?.groupValues?.get(1)?.toIntOrNull() ?: (page + 1)
+            persistCursor(rule.id, next)
 
             // 慢速节奏：EH 的限流看请求频率，5 秒/页足够安全（用户指定）。
             if (!sleepQuietly(pageDelayMs)) {
@@ -266,17 +271,22 @@ class SubscriptionBackfillService(
         )
     }
 
-    /** 当前断点（0 = 未开始或已完成）。 */
-    fun cursorOf(ruleId: Long): Int =
-        if (serverConfig.getLong(keyRule(ruleId), -1L) == ruleId) {
-            serverConfig.getLong(keyPage(ruleId), 0L).toInt()
-        } else {
-            0
-        }
+    /** 当前断点页码（0 = 未开始或已完成），由持久化的 next 链接反解。 */
+    fun cursorOf(ruleId: Long): Int {
+        if (serverConfig.getLong(keyRule(ruleId), -1L) != ruleId) return 0
+        val v = serverConfig.get(keyPage(ruleId), "")
+        return v.toIntOrNull() ?: PAGE_IN_URL.find(v)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
 
-    private fun persistCursor(ruleId: Long, page: Int) {
+    private fun persistCursor(ruleId: Long, cursor: String) {
         serverConfig.set(keyRule(ruleId), ruleId.toString())
-        serverConfig.set(keyPage(ruleId), page.toString())
+        serverConfig.set(keyPage(ruleId), cursor)
+    }
+
+    private fun resolveUrl(href: String): String = when {
+        href.startsWith("http") -> href
+        href.startsWith("/") -> "https://e-hentai.org$href"
+        else -> "https://e-hentai.org/$href"
     }
 
     private fun keyRule(ruleId: Long) = "subscription.backfill.rule.$ruleId"
@@ -434,6 +444,8 @@ class SubscriptionBackfillService(
 
         /** 单次运行最多翻页数（约 40 分钟 @5s/页）。 */
         const val DEFAULT_MAX_PAGES = 500
+
+        private val PAGE_IN_URL = Regex("[?&]page=(\\d+)")
 
         private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     }

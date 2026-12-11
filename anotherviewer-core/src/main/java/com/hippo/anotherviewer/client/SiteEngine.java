@@ -73,6 +73,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -266,6 +267,22 @@ public class SiteEngine {
         }
     }
 
+    /**
+     * EH 封禁页是 HTTP 200 的普通页面（没有 itg 列表），解析器只会得到空结果，
+     * 上层因此误以为「没有新作品」而继续重试。这里统一识别封禁页并抛
+     * SiteException（消息含 rate，web 层按限流退避），让调用方停止打请求。
+     */
+    private static void throwIfBanned(String body) throws SiteException {
+        if (body == null || body.isEmpty()) {
+            return;
+        }
+        String lower = body.toLowerCase(Locale.ROOT);
+        if (lower.contains("temporarily banned") || lower.contains("excessive pageloads")
+                || lower.contains("ban expires in")) {
+            throw new SiteException("Your IP address has been temporarily banned for excessive request rate");
+        }
+    }
+
     public static GalleryListParser.Result getGalleryList(SiteClient.Task task, OkHttpClient okHttpClient,
                                                           String url,int mode) throws Throwable {
         String referer = SiteUrl.getReferer();
@@ -288,6 +305,7 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            throwIfBanned(body);
             result = GalleryListParser.parse(body, mode);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
@@ -534,6 +552,7 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            throwIfBanned(body);
             String html = SiteEventParse.parse(body);
             if (html != null) {
                 SiteApplication.getInstance().showEventPane(html);
@@ -1380,6 +1399,7 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            throwIfBanned(body);
             return GalleryPageParser.parse(body);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);

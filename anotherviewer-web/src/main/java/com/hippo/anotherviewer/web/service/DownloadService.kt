@@ -29,6 +29,7 @@ import org.springframework.dao.CannotAcquireLockException
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Pageable
 import org.springframework.data.domain.Sort
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.io.File
@@ -128,6 +129,21 @@ class DownloadService(
         Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "download-delayed-actions").apply { isDaemon = true }
         }
+
+    /**
+     * EH 页面请求全局节流：搜索/详情/页 HTML 共用一个最小间隔，跨任务、跨
+     * 订阅共享。单靠每任务并发限制，在 2–3 个任务同时跑时仍会叠出高频页
+     * 请求（2026-12-11 实测：持续高频页请求直接吃到 IP 封禁）。
+     */
+    @Value("\${anotherviewer.download.min-page-request-interval-ms:1200}")
+    private var minPageRequestIntervalMs: Long = 1200
+
+    private val pageRequestLock = Any()
+    private var lastPageRequestAtMs = 0L
+
+    /** 同一次封禁只排一个到期续跑动作。 */
+    @Volatile
+    private var banResumeScheduled = false
 
     /**
      * Bounded gallery worker pool — at most [maxConcurrentGalleries] galleries
@@ -472,11 +488,20 @@ class DownloadService(
         // 启动检查——DOWN 时直接置 FAILED（用户手动 start 可重试），绝不静默
         // 挂起在 pending/paused（pending 不自动重试会永远卡住）。
         if (availability.isBlocked()) {
-            logger.warn("Download start blocked for gid={}: EH unavailable; marking FAILED", entity.gid)
+            // 封禁（有明确到期时刻）与普通 DOWN 分开：封禁不是用户操作的结果，
+            // 行退回待跑并安排到期自动续跑；普通 DOWN 维持旧语义（转 FAILED，
+            // 由用户手动重试），避免永久挂起。
+            val banned = availability.bannedUntilMs() > System.currentTimeMillis()
+            logger.warn("Download start blocked for gid={}: EH unavailable (banned={})", entity.gid, banned)
             updateEntity(id) {
-                it.state = 4
-                it.error = "EH_UNAVAILABLE: EH 平台当前不可达"
+                it.state = if (banned) 0 else 4
+                it.error = if (banned) {
+                    "EH temporarily banned; auto-resume after ban"
+                } else {
+                    "EH_UNAVAILABLE: EH 平台当前不可达"
+                }
             }
+            if (banned) scheduleResumeAfterBan()
             return false
         }
 
@@ -1008,11 +1033,22 @@ class DownloadService(
             logger.error("Download failed for gid=${task.gid}", e)
             // P-S8 批量：异常兜底终态写前强制 flush 待写进度。
             progressPersister.flush(task.id)
-            updateEntity(task.id) {
-                it.state = 4
-                it.error = e.message ?: "Download failed"
+            if (availability.onUpstreamError(e.message)) {
+                // EH IP 封禁不是用户/文件错误：退回待跑，封禁到期自动续跑，
+                // 避免整批下载行被永久标红（旧行为：state=4 只能手动重试）。
+                updateEntity(task.id) {
+                    it.state = 0
+                    it.error = "EH temporarily banned; auto-resume after ban"
+                }
+                publishProgress(task, 0, 0, 0)
+                scheduleResumeAfterBan()
+            } else {
+                updateEntity(task.id) {
+                    it.state = 4
+                    it.error = e.message ?: "Download failed"
+                }
+                publishProgress(task, 4, 0, 0)
             }
-            publishProgress(task, 4, 0, 0)
         } finally {
             task.pageExecutor.shutdown()
             tasks.remove(task.id, task)
@@ -1842,9 +1878,54 @@ class DownloadService(
      * (SiteEngine.getGalleryDetail). Returns null when the upstream call fails —
      * callers must NOT treat that as a 1-page gallery.
      */
+    /**
+     * 页面请求节流：等待到距离上一次页请求不足 [minPageRequestIntervalMs] 之后
+     * 再放行。返回 false 表示等待被中断（调用方应尽快退出）。
+     */
+    private fun pacePageRequest(): Boolean {
+        val interval = minPageRequestIntervalMs
+        if (interval <= 0) return true
+        synchronized(pageRequestLock) {
+            val wait = lastPageRequestAtMs + interval - System.currentTimeMillis()
+            if (wait > 0 && !sleepQuietly(wait)) return false
+            lastPageRequestAtMs = System.currentTimeMillis()
+        }
+        return true
+    }
+
+    /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
+    private fun scheduleResumeAfterBan() {
+        if (banResumeScheduled) return
+        banResumeScheduled = true
+        val delay = (availability.bannedUntilMs() - System.currentTimeMillis())
+            .coerceIn(15_000L, 24L * 60 * 60 * 1000)
+        delayedScheduler.schedule({
+            banResumeScheduled = false
+            resumeDownloadsAfterBan()
+        }, delay, TimeUnit.MILLISECONDS)
+        logger.info("EH 封禁：{} ms 后自动续跑排队下载", delay)
+    }
+
+    private fun resumeDownloadsAfterBan() {
+        if (availability.isBlocked()) {
+            scheduleResumeAfterBan()
+            return
+        }
+        val rows = (downloadRepository.findByStateAndDeletedFalse(0) +
+            downloadRepository.findByStateAndDeletedFalse(4))
+            .filter { it.error?.contains("banned", ignoreCase = true) == true }
+        if (rows.isEmpty()) return
+        logger.info("EH 封禁解除：自动续跑 {} 个因封禁中断的下载", rows.size)
+        for (row in rows) {
+            runCatching { startDownload(row.id) }
+                .onFailure { logger.warn("自动续跑下载 {} 失败：{}", row.id, it.message) }
+        }
+    }
+
     private fun fetchPageCount(gid: Long, token: String): Int? {
         for (attempt in 0 until 3) {
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
+            if (!pacePageRequest()) return null
             val count = try {
                 galleryLookup.fetchPageCount(gid, token)
             } catch (e: Exception) {
@@ -1863,6 +1944,7 @@ class DownloadService(
     private fun fetchImageUrl(task: DownloadTask, page: Int): String? {
         for (attempt in 0 until 3) {
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
+            if (!pacePageRequest()) return null
             return try {
                 galleryLookup.fetchImageUrl(task.gid, task.token, page)
             } catch (e: Exception) {

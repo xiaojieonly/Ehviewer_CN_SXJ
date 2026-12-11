@@ -173,18 +173,26 @@ class SubscriptionRefreshService(
         var ambiguous = 0
         var downloadsStarted = 0
 
-        var page = 0
-        while (page < MAX_PAGES_PER_ROUND) {
+        // 游标分页：EH 搜索结果的下一页由页面里的 next 链接给出；用 page+1
+        // 拼 URL 在下一页会拿到空列表（实测只扫到第 1 页就结束）。这里始终
+        // 跟随 nextHref，直到没有下一页或达到本轮页数上限。
+        var nextUrl: String? = buildRuleUrl(rule, params, 0)
+        var pagesFetched = 0
+        while (nextUrl != null && pagesFetched < MAX_PAGES_PER_ROUND) {
             if (!budget.canFetch()) break
-            val url = buildRuleUrl(rule, params, page)
+            val url = nextUrl
             val result = runCatching {
                 SiteEngine.getGalleryList(null, sessionManager.okHttpClient, url, ruleMode(rule))
             }.getOrElse { t ->
                 if (isRateLimited(t)) budget.noteRateLimited()
-                logger.warn("规则 {} 第 {} 页拉取失败：{}", rule.id, page, t.message)
+                if (availability.onUpstreamError(t.message)) {
+                    logger.warn("规则 {} 触发 EH 封禁，停止本轮并退避", rule.id)
+                }
+                logger.warn("规则 {} 第 {} 页拉取失败：{}", rule.id, pagesFetched, t.message)
                 break
             }
             budget.recordFetch()
+            pagesFetched++
 
             val items = result.galleryInfoList ?: emptyList()
             if (items.isEmpty()) break // 无更多结果
@@ -228,8 +236,7 @@ class SubscriptionRefreshService(
                 }
                 if (handled) markSeen(rule.id, info.gid)
             }
-            page++
-            if (result.pages <= page) break // 已到末页
+            nextUrl = result.nextHref?.takeIf { it.isNotBlank() }
         }
 
         // 规则水位：lastRunAt + cursor（last seen gid）+ lastResult。

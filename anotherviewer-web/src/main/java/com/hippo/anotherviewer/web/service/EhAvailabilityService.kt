@@ -21,6 +21,8 @@ data class AvailabilityStatus(
     val downAt: Long?,
     val lastReason: String?,
     val lastProbeAt: Long?,
+    /** 封禁到期时刻；非封禁期/已解封为 null。 */
+    val bannedUntil: Long? = null,
 )
 
 /**
@@ -92,10 +94,17 @@ class EhAvailabilityService(
     @Volatile
     private var lastProbeAt: Long = 0L
 
+    /** EH 封禁到期时间（epoch ms）：未到期则视同 DOWN（比 state 更早失效）。 */
+    @Volatile
+    private var bannedUntil: Long = 0L
+
     /** Single-flight guard for [probeNow]. */
     private val probeInFlight = AtomicBoolean(false)
 
-    fun isBlocked(): Boolean = state == State.DOWN
+    fun isBlocked(): Boolean = bannedUntil > System.currentTimeMillis() || state == State.DOWN
+
+    /** 封禁到期时刻（0 = 当前没有封禁记录）。 */
+    fun bannedUntilMs(): Long = bannedUntil
 
     /** Marks the site DOWN. Called by probe failures and future external observers. */
     fun recordFailure(reason: String) {
@@ -105,12 +114,40 @@ class EhAvailabilityService(
         logger.warn("EH availability changed to DOWN: {}", reason)
     }
 
-    /** Marks the site UP; clears downAt/lastReason (still recorded at the last probe time). */
+    /** Marks the site UP; clears downAt/lastReason/封禁记录 (still recorded at the last probe time). */
     fun recordSuccess() {
         state = State.UP
         downAt = null
         lastReason = null
+        bannedUntil = 0L
         logger.info("EH availability changed to UP")
+    }
+
+    /**
+     * 记录一次 EH IP 封禁：从封禁页文本解析剩余时长（解析不到按 12h 兜底），
+     * 到期前 [isBlocked] 恒为 true，到期后自动恢复可用（下载/追补按此续跑）。
+     */
+    fun recordBan(message: String?) {
+        val until = System.currentTimeMillis() + parseBanRemainingMs(message)
+        if (until > bannedUntil) {
+            bannedUntil = until
+        }
+        state = State.DOWN
+        downAt = System.currentTimeMillis()
+        lastReason = message?.take(512)?.ifBlank { null } ?: "EH temporarily banned"
+        logger.warn(
+            "EH temporarily banned: {}; auto-resume after {}",
+            lastReason, java.time.Instant.ofEpochMilli(bannedUntil),
+        )
+    }
+
+    /** 上游异常文本是封禁页时记录封禁并返回 true。 */
+    fun onUpstreamError(message: String?): Boolean {
+        if (!isBanMessage(message)) {
+            return false
+        }
+        recordBan(message)
+        return true
     }
 
     /**
@@ -148,10 +185,11 @@ class EhAvailabilityService(
     }
 
     fun status(): AvailabilityStatus = AvailabilityStatus(
-        state = state.name,
+        state = if (isBlocked()) State.DOWN.name else state.name,
         downAt = downAt,
         lastReason = lastReason,
         lastProbeAt = lastProbeAt.takeIf { it > 0 },
+        bannedUntil = bannedUntil.takeIf { it > System.currentTimeMillis() },
     )
 
     /**
@@ -166,6 +204,42 @@ class EhAvailabilityService(
      * or slow proxy would pin a manual probe for up to 60s (observed on the
      * deployed box 2026-08-30). This client reuses only the proxy config.
      */
+    companion object {
+        /** EH 封禁页特征文本（封禁页本身是 HTTP 200 普通 HTML）。 */
+        private val BAN_MARKERS = listOf("temporarily banned", "excessive pageloads", "ban expires in")
+
+        /** 解析不到封禁时长时的兜底（宁可多等，不要提前重试再撞 ban）。 */
+        private const val DEFAULT_BAN_MS = 12 * 60 * 60 * 1000L
+
+        private val BAN_PART = Regex("(\\d+)\\s+(day|hour|minute|second)s?", RegexOption.IGNORE_CASE)
+
+        fun isBanMessage(message: String?): Boolean {
+            if (message.isNullOrBlank()) return false
+            val lower = message.lowercase()
+            return BAN_MARKERS.any { lower.contains(it) }
+        }
+
+        /** 从封禁页文本解析剩余时长，如 "The ban expires in 8 hours and 58 minutes". */
+        fun parseBanRemainingMs(message: String?): Long {
+            if (message.isNullOrBlank()) return DEFAULT_BAN_MS
+            val lower = message.lowercase()
+            val idx = lower.indexOf("ban expires in")
+            if (idx < 0) return DEFAULT_BAN_MS
+            val tail = message.substring(idx + "ban expires in".length)
+            var ms = 0L
+            for (m in BAN_PART.findAll(tail)) {
+                val n = m.groupValues[1].toLongOrNull() ?: continue
+                ms += when (m.groupValues[2].lowercase()) {
+                    "day" -> n * 86_400_000L
+                    "hour" -> n * 3_600_000L
+                    "minute" -> n * 60_000L
+                    else -> n * 1_000L
+                }
+            }
+            return if (ms > 0) ms else DEFAULT_BAN_MS
+        }
+    }
+
     internal fun probeHttp(): Boolean {
         return try {
             val request = Request.Builder()
@@ -174,12 +248,20 @@ class EhAvailabilityService(
                     "User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36"
                 )
-                .method("HEAD", null)
+                .get()
                 .build()
             probeClient().newCall(request).execute().use { response: Response ->
                 if (response.code in 200..399) {
-                    logger.debug("EH availability probe OK (HTTP {})", response.code)
-                    true
+                    // HEAD 看不到封禁页内容（封禁页也是 200），GET 读正文才能识别 ban。
+                    val bodyText = response.body?.use { it.string() }.orEmpty()
+                    if (isBanMessage(bodyText)) {
+                        lastReason = "EH temporarily banned"
+                        recordBan(bodyText)
+                        false
+                    } else {
+                        logger.debug("EH availability probe OK (HTTP {})", response.code)
+                        true
+                    }
                 } else {
                     lastReason = "probe HTTP ${response.code}"
                     false
