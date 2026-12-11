@@ -224,4 +224,19 @@ class EhAvailabilityServiceTest {
         assertEquals(0L, s.bannedUntilMs())
         assertNull(s.status().bannedUntil)
     }
+
+    @Test
+    fun `ban expiry restores UP instead of staying blocked forever`() {
+        val s = service()
+        s.recordBan("Your IP address has been temporarily banned. The ban expires in 1 second")
+        assertTrue(s.isBlocked())
+        Thread.sleep(1_200)
+        assertFalse(s.isBlocked(), "expired ban must not keep the site blocked")
+        assertEquals(0L, s.bannedUntilMs())
+        val status = s.status()
+        assertEquals("UP", status.state)
+        assertNull(status.bannedUntil)
+        assertNull(status.downAt)
+        assertNull(status.lastReason)
+    }
 }

@@ -101,7 +101,21 @@ class EhAvailabilityService(
     /** Single-flight guard for [probeNow]. */
     private val probeInFlight = AtomicBoolean(false)
 
-    fun isBlocked(): Boolean = bannedUntil > System.currentTimeMillis() || state == State.DOWN
+    fun isBlocked(): Boolean {
+        val now = System.currentTimeMillis()
+        // 封禁到期时把 recordBan 置的 DOWN 一并放行；否则恢复调度会每 15s 重排自己。
+        // 真探活失败造成的 DOWN（lastReason 不是封禁文本）不受影响。
+        if (bannedUntil in 1L..now) {
+            bannedUntil = 0L
+            if (state == State.DOWN && isBanMessage(lastReason)) {
+                state = State.UP
+                downAt = null
+                lastReason = null
+                logger.info("EH ban expired: availability restored to UP")
+            }
+        }
+        return bannedUntil > now || state == State.DOWN
+    }
 
     /** 封禁到期时刻（0 = 当前没有封禁记录）。 */
     fun bannedUntilMs(): Long = bannedUntil
