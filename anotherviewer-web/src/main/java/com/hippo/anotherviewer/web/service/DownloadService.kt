@@ -645,6 +645,10 @@ class DownloadService(
     fun recoverOrphanedDownloads(): Int {
         if (availability.isBlocked()) {
             logger.warn("启动恢复跳过：EH 当前不可达，保留排队行等待手动恢复")
+            // 封禁型不可达：排定到期续跑，否则服务重启后没人再触发这批排队行。
+            if (availability.bannedUntilMs() > System.currentTimeMillis()) {
+                scheduleResumeAfterBan()
+            }
             return 0
         }
         // A7-2：仅存活行；墓碑行不参与恢复。
