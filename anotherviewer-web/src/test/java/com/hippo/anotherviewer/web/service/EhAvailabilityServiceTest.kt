@@ -182,4 +182,46 @@ class EhAvailabilityServiceTest {
         assertFalse(s.probeHttp())
         assertTrue(s.status().lastReason!!.isNotBlank())
     }
+
+    // ── IP bans (2026-12-11 incident: ban page masked as healthy result) ──
+
+    private val banText =
+        "Your IP address has been temporarily banned due to an excessive request rate. " +
+            "The ban expires in 8 hours and 41 minutes"
+
+    @Test
+    fun `recordBan blocks until parsed expiry and exposes bannedUntil`() {
+        val s = service()
+        val before = System.currentTimeMillis()
+        s.recordBan(banText)
+        val expected = before + (8L * 60 + 41) * 60_000
+        assertTrue(
+            kotlin.math.abs(s.bannedUntilMs() - expected) < 5_000,
+            "bannedUntil ${s.bannedUntilMs()} vs $expected"
+        )
+        assertTrue(s.isBlocked())
+        assertEquals("DOWN", s.status().state)
+        assertEquals(s.bannedUntilMs(), s.status().bannedUntil)
+    }
+
+    @Test
+    fun `recordBan without parsable ttl falls back to twelve hours`() {
+        val s = service()
+        val before = System.currentTimeMillis()
+        s.recordBan("Your IP address has been temporarily banned")
+        val expected = before + 12L * 60 * 60 * 1000
+        assertTrue(kotlin.math.abs(s.bannedUntilMs() - expected) < 5_000)
+    }
+
+    @Test
+    fun `onUpstreamError classifies ban pages and recordSuccess clears the ban`() {
+        val s = service()
+        assertTrue(s.onUpstreamError(banText))
+        assertFalse(s.onUpstreamError("Read timed out"))
+        assertTrue(s.isBlocked())
+        s.recordSuccess()
+        assertFalse(s.isBlocked())
+        assertEquals(0L, s.bannedUntilMs())
+        assertNull(s.status().bannedUntil)
+    }
 }
