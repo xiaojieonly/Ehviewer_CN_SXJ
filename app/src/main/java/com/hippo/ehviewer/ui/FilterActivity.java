@@ -29,30 +29,51 @@ import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.widget.SearchView;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.textfield.TextInputLayout;
 import com.hippo.easyrecyclerview.EasyRecyclerView;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.client.EhFilter;
+import com.hippo.ehviewer.client.EhTagDatabase;
 import com.hippo.ehviewer.dao.Filter;
+import com.hippo.ehviewer.util.TagTranslationUtil;
+import com.hippo.lib.yorozuya.ViewUtils;
 import com.hippo.util.DrawableManager;
 import com.hippo.view.ViewTransition;
-import com.hippo.lib.yorozuya.ViewUtils;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public class FilterActivity extends ToolbarActivity {
+
+    private static final String KEY_SEARCH_QUERY = "search_query";
 
     @Nullable
     private EasyRecyclerView mRecyclerView;
     @Nullable
     private ViewTransition mViewTransition;
     @Nullable
+    private TextView mTipView;
+    @Nullable
+    private Drawable mEmptyDrawable;
+    @Nullable
+    private Drawable mNoSearchResultDrawable;
+    @Nullable
     private FilterAdapter mAdapter;
     @Nullable
     private FilterList mFilterList;
+    @NonNull
+    private String mSearchQuery = "";
+
+    interface TagTranslator {
+        @Nullable
+        String translate(int mode, @NonNull String text);
+    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -60,15 +81,28 @@ public class FilterActivity extends ToolbarActivity {
         setContentView(R.layout.activity_filter);
         setNavigationIcon(R.drawable.v_arrow_left_dark_x24);
 
+        if (savedInstanceState != null) {
+            mSearchQuery = savedInstanceState.getString(KEY_SEARCH_QUERY, "");
+        }
+
         mFilterList = new FilterList();
+        if (!mSearchQuery.isEmpty()) {
+            mFilterList.setQuery(mSearchQuery);
+        }
 
         mRecyclerView = (EasyRecyclerView) ViewUtils.$$(this, R.id.recycler_view);
-        TextView tip = (TextView) ViewUtils.$$(this, R.id.tip);
-        mViewTransition = new ViewTransition(mRecyclerView, tip);
+        mTipView = (TextView) ViewUtils.$$(this, R.id.tip);
+        mViewTransition = new ViewTransition(mRecyclerView, mTipView);
 
-        Drawable drawable = DrawableManager.getVectorDrawable(this, R.drawable.big_filter);
-        drawable.setBounds(0, 0, drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight());
-        tip.setCompoundDrawables(null, drawable, null, null);
+        mEmptyDrawable = DrawableManager.getVectorDrawable(this, R.drawable.big_filter);
+        if (mEmptyDrawable != null) {
+            mEmptyDrawable.setBounds(0, 0, mEmptyDrawable.getIntrinsicWidth(), mEmptyDrawable.getIntrinsicHeight());
+        }
+        mNoSearchResultDrawable = DrawableManager.getVectorDrawable(this, R.drawable.big_search);
+        if (mNoSearchResultDrawable != null) {
+            mNoSearchResultDrawable.setBounds(0, 0,
+                    mNoSearchResultDrawable.getIntrinsicWidth(), mNoSearchResultDrawable.getIntrinsicHeight());
+        }
 
         mAdapter = new FilterAdapter();
         mRecyclerView.setAdapter(mAdapter);
@@ -81,12 +115,42 @@ public class FilterActivity extends ToolbarActivity {
         updateView(false);
     }
 
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(KEY_SEARCH_QUERY, mSearchQuery);
+    }
+
+    private void applySearchQuery(@Nullable String query) {
+        String nextQuery = query != null ? query : "";
+        if (mSearchQuery.equals(nextQuery)) {
+            return;
+        }
+        mSearchQuery = nextQuery;
+        if (mFilterList != null) {
+            mFilterList.setQuery(nextQuery);
+        }
+        if (mAdapter != null) {
+            mAdapter.notifyDataSetChanged();
+        }
+        if (mRecyclerView != null) {
+            mRecyclerView.scrollToPosition(0);
+        }
+        updateView(false);
+    }
+
     private void updateView(boolean animation) {
         if (null == mViewTransition) {
             return;
         }
 
         if (null == mFilterList || 0 == mFilterList.size()) {
+            if (mTipView != null) {
+                boolean hasFilters = mFilterList != null && mFilterList.hasAnyFilter();
+                mTipView.setText(hasFilters ? R.string.no_filter_search_result : R.string.no_filter);
+                Drawable icon = hasFilters ? mNoSearchResultDrawable : mEmptyDrawable;
+                mTipView.setCompoundDrawables(null, icon, null, null);
+            }
             mViewTransition.showView(1, animation);
         } else {
             mViewTransition.showView(0, animation);
@@ -99,6 +163,9 @@ public class FilterActivity extends ToolbarActivity {
 
         mRecyclerView = null;
         mViewTransition = null;
+        mTipView = null;
+        mEmptyDrawable = null;
+        mNoSearchResultDrawable = null;
         mAdapter = null;
         mFilterList = null;
     }
@@ -107,6 +174,35 @@ public class FilterActivity extends ToolbarActivity {
     public boolean onCreateOptionsMenu(Menu menu) {
         super.onCreateOptionsMenu(menu);
         getMenuInflater().inflate(R.menu.activity_filter, menu);
+
+        MenuItem searchItem = menu.findItem(R.id.action_search);
+        if (searchItem != null) {
+            View actionView = searchItem.getActionView();
+            if (actionView instanceof SearchView) {
+                SearchView searchView = (SearchView) actionView;
+                searchView.setQueryHint(getString(R.string.search));
+                searchView.setMaxWidth(Integer.MAX_VALUE);
+                if (!mSearchQuery.isEmpty()) {
+                    String restoredQuery = mSearchQuery;
+                    searchItem.expandActionView();
+                    searchView.setQuery(restoredQuery, false);
+                    searchView.clearFocus();
+                }
+                searchView.setOnQueryTextListener(new SearchView.OnQueryTextListener() {
+                    @Override
+                    public boolean onQueryTextSubmit(String query) {
+                        searchView.clearFocus();
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onQueryTextChange(String newText) {
+                        applySearchQuery(newText);
+                        return true;
+                    }
+                });
+            }
+        }
         return true;
     }
 
@@ -158,6 +254,57 @@ public class FilterActivity extends ToolbarActivity {
                     }
                     updateView(true);
                 }).show();
+    }
+
+    @NonNull
+    static String normalizeQuery(@Nullable String query) {
+        return query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static boolean matchesFilter(
+            @Nullable Filter filter,
+            @NonNull String normalizedQuery,
+            @Nullable TagTranslator translator) {
+        if (filter == null) {
+            return false;
+        }
+        if (normalizedQuery.isEmpty()) {
+            return true;
+        }
+        if (filter.text == null) {
+            return false;
+        }
+        if (filter.text.toLowerCase(Locale.ROOT).contains(normalizedQuery)) {
+            return true;
+        }
+        if (translator != null
+                && (filter.mode == EhFilter.MODE_TAG || filter.mode == EhFilter.MODE_TAG_NAMESPACE)) {
+            String translated = translator.translate(filter.mode, filter.text);
+            return translated != null && translated.toLowerCase(Locale.ROOT).contains(normalizedQuery);
+        }
+        return false;
+    }
+
+    @Nullable
+    private String translateFilterTag(int mode, @NonNull String text) {
+        EhTagDatabase ehTags = EhTagDatabase.getInstance(this);
+        if (ehTags == null) {
+            return null;
+        }
+        if (mode == EhFilter.MODE_TAG) {
+            if (text.indexOf(':') >= 0) {
+                return TagTranslationUtil.getTagCN(text, ehTags);
+            }
+            String direct = ehTags.getTranslation(":" + text);
+            return direct != null ? direct : ehTags.getTranslation(text);
+        } else if (mode == EhFilter.MODE_TAG_NAMESPACE) {
+            String namespace = EhTagDatabase.prefixToNamespace(text + ":");
+            if (namespace == null) {
+                namespace = text;
+            }
+            return ehTags.getTranslation("n:" + namespace);
+        }
+        return null;
     }
 
     private class AddFilterDialogHelper implements View.OnClickListener {
@@ -236,18 +383,18 @@ public class FilterActivity extends ToolbarActivity {
         @Override
         public void onClick(View v) {
             int position = getAdapterPosition();
-            if (position < 0 || null == mFilterList) {
+            if (position < 0 || null == mFilterList || null == mAdapter) {
                 return;
             }
             Filter filter = mFilterList.get(position);
-            if (FilterList.MODE_HEADER != filter.mode) {
+            if (SectionedFilterView.MODE_HEADER != filter.mode) {
                 if (v instanceof ImageView) {
                     showDeleteFilterDialog(filter);
                 } else if (v instanceof TextView) {
                     mFilterList.trigger(filter);
 
                     //for updating delete line on filter text
-                    mAdapter.notifyItemChanged(getAdapterPosition());
+                    mAdapter.notifyItemChanged(position);
                 }
 
             }
@@ -265,7 +412,7 @@ public class FilterActivity extends ToolbarActivity {
                 return TYPE_ITEM;
             }
 
-            if (mFilterList.get(position).mode == FilterList.MODE_HEADER) {
+            if (mFilterList.get(position).mode == SectionedFilterView.MODE_HEADER) {
                 return TYPE_HEADER;
             } else {
                 return TYPE_ITEM;
@@ -302,7 +449,7 @@ public class FilterActivity extends ToolbarActivity {
             }
 
             Filter filter = mFilterList.get(position);
-            if (FilterList.MODE_HEADER == filter.mode) {
+            if (SectionedFilterView.MODE_HEADER == filter.mode) {
                 holder.text.setText(filter.text);
             } else {
                 holder.text.setText(filter.text);
@@ -321,118 +468,147 @@ public class FilterActivity extends ToolbarActivity {
         }
     }
 
-    private class FilterList {
+    static final class SectionedFilterView {
 
-        public static final int MODE_HEADER = -1;
+        static final int MODE_HEADER = -1;
 
-        private final EhFilter mEhFilter;
         private final List<Filter> mTitleFilterList;
         private final List<Filter> mUploaderFilterList;
         private final List<Filter> mTagFilterList;
         private final List<Filter> mTagNamespaceFilterList;
 
-        private Filter mTitleHeader;
-        private Filter mUploaderHeader;
-        private Filter mTagHeader;
-        private Filter mTagNamespaceHeader;
+        private final List<Filter> mShowingTitleList = new ArrayList<>();
+        private final List<Filter> mShowingUploaderList = new ArrayList<>();
+        private final List<Filter> mShowingTagList = new ArrayList<>();
+        private final List<Filter> mShowingTagNamespaceList = new ArrayList<>();
 
-        public FilterList() {
-            mEhFilter = EhFilter.getInstance();
-            mTitleFilterList = mEhFilter.getTitleFilterList();
-            mUploaderFilterList = mEhFilter.getUploaderFilterList();
-            mTagFilterList = mEhFilter.getTagFilterList();
-            mTagNamespaceFilterList = mEhFilter.getTagNamespaceFilterList();
+        private final Filter mTitleHeader;
+        private final Filter mUploaderHeader;
+        private final Filter mTagHeader;
+        private final Filter mTagNamespaceHeader;
+        @Nullable
+        private final TagTranslator mTranslator;
+
+        @NonNull
+        private String mNormalizedQuery = "";
+
+        SectionedFilterView(
+                List<Filter> titleFilterList,
+                List<Filter> uploaderFilterList,
+                List<Filter> tagFilterList,
+                List<Filter> tagNamespaceFilterList,
+                String titleHeaderText,
+                String uploaderHeaderText,
+                String tagHeaderText,
+                String tagNamespaceHeaderText,
+                @Nullable TagTranslator translator) {
+            mTitleFilterList = titleFilterList;
+            mUploaderFilterList = uploaderFilterList;
+            mTagFilterList = tagFilterList;
+            mTagNamespaceFilterList = tagNamespaceFilterList;
+            mTitleHeader = createHeader(titleHeaderText);
+            mUploaderHeader = createHeader(uploaderHeaderText);
+            mTagHeader = createHeader(tagHeaderText);
+            mTagNamespaceHeader = createHeader(tagNamespaceHeaderText);
+            mTranslator = translator;
+            rebuild();
         }
 
-        public int size() {
+        private static Filter createHeader(String text) {
+            Filter header = new Filter();
+            header.mode = MODE_HEADER;
+            header.text = text;
+            return header;
+        }
+
+        void setQuery(@Nullable String query) {
+            String normalized = normalizeQuery(query);
+            if (!mNormalizedQuery.equals(normalized)) {
+                mNormalizedQuery = normalized;
+                rebuild();
+            }
+        }
+
+        void rebuild() {
+            filterGroup(mTitleFilterList, mShowingTitleList);
+            filterGroup(mUploaderFilterList, mShowingUploaderList);
+            filterGroup(mTagFilterList, mShowingTagList);
+            filterGroup(mTagNamespaceFilterList, mShowingTagNamespaceList);
+        }
+
+        private void filterGroup(List<Filter> source, List<Filter> target) {
+            target.clear();
+            if (source == null) {
+                return;
+            }
+            for (int i = 0, n = source.size(); i < n; i++) {
+                Filter item = source.get(i);
+                if (matchesFilter(item, mNormalizedQuery, mTranslator)) {
+                    target.add(item);
+                }
+            }
+        }
+
+        boolean hasAnyFilter() {
+            return !mTitleFilterList.isEmpty()
+                    || !mUploaderFilterList.isEmpty()
+                    || !mTagFilterList.isEmpty()
+                    || !mTagNamespaceFilterList.isEmpty();
+        }
+
+        int size() {
             int count = 0;
-            int size = mTitleFilterList.size();
+            int size = mShowingTitleList.size();
             count += 0 == size ? 0 : size + 1;
-            size = mUploaderFilterList.size();
+            size = mShowingUploaderList.size();
             count += 0 == size ? 0 : size + 1;
-            size = mTagFilterList.size();
+            size = mShowingTagList.size();
             count += 0 == size ? 0 : size + 1;
-            size = mTagNamespaceFilterList.size();
+            size = mShowingTagNamespaceList.size();
             count += 0 == size ? 0 : size + 1;
             return count;
         }
 
-        private Filter getTitleHeader() {
-            if (null == mTitleHeader) {
-                mTitleHeader = new Filter();
-                mTitleHeader.mode = MODE_HEADER;
-                mTitleHeader.text = getString(R.string.filter_title);
-            }
-            return mTitleHeader;
-        }
-
-        private Filter getUploaderHeader() {
-            if (null == mUploaderHeader) {
-                mUploaderHeader = new Filter();
-                mUploaderHeader.mode = MODE_HEADER;
-                mUploaderHeader.text = getString(R.string.filter_uploader);
-            }
-            return mUploaderHeader;
-        }
-
-        private Filter getTagHeader() {
-            if (null == mTagHeader) {
-                mTagHeader = new Filter();
-                mTagHeader.mode = MODE_HEADER;
-                mTagHeader.text = getString(R.string.filter_tag);
-            }
-            return mTagHeader;
-        }
-
-        private Filter getTagNamespaceHeader() {
-            if (null == mTagNamespaceHeader) {
-                mTagNamespaceHeader = new Filter();
-                mTagNamespaceHeader.mode = MODE_HEADER;
-                mTagNamespaceHeader.text = getString(R.string.filter_tag_namespace);
-            }
-            return mTagNamespaceHeader;
-        }
-
-        public Filter get(int index) {
-            int size = mTitleFilterList.size();
+        Filter get(int index) {
+            int size = mShowingTitleList.size();
             if (0 != size) {
                 if (index == 0) {
-                    return getTitleHeader();
+                    return mTitleHeader;
                 } else if (index <= size) {
-                    return mTitleFilterList.get(index - 1);
+                    return mShowingTitleList.get(index - 1);
                 } else {
                     index -= size + 1;
                 }
             }
 
-            size = mUploaderFilterList.size();
+            size = mShowingUploaderList.size();
             if (0 != size) {
                 if (index == 0) {
-                    return getUploaderHeader();
+                    return mUploaderHeader;
                 } else if (index <= size) {
-                    return mUploaderFilterList.get(index - 1);
+                    return mShowingUploaderList.get(index - 1);
                 } else {
                     index -= size + 1;
                 }
             }
 
-            size = mTagFilterList.size();
+            size = mShowingTagList.size();
             if (0 != size) {
                 if (index == 0) {
-                    return getTagHeader();
+                    return mTagHeader;
                 } else if (index <= size) {
-                    return mTagFilterList.get(index - 1);
+                    return mShowingTagList.get(index - 1);
                 } else {
                     index -= size + 1;
                 }
             }
 
-            size = mTagNamespaceFilterList.size();
+            size = mShowingTagNamespaceList.size();
             if (0 != size) {
                 if (index == 0) {
-                    return getTagNamespaceHeader();
+                    return mTagNamespaceHeader;
                 } else if (index <= size) {
-                    return mTagNamespaceFilterList.get(index - 1);
+                    return mShowingTagNamespaceList.get(index - 1);
                 } else {
                     index -= size + 1;
                 }
@@ -440,13 +616,52 @@ public class FilterActivity extends ToolbarActivity {
 
             throw new IndexOutOfBoundsException();
         }
+    }
+
+    private class FilterList {
+
+        private final EhFilter mEhFilter;
+        private final SectionedFilterView mView;
+
+        public FilterList() {
+            mEhFilter = EhFilter.getInstance();
+            mView = new SectionedFilterView(
+                    mEhFilter.getTitleFilterList(),
+                    mEhFilter.getUploaderFilterList(),
+                    mEhFilter.getTagFilterList(),
+                    mEhFilter.getTagNamespaceFilterList(),
+                    getString(R.string.filter_title),
+                    getString(R.string.filter_uploader),
+                    getString(R.string.filter_tag),
+                    getString(R.string.filter_tag_namespace),
+                    FilterActivity.this::translateFilterTag
+            );
+        }
+
+        public void setQuery(@Nullable String query) {
+            mView.setQuery(query);
+        }
+
+        public boolean hasAnyFilter() {
+            return mView.hasAnyFilter();
+        }
+
+        public int size() {
+            return mView.size();
+        }
+
+        public Filter get(int index) {
+            return mView.get(index);
+        }
 
         public void add(Filter filter) {
             mEhFilter.addFilter(filter);
+            mView.rebuild();
         }
 
         public void delete(Filter filter) {
             mEhFilter.deleteFilter(filter);
+            mView.rebuild();
         }
 
         public void trigger(Filter filter) {

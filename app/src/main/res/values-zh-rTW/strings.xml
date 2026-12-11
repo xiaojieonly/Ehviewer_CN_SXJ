@@ -437,6 +437,7 @@
     <!-- Filter -->
     <string name="filter">遮蔽圖庫</string>
     <string name="no_filter">這裡是遮蔽列表</string>
+    <string name="no_filter_search_result">找不到符合的遮蔽項</string>
     <string name="filter_title">標題</string>
     <string name="filter_uploader">上傳者</string>
     <string name="filter_tag">標籤</string>

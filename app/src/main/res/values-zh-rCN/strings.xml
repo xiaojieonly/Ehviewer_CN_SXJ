@@ -433,6 +433,7 @@
     <!-- Filter -->
     <string name="filter">屏蔽画廊</string>
     <string name="no_filter">这里是屏蔽列表</string>
+    <string name="no_filter_search_result">未找到匹配的屏蔽项</string>
     <string name="filter_title">标题</string>
     <string name="filter_uploader">上传者</string>
     <string name="filter_tag">标签</string>
