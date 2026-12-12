@@ -87,8 +87,6 @@ export const routes: RouteRecordRaw[] = [
         { path: 'server/devices', name: 'SettingsServerDevices', component: () => import('@/views/admin/AdminDevices.vue') },
         { path: 'server/eh', name: 'SettingsServerEh', component: () => import('@/views/admin/AdminEhSession.vue') },
         { path: 'server/access', name: 'SettingsServerAccess', component: () => import('@/views/admin/AdminAccess.vue') },
-        // autoharvest §5：AI 配置（LLM 甄别设置——enabled/baseUrl/model/apiKey/预算/阈值/自动策略）。
-        { path: 'server/ai', name: 'SettingsServerAi', component: () => import('@/views/settings/ServerAiSettings.vue') },
         // autoharvest §5：订阅规则管理面（规则列表/编辑/立即刷新）+ EH watched tags（共享账号状态）。
         { path: 'server/subscription', name: 'SettingsServerSubscription', component: () => import('@/views/settings/ServerSubscriptionSettings.vue') },
         { path: 'server/watched', name: 'SettingsServerWatched', component: () => import('@/views/settings/ServerWatchedTags.vue') },

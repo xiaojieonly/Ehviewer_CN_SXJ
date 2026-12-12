@@ -4251,43 +4251,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorEnvelope'
 
-  /api/v1/triage/run:
-    post:
-      tags: [Triage]
-      operationId: runTriage
-      summary: Submit a batch LLM triage job
-      description: 202 + jobId; the existing `LLM_TRIAGE` single-active guard answers 409.
-      responses:
-        '202':
-          description: Job accepted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JobSubmitResponse'
-        '409':
-          description: A triage job is already running (code=LLM_TRIAGE_RUNNING)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiErrorEnvelope'
-
-  /api/v1/triage/test:
-    post:
-      tags: [Triage]
-      operationId: testTriageLlm
-      summary: Probe the configured model with one tiny completion
-      description: |
-        Always 200 — success and failure both ride in the body (`{success,
-        latencyMs, error}`), mirroring /proxy/test. Costs one real API call, so
-        it is manual only.
-      responses:
-        '200':
-          description: Probe result
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TriageTestResponse'
-
   # ============================================================
   # Feedback (rule conversion read model — plan §4.2 L1)
   # ============================================================
@@ -7754,10 +7717,9 @@ components:
           type: string
           nullable: true
           description: >
-            One-line LLM triage hint. Carried through storage/DTO but currently
-            unread: LlmTriageService.complete() passes an empty system prompt and
-            buildUserPrompt() ignores it, so the WebUI stopped showing the field
-            on 2026-12-06 (always posted as null).
+            One-line triage hint, carried through storage/DTO for compatibility.
+            No consumer since 2026-12-12: the built-in LLM triage was removed and
+            external agents read candidates through the AI API instead.
         enabled:
           type: boolean
         label:
@@ -8060,20 +8022,6 @@ components:
           type: string
           maxLength: 512
           description: Optional rationale stored on the row
-
-    TriageTestResponse:
-      type: object
-      required: [success, latencyMs, error]
-      description: Model probe result; always HTTP 200, outcome rides in the body.
-      properties:
-        success:
-          type: boolean
-        latencyMs:
-          type: integer
-          format: int64
-        error:
-          type: string
-          description: Failure reason, empty string on success
 
     RuleFeedbackStatsDto:
       type: object

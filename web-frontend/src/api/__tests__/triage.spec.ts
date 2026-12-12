@@ -85,17 +85,3 @@ describe('triageApi.decide — 人工改判（契约 §triage/decide/{gid}）', 
     })
   })
 })
-
-describe('triageApi.run / test', () => {
-  it('run posts to /triage/run and returns the 202 job id', async () => {
-    mockedPost.mockResolvedValue({ data: { jobId: 'job-9' } })
-    await expect(triageApi.run()).resolves.toEqual({ jobId: 'job-9' })
-    expect(mockedPost).toHaveBeenCalledWith('/triage/run')
-  })
-
-  it('test posts to /triage/test and resolves the probe body', async () => {
-    mockedPost.mockResolvedValue({ data: { success: false, latencyMs: 12, error: '401' } })
-    await expect(triageApi.test()).resolves.toEqual({ success: false, latencyMs: 12, error: '401' })
-    expect(mockedPost).toHaveBeenCalledWith('/triage/test')
-  })
-})

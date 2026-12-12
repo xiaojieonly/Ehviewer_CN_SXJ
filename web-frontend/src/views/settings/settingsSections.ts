@@ -48,7 +48,6 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
       // 独立路由保留，用于管理增删（页面内提供入口）。
       { path: '/settings/server/subscription', label: '订阅规则', icon: 'eh-subscription-black' },
       { path: '/settings/server/access', label: '访问', icon: 'sec-primary' },
-      { path: '/settings/server/ai', label: 'AI 配置', icon: 'file-find-primary' },
       // plan-2026-12-06：存量元数据巡检（补全历史条目的 titleJpn/tags/uploader；
       // 评论也是元数据，并在这页里，只有重抓窗口单独可调）。
       { path: '/settings/server/metadata', label: '元数据巡检', icon: 'magnify-dark' },

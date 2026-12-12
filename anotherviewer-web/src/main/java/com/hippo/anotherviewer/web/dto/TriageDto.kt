@@ -29,17 +29,3 @@ data class TriageDecideRequest(
     @field:Size(max = 512, message = "reason too long (max 512)")
     val reason: String? = null,
 )
-
-/**
- * POST /api/v1/triage/test 响应（LLM 连通测试，形状对齐 ProxyController 的
- * ProxyTestResponse：一次极小 completion 的连通 + 可解析性探测）。
- *
- * @param success 连通 + 返回可解析即 true。
- * @param latencyMs 往返耗时（毫秒）。
- * @param error 失败原因（成功为空串）。
- */
-data class TriageTestResponse(
-    val success: Boolean,
-    val latencyMs: Long = 0,
-    val error: String = "",
-)

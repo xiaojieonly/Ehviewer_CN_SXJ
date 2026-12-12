@@ -3,15 +3,14 @@ import type {
   CandidateDto,
   CandidateListResponse,
   CandidateState,
-  JobSubmitResponse,
 } from './subscription'
 
 /**
- * LLM 甄别 API（plan-2026-11-29 §3/§5，功能②）：
+ * 候选记录 API（规则引擎判定 + 人工改判；内置 LLM 甄别已于 2026-12-12 废弃）：
  *   GET  /api/v1/triage/inbox?state=&offset=&limit= → CandidateListResponse
  *   POST /api/v1/triage/decide/{gid}                → CandidateDto（改判后的行）
- *   POST /api/v1/triage/run                         → 202 { jobId }（LLM_TRIAGE Job）
- *   POST /api/v1/triage/test                        → { success, latencyMs, error }
+ *
+ * 外部 Agent 通过平台 AI API 读取/决策候选，见 docs/logging-ai-api-design.md。
  *
  * 与 /subscription/candidates 的区别：state 是**严格**枚举（未知值 400
  * STATE_INVALID 而非静默当 all），且多一档 skip（模型输出不可用时的服务端兜底）。
@@ -27,13 +26,6 @@ export interface TriageDecideRequest {
   reason?: string
 }
 
-/** POST /triage/test 响应（测试连接按钮）。 */
-export interface TriageTestResult {
-  success: boolean
-  latencyMs?: number | null
-  error?: string | null
-}
-
 export const triageApi = {
   /** 甄别收件箱（默认 state=all）。 */
   async inbox(state: TriageState = 'all', offset = 0, limit = 100): Promise<CandidateListResponse> {
@@ -46,18 +38,6 @@ export const triageApi = {
   /** 人工判定覆写（金标准信号：落 source=manual，重置 actedOn）。 */
   async decide(gid: number, request: TriageDecideRequest): Promise<CandidateDto> {
     const { data } = await client.post<CandidateDto>(`/triage/decide/${gid}`, request)
-    return data
-  },
-
-  /** 手动触发一轮 LLM 甄别（202 提交；进度经 STOMP /topic/jobs/all）。 */
-  async run(): Promise<JobSubmitResponse> {
-    const { data } = await client.post<JobSubmitResponse>('/triage/run')
-    return data
-  },
-
-  /** 测试 LLM 连接（服务器侧发起，用当前已存配置；永远 200，成败在体内）。 */
-  async test(): Promise<TriageTestResult> {
-    const { data } = await client.post<TriageTestResult>('/triage/test')
     return data
   },
 }

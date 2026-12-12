@@ -3,15 +3,11 @@ package com.hippo.anotherviewer.web.api
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.dto.CandidateDto
 import com.hippo.anotherviewer.web.dto.CandidateListResponse
-import com.hippo.anotherviewer.web.dto.JobSubmitResponse
 import com.hippo.anotherviewer.web.dto.TriageDecideRequest
-import com.hippo.anotherviewer.web.dto.TriageTestResponse
 import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import com.hippo.anotherviewer.web.service.ServerConfigService
 import com.hippo.anotherviewer.web.service.SyncClock
-import com.hippo.anotherviewer.web.triage.LlmClient
-import com.hippo.anotherviewer.web.triage.TriageScheduler
 import jakarta.validation.Valid
 import org.springframework.data.domain.PageRequest
 import org.springframework.http.HttpStatus
@@ -25,17 +21,17 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 
 /**
- * LLM 甄别 REST（docs/plan-2026-11-29-autoharvest-llm-triage.md §3 / §5）。
+ * 甄别 REST（docs/plan-2026-11-29-autoharvest-llm-triage.md §3 / §5）。
+ *
+ * 2026-12-12：内置 LLM 甄别已整体废弃，`/run`（本地批量判定）与 `/test`
+ * （LLM 连通测试）端点连同 triage 包的 LLM 调用链一并移除；AI 决策改由外部
+ * Agent 经平台 AI API 完成（docs/logging-ai-api-design.md）。本控制器只保留
+ * 规则判定结果的展示与人工反馈。
  *
  * - GET  /inbox?state=        收件箱（triage_decision 行，state 过滤
  *                             pending/accepted/rejected/all，分页）。
  * - POST /decide/{gid}        人工改判（金标准信号）：写/改 triage_decision
  *                             行 source="manual"。
- * - POST /run                 手动批量判定：提交 LLM_TRIAGE 任务，202 +
- *                             JobSubmitResponse；同 type 已有任务 → 409。
- * - POST /test                LLM 连通测试：一次极小 completion，返回
- *                             {success, latencyMs, error}（形状对齐
- *                             ProxyController /test）。
  *
  * 单用户部署：写入口落 username（CurrentUsernameProvider），不做多用户仲裁。
  * 错误一律走 [errorEnvelope]（ApiErrors.kt）。
@@ -44,8 +40,6 @@ import org.springframework.web.bind.annotation.RestController
 @RequestMapping("/api/v1/triage")
 class TriageController(
     private val triageRepository: TriageDecisionRepository,
-    private val scheduler: TriageScheduler,
-    private val llmClient: LlmClient,
     private val usernameProvider: CurrentUsernameProvider,
     private val serverConfig: ServerConfigService,
     private val syncClock: SyncClock,
@@ -121,51 +115,6 @@ class TriageController(
         if (existing.username == null) existing.username = usernameProvider.currentUsername()
         triageRepository.save(existing)
         return ResponseEntity.ok(existing.toDto())
-    }
-
-    /** 手动批量判定：提交 LLM_TRIAGE 任务（202 + jobId；单活守卫 409）。 */
-    @PostMapping("/run")
-    fun run(): ResponseEntity<*> = try {
-        val response: JobSubmitResponse = scheduler.runNow()
-        ResponseEntity.status(HttpStatus.ACCEPTED).body(response)
-    } catch (e: IllegalStateException) {
-        errorEnvelope(HttpStatus.CONFLICT, "LLM_TRIAGE_RUNNING", e.message ?: "已有 LLM 判定任务进行中")
-    }
-
-    /**
-     * LLM 连通测试（计划 §3.1）：一次极小 completion，验证 base_url/model/
-     * api_key/system_prompt 配置可用。形状对齐 ProxyController /test：
-     * 永远 200，成败经 {success, latencyMs, error} 表达。
-     *
-     * 测试 prompt 用固定小样本（不花用户候选的配额语义——但确实花一次
-     * API 调用，故仅手动触发）。verdict 解析成功（含 SKIP 兜底）即算连通。
-     */
-    @PostMapping("/test")
-    fun test(): ResponseEntity<TriageTestResponse> {
-        val start = System.currentTimeMillis()
-        return try {
-            val result = llmClient.complete(
-                systemPrompt = "",
-                userPrompt = "连通测试：请只输出 {\"verdict\":\"accept\",\"confidence\":1.0,\"matched\":[],\"reason\":\"test\"}",
-            )
-            val latency = System.currentTimeMillis() - start
-            val ok = result.error == null
-            ResponseEntity.ok(
-                TriageTestResponse(
-                    success = ok,
-                    latencyMs = latency,
-                    error = result.error ?: "",
-                ),
-            )
-        } catch (e: Exception) {
-            ResponseEntity.ok(
-                TriageTestResponse(
-                    success = false,
-                    latencyMs = System.currentTimeMillis() - start,
-                    error = e.message ?: e.javaClass.simpleName,
-                ),
-            )
-        }
     }
 
     // ── 内部 ──

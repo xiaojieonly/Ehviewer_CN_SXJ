@@ -55,18 +55,6 @@ class SettingsService(
                 password = "",
                 proxyPasswordSet = serverConfig.get(WebProxyManager.KEY_PASSWORD).isNotEmpty(),
             ),
-            llm = LlmSettings(
-                enabled = serverConfig.getBoolean(ServerConfigService.KEY_LLM_ENABLED, false),
-                baseUrl = serverConfig.get(ServerConfigService.KEY_LLM_BASE_URL),
-                model = serverConfig.get(ServerConfigService.KEY_LLM_MODEL),
-                apiKeySet = serverConfig.get(ServerConfigService.KEY_LLM_API_KEY).isNotEmpty(),
-                systemPrompt = serverConfig.get(ServerConfigService.KEY_LLM_SYSTEM_PROMPT),
-                dailyCallBudget = serverConfig.getLong(ServerConfigService.KEY_LLM_DAILY_BUDGET, 200)
-                    .toInt().coerceIn(1, 100000),
-                confidenceThreshold = serverConfig.get(ServerConfigService.KEY_LLM_CONFIDENCE_THRESHOLD, "0.9")
-                    .toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: 0.9,
-                autoDownloadPolicy = serverConfig.get(ServerConfigService.KEY_LLM_AUTO_DOWNLOAD_POLICY, "suggest"),
-            ),
             metadata = MetadataSettings(
                 enabled = serverConfig.getBoolean(ServerConfigService.KEY_METADATA_ENABLED, false),
                 intervalMinutes = serverConfig.getLong(ServerConfigService.KEY_METADATA_INTERVAL_MINUTES, 10080)
@@ -152,19 +140,6 @@ class SettingsService(
             if (!proxy.password.isNullOrEmpty()) {
                 serverConfig.set(WebProxyManager.KEY_PASSWORD, proxy.password)
             }
-        }
-        request.llm?.let { llm ->
-            llm.enabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_LLM_ENABLED, it) }
-            llm.baseUrl?.let { serverConfig.set(ServerConfigService.KEY_LLM_BASE_URL, it) }
-            llm.model?.let { serverConfig.set(ServerConfigService.KEY_LLM_MODEL, it) }
-            // 空/缺失 api key 保留已存值 —— GET 永不明文回传（照搬 entrypointToken/proxy）。
-            if (!llm.apiKey.isNullOrEmpty()) {
-                serverConfig.set(ServerConfigService.KEY_LLM_API_KEY, llm.apiKey)
-            }
-            llm.systemPrompt?.let { serverConfig.set(ServerConfigService.KEY_LLM_SYSTEM_PROMPT, it) }
-            llm.dailyCallBudget?.let { serverConfig.set(ServerConfigService.KEY_LLM_DAILY_BUDGET, it.toString()) }
-            llm.confidenceThreshold?.let { serverConfig.set(ServerConfigService.KEY_LLM_CONFIDENCE_THRESHOLD, it.toString()) }
-            llm.autoDownloadPolicy?.let { serverConfig.set(ServerConfigService.KEY_LLM_AUTO_DOWNLOAD_POLICY, it) }
         }
         request.metadata?.let { meta ->
             meta.enabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_METADATA_ENABLED, it) }

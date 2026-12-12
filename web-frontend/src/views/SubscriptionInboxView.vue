@@ -36,7 +36,7 @@
         </button>
       </header>
 
-      <!-- 状态过滤 + 甄别触发 -->
+      <!-- 状态过滤（内置 LLM 甄别已于 2026-12-12 废弃，改由外部 Agent 决策） -->
       <div class="inbox__toolbar">
         <AppSegmented
           :model-value="state"
@@ -44,14 +44,6 @@
           aria-label="候选状态过滤"
           @update:model-value="onStateChange"
         />
-        <button
-          type="button"
-          class="inbox__action"
-          :disabled="triageRunning"
-          @click="runTriage"
-        >
-          {{ triageRunning ? '甄别中…' : '立即甄别' }}
-        </button>
       </div>
 
       <!-- 进行中 Job 进度条 -->
@@ -377,24 +369,6 @@ async function decideCandidate(item: CandidateDto, verdict: 'accept' | 'reject')
     showSnack('操作失败')
   } finally {
     busyGids.value.delete(item.gid)
-  }
-}
-
-/* ------------------------------ triage trigger ---------------------------- */
-
-const triageRunning = ref(false)
-
-async function runTriage(): Promise<void> {
-  if (triageRunning.value) return
-  triageRunning.value = true
-  try {
-    await triageApi.run()
-    showSnack('已提交甄别任务')
-  } catch (err) {
-    console.error('[SubscriptionInbox] failed to run triage', err)
-    showSnack('提交甄别任务失败')
-  } finally {
-    triageRunning.value = false
   }
 }
 
