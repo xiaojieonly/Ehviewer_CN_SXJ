@@ -59,6 +59,8 @@ anotherviewer:
     page-jitter-ms: 2000
     gallery-interval-ms: 30000
     gallery-jitter-ms: 10000
+    # 风控期：图片字节流固定 10s/张（无抖动）。2026-12-12 用户要求先锁死。
+    image-interval-ms: 10000
     audit-enabled: true
     # 完整内容快照：列表每条候选 + 详情解析结果写 JSONL；原始 HTML 按天归档。
     raw-html: true

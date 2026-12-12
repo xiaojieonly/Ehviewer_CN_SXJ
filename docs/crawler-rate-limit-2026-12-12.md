@@ -15,17 +15,19 @@
 因此新增**进程级共享**的速率总闸 `EhTrafficGovernor`：所有发往 EH 文档页
 （列表页/详情页/页预览页）的请求统一排队放行，跨任务、跨订阅、跨接口。
 
-## 2. 两级节奏
+## 2. 三级节奏
 
 | 级别 | 覆盖请求 | 默认间隔 | 抖动 |
 | --- | --- | --- | --- |
 | 页面级 | 列表页、详情页、页预览页（EH 文档页 HTML） | 3s | 0–2s 随机 |
 | 画廊级 | 「开始下载下一个画廊」（批量下载摊平） | 30s | 0–10s 随机 |
+| 图片级 | 每张图片字节流（EH 图床 CDN） | 10s | 固定，无抖动 |
 
 - 页面级实际间隔 3–5s；画廊级实际 30–40s。用户明确「一分钟一个都能接受」，
   这里取更积极的 25–33 画廊/小时，同时保留真人随机性。
-- 图片 CDN 字节流不在总闸内：浏览器并发加载图片本就是正常行为，且 CDN
-  域的风控独立；图片下载仍受既有的 3 并发 + 失败退避约束。
+- 图片级是 2026-12-12 风控升级后的追加约束：用户要求「下载先锁成 10 秒一张
+  图片」，总闸按固定 10s/张放行（无抖动），下载吞吐固定约 6 张/分钟；与既有
+  3 并发相互独立——并发池再大也受这张闸限制。
 - 所有参数都可在 `application.yml`（或 `--anotherviewer.crawler.*`）调整，
   无需改代码。
 
@@ -37,7 +39,8 @@
 - `SubscriptionBackfillService`：历史追补逐页（另保留原有 5s/页 的额外慢速
   节拍，两者叠加更保守）。
 - `DownloadService`：开始新画廊前过画廊级闸；页数/页 URL 抓取经
-  `GalleryLookupService` 自动过页面级闸。
+  `GalleryLookupService` 自动过页面级闸；每张图片字节流下载前过图片级闸
+  （含 3 次重试的每一次）。
 
 ## 4. 审计流水
 
@@ -53,6 +56,8 @@
 | `page_wait_interrupted` / `gallery_wait_interrupted` | 等待节流时被中断（停机/取消） | kind/gid |
 | `gallery_start` | 开始一个画廊下载 | gid、waitMs、intervalMs |
 | `gallery_download_start` / `gallery_download_end` | 下载任务生命周期 | gid、taskId |
+| `image_request` | 放行一次图片字节流请求 | gid、url、waitMs、intervalMs |
+| `image_wait_interrupted` | 图片节流等待被中断 | gid、url |
 | `list_page` | 列表页抓取结果 | ruleId、url、items、gids[]、backfill |
 | `list_item` | 列表页每条候选的完整元数据快照（筛选前记录） | ruleId、gid、token、title、titleJpn、category、posted、uploader、rating、pages、language、tags[]、url |
 | `gallery_detail` | 详情页解析结果快照 | gid、title、tags[]（ns:tag）、size、favoriteCount、torrentCount、pages、url |

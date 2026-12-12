@@ -19,11 +19,14 @@ import java.util.Random
  *    抖动避免固定周期这种明显非人特征。
  *  - **画廊级**：两个下载画廊的开始之间至少间隔 `gallery-interval-ms` + 抖动
  *    （默认 30s + 0–10s，用户明确「一分钟抓一个都能接受」）。
+ *  - **图片级**：两张图片字节流请求之间至少间隔 `image-interval-ms`（默认
+ *    10s，固定值无抖动）。2026-12 风控升级期间用户要求「下载先锁成 10 秒
+ *    一张图片」，下载吞吐因此固定为约 6 张/分钟。
  *
- * 调用点仅限真正发往 EH 文档页的请求：core 的 `SiteEngine.getGalleryList` /
- * `getGalleryDetail` / `getGalleryPage`（经 GalleryLookupService）以及订阅
- * 刷新/追补的列表页。图片 CDN 字节流不在本闸范围内（浏览器并发加载图片是
- * 正常行为，且 CDN 域风控独立）。
+ * 调用点：页面级仅限真正发往 EH 文档页的请求（core 的 `SiteEngine.getGalleryList` /
+ * `getGalleryDetail` / `getGalleryPage`，经 GalleryLookupService，以及订阅
+ * 刷新/追补的列表页）；图片级在 DownloadService 下载每张图片字节流之前调用。
+ * 图片 CDN 与文档页风控本独立，但风控期按最保守节奏统一排队。
  *
  * 被中断（线程 interrupt / 停机）时返回 false，调用方应中止本轮抓取而不是
  * 继续发请求。
@@ -38,6 +41,8 @@ class EhTrafficGovernor(
     private val galleryIntervalMs: Long = 30000,
     @Value("\${anotherviewer.crawler.gallery-jitter-ms:10000}")
     private val galleryJitterMs: Long = 10000,
+    @Value("\${anotherviewer.crawler.image-interval-ms:10000}")
+    private val imageIntervalMs: Long = 10000,
     private val audit: CrawlAuditLogger,
 ) {
     private val logger = LoggerFactory.getLogger(EhTrafficGovernor::class.java)
@@ -49,6 +54,9 @@ class EhTrafficGovernor(
 
     /** 下一次允许开始下载新画廊的时刻（epoch ms）。 */
     private var nextGalleryAt = 0L
+
+    /** 下一次允许请求图片字节流的时刻（epoch ms）。 */
+    private var nextImageAt = 0L
 
     /**
      * 等待并放行一次 EH 页面请求。阻塞调用线程直到节流窗口到达。
@@ -105,13 +113,43 @@ class EhTrafficGovernor(
         return true
     }
 
+    /**
+     * 等待并放行一次图片字节流请求（EH 图床 CDN）。风控期固定间隔、无抖动：
+     * 「10 秒一张图片」。
+     *
+     * @return false 表示等待被中断（调用方应中止本轮下载）。
+     */
+    fun acquireImage(gid: Long = 0L, url: String? = null): Boolean {
+        val deadline: Long
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val at = maxOf(now, nextImageAt)
+            nextImageAt = at + imageIntervalMs
+            deadline = at
+        }
+        val waitMs = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (!waitUntil(deadline)) {
+            audit.log("image_wait_interrupted", "gid" to gid, "url" to url)
+            return false
+        }
+        audit.log(
+            "image_request",
+            "gid" to gid,
+            "url" to url,
+            "waitMs" to waitMs,
+            "intervalMs" to imageIntervalMs,
+        )
+        return true
+    }
+
     /** 启动时打印一次生效节奏，部署后可直接从日志确认配置。 */
     @PostConstruct
     fun logEffectiveRate() {
         logger.info(
-            "EH 抓取节奏：页面 {}~{}ms、画廊 {}~{}ms；审计日志 {}",
+            "EH 抓取节奏：页面 {}~{}ms、画廊 {}~{}ms、图片固定 {}ms；审计日志 {}",
             pageIntervalMs, pageIntervalMs + pageJitterMs,
             galleryIntervalMs, galleryIntervalMs + galleryJitterMs,
+            imageIntervalMs,
             audit.currentFile() ?: "disabled",
         )
     }
@@ -121,6 +159,9 @@ class EhTrafficGovernor(
 
     /** 测试/运维观测：当前生效的画廊间隔（ms，不含抖动）。 */
     fun galleryInterval(): Long = galleryIntervalMs
+
+    /** 测试/运维观测：当前生效的图片间隔（ms，固定值）。 */
+    fun imageInterval(): Long = imageIntervalMs
 
     private fun jitter(max: Long): Long = if (max <= 0) 0L else random.nextLong(max + 1)
 

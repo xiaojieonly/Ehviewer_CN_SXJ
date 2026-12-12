@@ -1325,7 +1325,7 @@ class DownloadService(
             val imageUrl = fetchImageUrl(task, page) ?: return
             if (task.stopRequested.get()) return
 
-            val imageData = downloadImage(imageUrl) ?: return
+            val imageData = downloadImage(task.gid, imageUrl) ?: return
             if (task.stopRequested.get()) return
 
             // S3 写入钩子（文件完整性 Wave 2）：落盘前过 V 门——拒收 = 该页下载
@@ -1910,6 +1910,10 @@ class DownloadService(
     private fun pacePageRequest(kind: String, gid: Long): Boolean =
         governor?.acquirePage(kind, gid) ?: true
 
+    /** 图片字节流节流：风控期固定 10 秒一张（[EhTrafficGovernor.acquireImage]）。 */
+    private fun paceImageRequest(gid: Long, url: String): Boolean =
+        governor?.acquireImage(gid, url) ?: true
+
     /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
     private fun scheduleResumeAfterBan() {
         if (banResumeScheduled) return
@@ -1977,12 +1981,14 @@ class DownloadService(
      * [SiteCoreConfigProperties.DownloadProperties.downloadTimeout] per request
      * and backs off on 509 responses.
      */
-    private fun downloadImage(url: String): ByteArray? {
+    private fun downloadImage(gid: Long, url: String): ByteArray? {
         val cached = imageCacheService.getCachedImage(url)
         if (cached != null) return cached
 
         for (attempt in 0 until 3) {
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
+            // 风控期：每张图片字节流（含重试）都过 10s/张的全局闸。
+            if (!paceImageRequest(gid, url)) return null
             try {
                 val request = SiteRequestBuilder(url, SiteUrl.getReferer()).build()
                 val call = okHttpClient.newCall(request)

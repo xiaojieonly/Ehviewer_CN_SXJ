@@ -87,6 +87,26 @@ class EhTrafficGovernorTest {
     }
 
     @Test
+    fun `图片请求固定间隔放行`() {
+        val governor = EhTrafficGovernor(
+            pageIntervalMs = 1,
+            pageJitterMs = 0,
+            galleryIntervalMs = 1,
+            galleryJitterMs = 0,
+            imageIntervalMs = 150,
+            audit = logger(),
+        )
+
+        val t0 = System.currentTimeMillis()
+        assertTrue(governor.acquireImage(42, "https://ehgt.org/x.jpg"))
+        assertTrue(governor.acquireImage(42, "https://ehgt.org/y.jpg"))
+        val elapsed = System.currentTimeMillis() - t0
+
+        assertTrue(elapsed >= 120, "图片间隔应 >=150ms，实测 ${elapsed}ms")
+        assertEquals(150L, governor.imageInterval())
+    }
+
+    @Test
     fun `关闭审计开关时不写文件`() {
         val audit = logger(enabled = false)
         val governor = EhTrafficGovernor(
