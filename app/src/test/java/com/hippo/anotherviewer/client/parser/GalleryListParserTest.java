@@ -88,12 +88,12 @@ public class GalleryListParserTest {
       // namespace:tag 后回填 simpleTags。这条断言曾经是注释掉的，导致
       // 「列表行 simpleTags 恒为 null」这个缺陷长期没被发现——规则引擎的
       // 标签谓词因此全部失明（includeTags 落到 AMBIGUOUS、excludeTags 静默放行）。
-      assertNotNull(gi.simpleTags, "列表行必须带标签：" + gi.title);
-      assertTrue(gi.simpleTags.length > 0, "标签不该是空数组：" + gi.title);
+      assertNotNull("列表行必须带标签：" + gi.title, gi.simpleTags);
+      assertTrue("标签不该是空数组：" + gi.title, gi.simpleTags.length > 0);
       // 完整形态是 namespace:tag，规则引擎按冒号切分命名空间。
       assertTrue(
-          Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")),
-          "至少应有带命名空间的标签：" + Arrays.toString(gi.simpleTags));
+          "至少应有带命名空间的标签：" + Arrays.toString(gi.simpleTags),
+          Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")));
 
 //      assertNotEquals(0, gi.category);
 //      assertNotEquals(SiteUtils.UNKNOWN, gi.category);
