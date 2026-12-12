@@ -2,6 +2,7 @@ package com.hippo.anotherviewer.web.processing
 
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.processing.ep.EpException
+import com.hippo.anotherviewer.web.processing.providers.ProcessingProviderCatalog
 import com.hippo.anotherviewer.web.service.DownloadDirIndex
 import com.hippo.anotherviewer.web.service.GalleryLookupService
 import kotlinx.coroutines.*
@@ -48,7 +49,12 @@ class ImageProcessingService(
     private val config: SiteCoreConfigProperties,
     @Value("\${anotherviewer.processing.concurrency:1}") private val concurrency: Int,
     @Value("\${anotherviewer.processing.task-ttl-ms:600000}") private val taskTtlMs: Long,
-    @Value("\${anotherviewer.processing.max-tasks:100}") private val maxTasks: Int
+    @Value("\${anotherviewer.processing.max-tasks:100}") private val maxTasks: Int,
+    /**
+     * 配置驱动的处理能力目录（providers 包 registry 实现）；null = 未装配目录，
+     * 沿用 Spring 注入的 [processors]（旧测试/旧装配路径行为不变）。
+     */
+    private val catalog: ProcessingProviderCatalog? = null
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(ImageProcessingService::class.java)
 
@@ -471,8 +477,15 @@ class ImageProcessingService(
         cancelRequests.remove(taskId)
     }
 
+    /**
+     * 当前生效的处理器列表：装配了配置驱动目录（[catalog]）时以目录为准
+     * （registry 已包含内置 EntryPoint/Noop，并按 priority 排序），否则退回
+     * Spring 注入的 [processors]。只读、不做过滤，供选择/可用性判断复用。
+     */
+    private fun allProcessors(): List<ImageProcessor> = catalog?.processors() ?: processors
+
     private fun selectProcessor(type: ProcessingType): ImageProcessor? {
-        return processors.firstOrNull { it.isAvailable() && type in it.capabilities }
+        return allProcessors().firstOrNull { it.isAvailable() && type in it.capabilities }
     }
 
     /**
@@ -486,7 +499,7 @@ class ImageProcessingService(
     fun availableNonNoopProcessorId(): String? = availableNonNoopProcessor()?.id
 
     private fun availableNonNoopProcessor(): ImageProcessor? =
-        processors.firstOrNull { it.id != NoopProcessor.PROCESSOR_ID && it.isAvailable() }
+        allProcessors().firstOrNull { it.id != NoopProcessor.PROCESSOR_ID && it.isAvailable() }
 
     /**
      * D18 输入解析：优先 App 推送下载目录（DownloadDirIndex 索引，命中即实际

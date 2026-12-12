@@ -84,6 +84,49 @@ anotherviewer:
     automation:
       # 定期补跑扫描心跳（实际触发间隔由 serverConfig periodic_interval_minutes 控制）。
       scan-interval-ms: 60000
+    # ── 外部自部署图像应用（GenericExternalImageProcessor）────────────────────────
+    # 默认不启用任何真实地址：下面整段保持注释，仅作为配置示例。取消注释并改成自己的
+    # 服务地址后，ProcessingProviderRegistry 会把它们追加在内置 processor 之后，
+    # priority 数值小的先尝试；capabilities 为空或 base-url 缺失的条目会被忽略并记录原因。
+    # 请求形态（request.encoding）：multipart | base64-json；
+    # 响应形态（request.response）：bytes | json-base64 | json-url（json-url 会自动跟随 302）；
+    # json-base64 / json-url 必须配 response-path（点号路径，数组下标可用数字段）。
+    # 自部署应用若使用非标准路径/字段名，改 image-field、scale-field、noise-field、fields 即可。
+    # providers:
+    #   # 示例 1：waifu2x / Real-ESRGAN 一类超分服务——multipart 上传，直接返回图片字节。
+    #   - id: waifu2x
+    #     kind: WAIFU2X
+    #     base-url: http://127.0.0.1:5000/api/upscale
+    #     capabilities: [UPSCALE_2X, UPSCALE_4X, DENOISE_UPSCALE]
+    #     priority: 10
+    #     timeout-ms: 120000
+    #     health-url: /health
+    #     request:
+    #       method: POST
+    #       encoding: multipart
+    #       image-field: file
+    #       scale-field: scale
+    #       noise-field: noise
+    #       fields:
+    #         format: png
+    #       response: bytes
+    #
+    #   # 示例 2：rembg / IOPaint 一类返回结果地址的服务——base64-json 请求，json-url 响应。
+    #   - id: rembg
+    #     kind: GENERIC_JSON
+    #     base-url: http://127.0.0.1:7000/api/remove
+    #     capabilities: [REMOVE_BG]
+    #     priority: 20
+    #     timeout-ms: 60000
+    #     request:
+    #       encoding: base64-json
+    #       image-field: image
+    #       fields:
+    #         model: u2net
+    #       response: json-url
+    #       response-path: data.url
+    #       headers:
+    #         Authorization: Bearer change-me
   smb:
     enabled: false
   security:
