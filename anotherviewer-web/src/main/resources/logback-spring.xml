@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  日志按自然天分文件（2026-12-12，供 LLM/人工按天审查分析）：
+  - 应用日志：data-dir/logs/server-yyyy-MM-dd.log（本文件；每天零点自动切换）
+  - 抓取审计：data-dir/logs/crawl-audit-yyyy-MM-dd.jsonl（CrawlAuditLogger）
+  - 原始 HTML：data-dir/logs/crawl-raw/yyyy-MM-dd/
+  - 访问日志：data-dir/logs/access.yyyy-MM-dd.log（Tomcat accesslog）
+  控制台输出保持不变（systemd/journald 仍可 journalctl 查看）。
+-->
+<configuration>
+    <!-- 与 application.yml 同源：anotherviewer.data-dir = ${ANOTHERVIEWER_DATA_DIR:./data} -->
+    <springProperty scope="context" name="DATA_DIR" source="anotherviewer.data-dir" defaultValue="./data"/>
+
+    <property name="LOG_DIR" value="${DATA_DIR}/logs"/>
+    <property name="LOG_PATTERN"
+              value="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{40} - %msg%n"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <charset>UTF-8</charset>
+            <pattern>${LOG_PATTERN}</pattern>
+        </encoder>
+    </appender>
+
+    <!--
+      不设置 <file>：直接写到 fileNamePattern 解析出的当日文件，零点后自动切换，
+      天然得到 server-2026-12-12.log 这种按自然天命名的文件（不压缩，便于直接读）。
+    -->
+    <appender name="DAILY" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_DIR}/server-%d{yyyy-MM-dd}.log</fileNamePattern>
+            <maxHistory>90</maxHistory>
+            <totalSizeCap>50GB</totalSizeCap>
+            <cleanHistoryOnStart>false</cleanHistoryOnStart>
+        </rollingPolicy>
+        <encoder>
+            <charset>UTF-8</charset>
+            <pattern>${LOG_PATTERN}</pattern>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="DAILY"/>
+    </root>
+</configuration>

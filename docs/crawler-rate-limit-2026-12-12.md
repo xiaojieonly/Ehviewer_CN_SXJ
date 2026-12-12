@@ -103,6 +103,31 @@ jq -c 'select(.event=="gallery_detail") | {gid,title,size,favoriteCount,tags}' "
 find /srv/anotherviewer/data/logs/crawl-raw -name '*.html' | tail
 ```
 
+### 4.2 日志按自然天分文件（便于 LLM/人工按天审查）
+
+四类日志全部按自然天切分，命名统一带日期，取某一天直接按后缀找文件：
+
+| 日志 | 路径 | 切分方式 |
+| --- | --- | --- |
+| 应用日志 | `${anotherviewer.data-dir}/logs/server-yyyy-MM-dd.log` | `logback-spring.xml` 日滚动，不压缩 |
+| 抓取审计 | `${anotherviewer.data-dir}/logs/crawl-audit-yyyy-MM-dd.jsonl` | 写日志时按 `LocalDate.now()` 换文件 |
+| 原始 HTML | `${anotherviewer.data-dir}/logs/crawl-raw/yyyy-MM-dd/` | 落盘时按日期建目录 |
+| 访问日志 | `${anotherviewer.data-dir}/logs/access.yyyy-MM-dd.log` | Tomcat accesslog 日滚动 |
+
+- 应用日志保留 90 天、总容量上限 50GB；访问日志保留 30 天；审计 JSONL 与原始 HTML 不自动清理
+  （NVMe 容量充足，需要时按 `find -mtime` 归档）。
+- 给 LLM 做单日审查时，把当天三类文件一起给它即可：
+
+```bash
+D=2026-12-12
+DATA=/srv/anotherviewer/data/logs
+cat "$DATA/server-$D.log" "$DATA/crawl-audit-$D.jsonl"   # 文本 + 结构化事件
+find "$DATA/crawl-raw/$D" -name '*.html' | wc -l         # 当天归档页数
+```
+
+- 零点切换是无损的：应用日志由 logback 在跨天首条日志时切到新文件；审计 JSONL 同理；
+  HTML 目录按写入时刻日期建目录，不存在跨天混写。
+
 ## 5. 封禁协同
 
 - 总闸不替代 `EhAvailabilityService`：EH 判定 DOWN（含封禁）时调用方照旧
