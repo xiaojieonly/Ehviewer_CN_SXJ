@@ -1,0 +1,28 @@
+{
+  "gmetadata": [
+    {
+      "gid": 100,
+      "token": "aaaaaaaaaa",
+      "title": "Valid Gallery",
+      "title_jpn": "有効なギャラリー",
+      "category": "Manga",
+      "thumb": "https://example.com/thumb/100.jpg",
+      "uploader": "uploader1",
+      "posted": "1700000000",
+      "rating": "4.5",
+      "filecount": "42",
+      "tags": ["language:english", "parody:test"]
+    },
+    {
+      "gid": 200,
+      "error": "This gallery is unavailable"
+    },
+    {
+      "gid": 300
+    },
+    {
+      "gid": 999,
+      "title": "Not requested"
+    }
+  ]
+}
