@@ -70,6 +70,10 @@ class SubscriptionBackfillService(
     private val metaCache: SubscriptionMetaCacheService,
     /** EH 可用性/封禁状态：封禁页识别与到期自动恢复。 */
     private val availability: EhAvailabilityService,
+    /** 抓取节奏总闸（真实用户速率）：列表页逐页放行。 */
+    private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
+    /** 本地抓取审计流水（JSONL）：列表页结果供事后 review。 */
+    private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionBackfillService::class.java)
@@ -116,6 +120,7 @@ class SubscriptionBackfillService(
     ): BackfillResult {
         val rule = ruleRepository.findById(ruleId).orElse(null)
             ?: return emptyResult(ruleId, "RULE_NOT_FOUND")
+        if (availability.isBlocked()) return emptyResult(ruleId, "EH_UNAVAILABLE")
 
         runCatching { sessionManager.requireValidSession() }.onFailure {
             return emptyResult(ruleId, "SESSION_INVALID")
@@ -153,6 +158,10 @@ class SubscriptionBackfillService(
 
         while (nextUrl != null && pagesScanned < maxPages) {
             val url = nextUrl
+            if (governor?.acquirePage("backfill_list", url = url) == false) {
+                stoppedReason = "INTERRUPTED"
+                break
+            }
             val result = runCatching {
                 SiteEngine.getGalleryList(null, sessionManager.okHttpClient, url, ruleMode(rule))
             }.getOrElse { t ->
@@ -169,6 +178,14 @@ class SubscriptionBackfillService(
                 break
             }
             pagesScanned++
+            audit?.log(
+                "list_page",
+                "ruleId" to rule.id,
+                "url" to url,
+                "items" to (result.galleryInfoList?.size ?: 0),
+                "gids" to (result.galleryInfoList ?: emptyList()).map { it.gid },
+                "backfill" to true,
+            )
 
             val items = result.galleryInfoList ?: emptyList()
             if (items.isEmpty()) {

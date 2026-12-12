@@ -36,6 +36,8 @@ class GalleryLookupService(
     private val favoriteRepository: LocalFavoriteInfoRepository,
     private val sessionManager: SiteSessionManager,
     private val availability: EhAvailabilityService,
+    /** EH 抓取速率总闸（真实用户节奏）：详情/预览/页请求全部经此放行。 */
+    private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
 ) {
     private val client get() = sessionManager.okHttpClient
 
@@ -103,6 +105,7 @@ class GalleryLookupService(
         if (page in 1..previewSet.size()) {
             // Fast path: the first detail page's preview set (20/40 entries).
             val pageUrl = previewSet.getPageUrlAt(page - 1)
+            pace("page", gid)
             val result = SiteEngine.getGalleryPage(null, client, pageUrl, gid, token)
             return result.imageUrl
         }
@@ -113,11 +116,13 @@ class GalleryLookupService(
         val detailPageIndex = (page - 1) / perPage
         if (detailPageIndex <= 0) throw SiteException("Invalid page.")
         val pagedUrl = SiteUrl.getGalleryDetailUrl(gid, token) + "?p=" + detailPageIndex
+        pace("preview", gid)
         val paged = SiteEngine.getPreviewSet(null, client, pagedUrl)
         val pagedSet = paged.first
         val idx = (page - 1) % perPage
         if (idx >= pagedSet.size()) throw SiteException("Invalid page.")
         val pageUrl = pagedSet.getPageUrlAt(idx)
+        pace("page", gid)
         val result = SiteEngine.getGalleryPage(null, client, pageUrl, gid, token)
         return result.imageUrl
     }
@@ -134,6 +139,7 @@ class GalleryLookupService(
         detailCache.getIfPresent(gid)?.let { return it }
         if (token.isNullOrBlank()) return null
         return try {
+            pace("detail", gid)
             val detail = SiteEngine.getGalleryDetail(null, client, SiteUrl.getGalleryDetailUrl(gid, token))
             detailCache.put(gid, detail)
             detail
@@ -156,6 +162,7 @@ class GalleryLookupService(
         if (token.isNullOrBlank()) return null
         return try {
             val url = SiteUrl.getGalleryDetailUrl(gid, token, 0, allComments)
+            pace("detail", gid)
             val detail = SiteEngine.getGalleryDetail(null, client, url)
             detailCache.put(gid, detail)
             detail
@@ -176,6 +183,7 @@ class GalleryLookupService(
         if (availability.isBlocked()) throw EhUnavailableException()
         val cached = detailCache.getIfPresent(gid)
         if (cached != null) return cached
+        pace("detail", gid)
         val detail = SiteEngine.getGalleryDetail(null, client, SiteUrl.getGalleryDetailUrl(gid, token))
         detailCache.put(gid, detail)
         return detail
@@ -192,4 +200,10 @@ class GalleryLookupService(
         } catch (e: Exception) {
             null
         }
+
+    /** 经速率总闸放行一次 EH 页面请求；等待被中断时中止本次抓取。 */
+    private fun pace(kind: String, gid: Long) {
+        val gate = governor ?: return
+        if (!gate.acquirePage(kind, gid)) throw InterruptedException("crawl pacing interrupted")
+    }
 }

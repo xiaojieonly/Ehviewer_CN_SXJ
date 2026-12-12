@@ -58,6 +58,10 @@ class SubscriptionRefreshService(
     private val blockFilterService: BlockFilterService,
     /** 元数据缓存：先缓存再筛选（本地评估不额外请求 EH）。 */
     private val metaCache: SubscriptionMetaCacheService,
+    /** 抓取节奏总闸（真实用户速率）：列表页逐页放行。 */
+    private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
+    /** 本地抓取审计流水（JSONL）：列表页结果供事后 review。 */
+    private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
 ) {
 
     private val logger = LoggerFactory.getLogger(SubscriptionRefreshService::class.java)
@@ -181,6 +185,10 @@ class SubscriptionRefreshService(
         while (nextUrl != null && pagesFetched < MAX_PAGES_PER_ROUND) {
             if (!budget.canFetch()) break
             val url = nextUrl
+            if (governor?.acquirePage("list", url = url) == false) {
+                logger.warn("规则 {} 抓取节奏等待被中断，结束本轮", rule.id)
+                break
+            }
             val result = runCatching {
                 SiteEngine.getGalleryList(null, sessionManager.okHttpClient, url, ruleMode(rule))
             }.getOrElse { t ->
@@ -193,6 +201,13 @@ class SubscriptionRefreshService(
             }
             budget.recordFetch()
             pagesFetched++
+            audit?.log(
+                "list_page",
+                "ruleId" to rule.id,
+                "url" to url,
+                "items" to (result.galleryInfoList?.size ?: 0),
+                "gids" to (result.galleryInfoList ?: emptyList()).map { it.gid },
+            )
 
             val items = result.galleryInfoList ?: emptyList()
             if (items.isEmpty()) break // 无更多结果

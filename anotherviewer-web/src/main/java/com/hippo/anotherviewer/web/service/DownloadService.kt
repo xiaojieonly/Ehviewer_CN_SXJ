@@ -99,6 +99,11 @@ class DownloadService(
     private val galleryTagService: GalleryTagService? = null,
     // 评论落库（2026-12-06）：下载完成异步抓一次，可空以便既有测试构造。
     private val galleryCommentService: GalleryCommentService? = null,
+    // 抓取节奏总闸（2026-12-12 真实用户速率要求）：页面请求间距与画廊开始
+    // 间距统一由 EhTrafficGovernor 放行。默认 null 仅为既有直构测试的源兼容。
+    private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
+    // 本地抓取审计流水（JSONL）：下载开始/结束事件，供事后 review。
+    private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(DownloadService::class.java)
 
@@ -130,16 +135,8 @@ class DownloadService(
             Thread(r, "download-delayed-actions").apply { isDaemon = true }
         }
 
-    /**
-     * EH 页面请求全局节流：搜索/详情/页 HTML 共用一个最小间隔，跨任务、跨
-     * 订阅共享。单靠每任务并发限制，在 2–3 个任务同时跑时仍会叠出高频页
-     * 请求（2026-12-11 实测：持续高频页请求直接吃到 IP 封禁）。
-     */
-    @Value("\${anotherviewer.download.min-page-request-interval-ms:1200}")
-    private var minPageRequestIntervalMs: Long = 1200
-
-    private val pageRequestLock = Any()
-    private var lastPageRequestAtMs = 0L
+    // 页面/画廊节流已收敛到 EhTrafficGovernor（全进程共享，含随机抖动）；
+    // 这里不再保留独立的最小间隔，避免两套节拍叠加出不可控的等待。
 
     /** 同一次封禁只排一个到期续跑动作。 */
     @Volatile
@@ -1070,6 +1067,7 @@ class DownloadService(
             tasks.remove(task.id, task)
             // 任务终态（完成/失败/取消/暂停）后索引可能过期：失效强制下一次访问重扫。
             downloadDirIndex.invalidate(task.gid)
+            audit?.log("gallery_download_end", "gid" to task.gid, "taskId" to task.id)
             task.finished.countDown()
         }
     }
@@ -1077,6 +1075,17 @@ class DownloadService(
     private fun runDownload(task: DownloadTask) {
         val downloadDir = File(task.downloadDir)
         downloadDir.mkdirs()
+
+        // 画廊级节奏：批量下载也要按「一分钟一部」的真人节奏错开开始。
+        if (governor?.acquireGallery(task.gid) == false) {
+            updateEntity(task.id) {
+                it.state = 0
+                it.error = "crawl pacing interrupted"
+            }
+            publishProgress(task, 0, 0, 0)
+            return
+        }
+        audit?.log("gallery_download_start", "gid" to task.gid, "taskId" to task.id)
 
         val existingTotal = downloadRepository.findById(task.id)
             .map { it.total }.orElse(0)
@@ -1895,19 +1904,11 @@ class DownloadService(
      * callers must NOT treat that as a 1-page gallery.
      */
     /**
-     * 页面请求节流：等待到距离上一次页请求不足 [minPageRequestIntervalMs] 之后
-     * 再放行。返回 false 表示等待被中断（调用方应尽快退出）。
+     * 页面请求节流：交由全局 [EhTrafficGovernor] 按真实用户节奏放行。
+     * 返回 false 表示等待被中断（调用方应尽快退出）。
      */
-    private fun pacePageRequest(): Boolean {
-        val interval = minPageRequestIntervalMs
-        if (interval <= 0) return true
-        synchronized(pageRequestLock) {
-            val wait = lastPageRequestAtMs + interval - System.currentTimeMillis()
-            if (wait > 0 && !sleepQuietly(wait)) return false
-            lastPageRequestAtMs = System.currentTimeMillis()
-        }
-        return true
-    }
+    private fun pacePageRequest(kind: String, gid: Long): Boolean =
+        governor?.acquirePage(kind, gid) ?: true
 
     /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
     private fun scheduleResumeAfterBan() {
@@ -1941,7 +1942,7 @@ class DownloadService(
     private fun fetchPageCount(gid: Long, token: String): Int? {
         for (attempt in 0 until 3) {
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
-            if (!pacePageRequest()) return null
+            if (!pacePageRequest("page_count", gid)) return null
             val count = try {
                 galleryLookup.fetchPageCount(gid, token)
             } catch (e: Exception) {
@@ -1960,7 +1961,7 @@ class DownloadService(
     private fun fetchImageUrl(task: DownloadTask, page: Int): String? {
         for (attempt in 0 until 3) {
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
-            if (!pacePageRequest()) return null
+            if (!pacePageRequest("page_url", task.gid)) return null
             return try {
                 galleryLookup.fetchImageUrl(task.gid, task.token, page)
             } catch (e: Exception) {

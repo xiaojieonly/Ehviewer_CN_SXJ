@@ -46,6 +46,18 @@ spring:
 
 anotherviewer:
   data-dir: ${ANOTHERVIEWER_DATA_DIR:./data}
+  # 抓取节奏（2026-12-12）：让爬虫接近真人浏览速率以降低 EH 风控概率。
+  # 每次 EH 页面请求（列表/详情/预览页）之间至少 page-interval + 随机
+  # page-jitter；每个下载画廊开始之间至少 gallery-interval + gallery-jitter。
+  # 抓取流水按天落 data-dir/logs/crawl-audit-*.jsonl，供事后 review。
+  crawler:
+    page-interval-ms: 3000
+    page-jitter-ms: 2000
+    gallery-interval-ms: 30000
+    gallery-jitter-ms: 10000
+    audit-enabled: true
+    # audit-dir 缺省 = ${anotherviewer.data-dir}/logs，显式覆盖示例：
+    # audit-dir: /srv/anotherviewer/data/logs
   download:
     path: ${anotherviewer.data-dir}/downloads
     cache-path: ${anotherviewer.data-dir}/cache
