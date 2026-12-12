@@ -1,6 +1,8 @@
 package com.hippo.anotherviewer.web.crawler
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.hippo.anotherviewer.client.data.GalleryDetail
+import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import jakarta.annotation.PreDestroy
 import org.slf4j.LoggerFactory
@@ -29,6 +31,9 @@ import java.time.LocalDate
  *  - `gallery_end`：画廊处理结束（gid/taskId/state）
  *  - `list_page`：列表页抓取结果（ruleId/items/gids）
  *  - `page_wait_interrupted`：等待节流时被中断（抓取中止）
+ *  - `list_item`：列表页单条候选的元数据快照（筛选前记录，便于事后 review）
+ *  - `gallery_detail`：详情页解析结果快照（标签组/收藏数/大小）
+ *  - `raw_page`：原始 HTML 归档（path/bytes/url）
  *
  * 默认目录 `${anotherviewer.data-dir}/logs/crawl-audit-yyyy-MM-dd.jsonl`；
  * 写失败只告警不回抛——审计日志绝不能影响抓取主链路。
@@ -82,6 +87,53 @@ class CrawlAuditLogger(
                 logger.warn("crawl audit 写入失败（{}）：{}", auditDir, e.message)
             }
         }
+    }
+
+    /** 列表页单条候选的完整元数据快照（筛选前记录，便于事后 review 与换规则重筛）。 */
+    fun logItem(context: String, ruleId: Long?, info: GalleryInfo, url: String? = null) {
+        log(
+            "list_item",
+            "context" to context,
+            "ruleId" to ruleId,
+            "gid" to info.gid,
+            "token" to info.token,
+            "title" to info.title,
+            "titleJpn" to info.titleJpn,
+            "category" to info.category,
+            "posted" to info.posted,
+            "uploader" to info.uploader,
+            "rating" to info.rating,
+            "pages" to info.pages,
+            "language" to info.simpleLanguage,
+            "tags" to info.simpleTags?.toList(),
+            "url" to url,
+        )
+    }
+
+    /** 详情页抓取结果快照（标签组/收藏数/大小等）。 */
+    fun logDetail(context: String, detail: GalleryDetail, url: String? = null) {
+        log(
+            "gallery_detail",
+            "context" to context,
+            "gid" to detail.gid,
+            "token" to detail.token,
+            "title" to detail.title,
+            "titleJpn" to detail.titleJpn,
+            "category" to detail.category,
+            "posted" to detail.posted,
+            "uploader" to detail.uploader,
+            "rating" to detail.rating,
+            "pages" to detail.pages,
+            "language" to (detail.language ?: detail.simpleLanguage),
+            "size" to detail.size,
+            "favoriteCount" to detail.favoriteCount,
+            "torrentCount" to detail.torrentCount,
+            "tags" to detail.tags?.map { g ->
+                g.groupName + ":" + (0 until g.size()).joinToString(" ") { g.getTagAt(it) }
+            },
+            "simpleTags" to detail.simpleTags?.toList(),
+            "url" to url,
+        )
     }
 
     /** 当前生效的日志文件（测试与运维排查用；未启用时返回 null）。 */

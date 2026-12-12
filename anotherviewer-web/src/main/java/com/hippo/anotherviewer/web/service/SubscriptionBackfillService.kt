@@ -188,6 +188,12 @@ class SubscriptionBackfillService(
             )
 
             val items = result.galleryInfoList ?: emptyList()
+            items.forEach { info ->
+                audit?.logItem(
+                    "backfill", rule.id, info,
+                    com.hippo.anotherviewer.client.SiteUrl.getGalleryDetailUrl(info.gid, info.token),
+                )
+            }
             if (items.isEmpty()) {
                 stoppedReason = "END_OF_LIST"
                 finished = true

@@ -56,6 +56,9 @@ anotherviewer:
     gallery-interval-ms: 30000
     gallery-jitter-ms: 10000
     audit-enabled: true
+    # 完整内容快照：列表每条候选 + 详情解析结果写 JSONL；原始 HTML 按天归档。
+    raw-html: true
+    raw-dir: ${anotherviewer.data-dir}/logs/crawl-raw
     # audit-dir 缺省 = ${anotherviewer.data-dir}/logs，显式覆盖示例：
     # audit-dir: /srv/anotherviewer/data/logs
   download:

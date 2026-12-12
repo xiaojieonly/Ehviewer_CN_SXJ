@@ -54,6 +54,9 @@
 | `gallery_start` | 开始一个画廊下载 | gid、waitMs、intervalMs |
 | `gallery_download_start` / `gallery_download_end` | 下载任务生命周期 | gid、taskId |
 | `list_page` | 列表页抓取结果 | ruleId、url、items、gids[]、backfill |
+| `list_item` | 列表页每条候选的完整元数据快照（筛选前记录） | ruleId、gid、token、title、titleJpn、category、posted、uploader、rating、pages、language、tags[]、url |
+| `gallery_detail` | 详情页解析结果快照 | gid、title、tags[]（ns:tag）、size、favoriteCount、torrentCount、pages、url |
+| `raw_page` | 原始 HTML 归档 | kind(detail/list/page/preview)、gid、url、path、bytes |
 
 - Review 示例：
 
@@ -67,6 +70,37 @@ jq -r 'select(.event=="page_request") | [.ts,.kind,.gid,.waitMs] | @tsv' "$LOG" 
 jq -c 'select(.gid==1234567)' "$LOG"
 # 抓了哪些列表页、结果数量
 jq -c 'select(.event=="list_page") | {ts,ruleId,items,url}' "$LOG"
+```
+
+### 4.1 完整内容快照与原始 HTML 归档
+
+- 列表页每条候选在**筛选前**落一条 `list_item`（含 simpleTags/标题/页数等），
+  之后即使被规则拒掉也能在本地复盘中看到，换规则重筛不必再拉列表。
+- 详情页解析成功落一条 `gallery_detail`（含标签组、收藏数、大小等）。
+- 原始 HTML 归档：`${anotherviewer.data-dir}/logs/crawl-raw/yyyy-MM-dd/<epochMs>-<kind>-<gid>.html`，
+  只归档 e-hentai/exhentai 的 GET text/html 响应（列表/详情/页预览），单页上限 8MB。
+- 开关（`application.yml`）：
+
+```yaml
+anotherviewer:
+  crawler:
+    raw-html: true          # 原始 HTML 归档；false 关闭
+    raw-dir: ${anotherviewer.data-dir}/logs/crawl-raw
+```
+
+- 体积参考：列表页 60–120KB、详情页 80–200KB、页预览 ~60KB/页；按 3–5s/页的节奏，
+  满负荷约 1–2GB/天，NVMe 上可按周归档。关闭 `raw-html` 后仅保留 JSONL 快照
+  （单条约 1–3KB）。
+- 复盘示例：
+
+```bash
+LOG=/srv/anotherviewer/data/logs/crawl-audit-$(date +%F).jsonl
+# 某规则今天抓到的候选（标题 + 标签 + 页数）
+jq -r 'select(.event=="list_item" and .ruleId==7) | [.gid,.title,(.tags|join(","))] | @tsv' "$LOG" | head
+# 详情快照
+jq -c 'select(.event=="gallery_detail") | {gid,title,size,favoriteCount,tags}' "$LOG" | head -3
+# 原始 HTML 归档清单（按天）
+find /srv/anotherviewer/data/logs/crawl-raw -name '*.html' | tail
 ```
 
 ## 5. 封禁协同

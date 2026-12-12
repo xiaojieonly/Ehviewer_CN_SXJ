@@ -38,6 +38,8 @@ class GalleryLookupService(
     private val availability: EhAvailabilityService,
     /** EH 抓取速率总闸（真实用户节奏）：详情/预览/页请求全部经此放行。 */
     private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
+    /** 抓取审计流水（详情页快照）。 */
+    private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
 ) {
     private val client get() = sessionManager.okHttpClient
 
@@ -185,6 +187,7 @@ class GalleryLookupService(
         if (cached != null) return cached
         pace("detail", gid)
         val detail = SiteEngine.getGalleryDetail(null, client, SiteUrl.getGalleryDetailUrl(gid, token))
+        audit?.logDetail("detail", detail, SiteUrl.getGalleryDetailUrl(gid, token))
         detailCache.put(gid, detail)
         return detail
     }

@@ -50,6 +50,9 @@ class SiteSessionManager(
     // v4（WP2）：ehSession 行同样服务器统一打戳（saveSessionSnapshot/墓碑/LWW 胜/登出）。
     // 可空缺省仅为既有直构测试的源兼容保留——null 时回退墙钟（System.currentTimeMillis()）。
     private val syncClock: SyncClock? = null,
+    /** 抓取审计流水与原始 HTML 归档（可空：测试直构时保持默认关闭）。 */
+    private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
+    private val rawArchive: com.hippo.anotherviewer.web.crawler.CrawlRawArchive? = null,
 ) {
 
     /** v4 打戳助手：有 SyncClock 走服务器单调时钟，直构测试场景回落墙钟。 */
@@ -80,6 +83,9 @@ class SiteSessionManager(
             // fingerprint is admitted (see CurlSiteExecutor). Application
             // interceptor: it manages cookies itself, so it must sit before
             // OkHttp's BridgeInterceptor (which would otherwise override them).
+            // 原始 HTML 归档必须在 CurlSiteExecutor 外层（先注册）：站点流量由 curl
+            // 合成响应，只有外层拦截器才看得到最终 body。
+            .addInterceptor(com.hippo.anotherviewer.web.crawler.CrawlRawCaptureInterceptor(rawArchive))
             .addInterceptor(CurlSiteExecutor(cookieStore, proxy = { proxyManager.activeProxy() }))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)

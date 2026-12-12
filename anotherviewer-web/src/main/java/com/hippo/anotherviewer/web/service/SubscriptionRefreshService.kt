@@ -210,6 +210,12 @@ class SubscriptionRefreshService(
             )
 
             val items = result.galleryInfoList ?: emptyList()
+            items.forEach { info ->
+                audit?.logItem(
+                    "refresh", rule.id, info,
+                    com.hippo.anotherviewer.client.SiteUrl.getGalleryDetailUrl(info.gid, info.token),
+                )
+            }
             if (items.isEmpty()) break // 无更多结果
             var processedThisPage = 0
             for (info in items) {
