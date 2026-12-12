@@ -630,7 +630,7 @@
     <string name="settings_about_declaration" translatable="false">AnotherViewer</string>
     <string name="settings_about_declaration_summary">AnotherViewer は E-Hentai.org と一切の関係がございません。</string>
     <string name="settings_about_author">開発者</string>
-    <string name="settings_about_author_summary" translatable="false">PegionFish &lt;<email>&gt;</string>
+    <string name="settings_about_author_summary" translatable="false">PegionFish &lt;PegionFish$users.noreply.github.com&gt;</string>
     <string name="settings_about_telegram" translatable="false">Telegram</string>
     <string name="settings_about_latest_release">最新バージョン</string>
     <string name="settings_about_website">サイト</string>

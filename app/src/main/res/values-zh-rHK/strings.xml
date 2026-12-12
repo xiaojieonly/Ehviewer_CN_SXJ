@@ -713,7 +713,7 @@
     <string name="settings_about_declaration" translatable="false">AnotherViewer</string>
     <string name="settings_about_declaration_summary">AnotherViewer 與 E-Hentai.org 無任何聯繫</string>
     <string name="settings_about_author">作者</string>
-    <string name="settings_about_author_summary" translatable="false">PegionFish &lt;<email>&gt;</string>
+    <string name="settings_about_author_summary" translatable="false">PegionFish &lt;PegionFish$users.noreply.github.com&gt;</string>
     <string name="settings_about_telegram" translatable="false">Telegram</string>
     <string name="settings_about_latest_release">最新版本</string>
     <string name="settings_about_website">網站</string>
