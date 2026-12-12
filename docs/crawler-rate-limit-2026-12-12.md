@@ -114,8 +114,9 @@ find /srv/anotherviewer/data/logs/crawl-raw -name '*.html' | tail
 | 原始 HTML | `${anotherviewer.data-dir}/logs/crawl-raw/yyyy-MM-dd/` | 落盘时按日期建目录 |
 | 访问日志 | `${anotherviewer.data-dir}/logs/access.yyyy-MM-dd.log` | Tomcat accesslog 日滚动 |
 
-- 应用日志保留 90 天、总容量上限 50GB；访问日志保留 30 天；审计 JSONL 与原始 HTML 不自动清理
-  （NVMe 容量充足，需要时按 `find -mtime` 归档）。
+- 统一保留上限 90 天：应用日志由 logback `maxHistory` 清理；访问日志由 Tomcat `max-days` 清理；
+  审计 JSONL 与原始 HTML 由 `LogRetentionService` 每天 03:30（及启动时）删除 90 天前的按天产物。
+  保留期可通过 `anotherviewer.logs.retention-days` 调整。
 - 给 LLM 做单日审查时，把当天三类文件一起给它即可：
 
 ```bash
