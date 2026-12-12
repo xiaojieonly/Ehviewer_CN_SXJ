@@ -41,7 +41,15 @@ class Image private constructor(
         source?.let {
             var simpleSize: Int? = null
             if (source.available() > 10485760) {
-                simpleSize = source.available() / 10485760 + 1
+                // 先看宽高。雪碧图又宽又矮，按文件大小抽样会让 CSS 位移和像素对不齐。
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                val mark = source.channel.position()
+                BitmapFactory.decodeStream(source, null, bounds)
+                source.channel.position(mark)
+                val safeScreenHeight = screenHeight.coerceAtLeast(1)
+                if (bounds.outHeight > safeScreenHeight) {
+                    simpleSize = source.available() / 10485760 + 1
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val src = ImageDecoder.createSource(
@@ -57,12 +65,17 @@ class Image private constructor(
                                 if (hardware) ALLOCATOR_DEFAULT else ALLOCATOR_SOFTWARE
                             // Sadly we must use software memory since we need copy it to tile buffer, fuck glgallery
                             // Idk it will cause how much performance regression
+                            val safeScreenWidth = screenWidth.coerceAtLeast(1)
+                            val safeScreenHeight = screenHeight.coerceAtLeast(1)
                             val screenSize = min(
-                                info.size.width / screenWidth,
-                                info.size.height / screenHeight
+                                info.size.width / safeScreenWidth,
+                                info.size.height / safeScreenHeight
                             ).coerceAtLeast(1)
+                            // 矮图保持 1:1，位移才能按 CSS 像素裁切。只有高于屏幕的大图才按文件大小抽样。
+                            val fileSample =
+                                if (info.size.height > safeScreenHeight) (simpleSize ?: 1) else 1
                             decoder.setTargetSampleSize(
-                                max(screenSize, simpleSize ?: 1)
+                                max(screenSize, fileSample)
                             )
                             // Don't
                         }
@@ -76,10 +89,14 @@ class Image private constructor(
                                 inSampleSize = simpleSize
                             }
                             val bitmap = BitmapFactory.decodeStream(source, null, option)
+                            if (bitmap == null) {
+                                throw IllegalArgumentException("BitmapFactory.decodeStream 回退解码返回空")
+                            }
                             mObtainedDrawable =
-                                bitmap?.toDrawable(SiteApplication.getInstance().resources)
+                                bitmap.toDrawable(SiteApplication.getInstance().resources)
                         } else {
                             mObtainedDrawable = BitmapDrawable.createFromStream(source, null)
+                                ?: throw IllegalArgumentException("BitmapDrawable.createFromStream 回退解码返回空")
                         }
                     } catch (fallbackException: Exception) {
                         Analytics.recordException(fallbackException)
@@ -93,16 +110,20 @@ class Image private constructor(
                         inSampleSize = simpleSize
                     }
                     val bitmap = BitmapFactory.decodeStream(source, null, option)
+                    if (bitmap == null) {
+                        throw IllegalArgumentException("BitmapFactory.decodeStream 返回空")
+                    }
                     mObtainedDrawable =
                         BitmapDrawable(SiteApplication.getInstance().resources, bitmap)
                 } else {
                     mObtainedDrawable = BitmapDrawable.createFromStream(source, null)
+                        ?: throw IllegalArgumentException("BitmapDrawable.createFromStream 返回空")
                 }
             }
         }
         if (mObtainedDrawable == null) {
-            mObtainedDrawable = drawable!!
-//            throw IllegalArgumentException("数据解码出错")
+            mObtainedDrawable = drawable
+                ?: throw IllegalArgumentException("数据解码出错")
         }
     }
 
