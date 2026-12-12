@@ -202,7 +202,9 @@ public class GalleryListParser {
         try {
             Element itg = d.getElementsByClass("itg").first();
             Elements es;
-            assert itg != null;
+            if (itg == null) {
+                throw new ParseException("No gallery", body);
+            }
             if ("table".equalsIgnoreCase(itg.tagName())) {
                 es = itg.child(0).children();
             } else {
