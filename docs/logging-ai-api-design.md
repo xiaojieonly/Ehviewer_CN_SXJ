@@ -181,6 +181,9 @@ CREATE INDEX idx_audit_agg ON audit_event(aggregate_type, aggregate_id, id);
 | POST | `/ai/subscriptions/{id}/backfill` | 回溯（body: pages/maxPages/dryRun） | ops |
 | POST | `/ai/subscriptions/{id}/evaluate` | 离线批筛（body: batchSize/autoDownload/dryRun） | ops |
 | POST | `/ai/triage/run` | 跑一次 LLM 分诊（dryRun） | ops |
+| POST | `/ai/search` | 画廊搜索（body: q/tags/page/sort），返回 gid/token/标题/标签/token | read |
+| POST | `/ai/downloads` | 新增下载（gid 或 url；label/startNow），返回 downloadId | ops |
+| DELETE | `/ai/downloads/{id}` | 软删除下载（墓碑语义，支持 dryRun） | ops |
 | GET | `/ai/availability` | 当前 EH 状态、bannedUntil、最近探测 | read |
 | GET | `/ai/metrics` | 指标摘要（复用 `MetricsController` 计算） | read |
 | POST | `/ai/diagnostics/bundle` | 打包：日志窗口 + 脱敏配置 + 事件导出 + 指标 | admin |
@@ -215,6 +218,53 @@ bundle_diagnostics    -> POST /ai/diagnostics/bundle
 ```
 
 每个 tool 的 description 写清副作用与 dryRun 语义；MCP server 不缓存、不改语义，纯转发 + 401/403 透传。
+
+### 3.6 外部 Agent 操作面（搜索 / 下载 / 删除）
+
+目标形态：**平台不内置任何 LLM 适配**，外部 Agent（Claude、Cursor、自建 agent）拿 token 通过
+`/api/v1/ai/**` 完成搜索 → 评估 → 下载 → 管理，平台只提供数据、工具与审计。因此 API 面必须覆盖
+完整操作闭环，而不是只读观测：
+
+| 能力 | 端点 | 说明 |
+|---|---|---|
+| 搜索画廊 | `POST /ai/search` | 包装现有搜索（关键词/标签/分页），返回 `gid/token/title/simpleTags/pages/rating`，默认 pageSize=20 |
+| 新增下载 | `POST /ai/downloads` | body `{gid, token?, label?, startNow?}`；`token` 为空时由搜索接口返回，禁止让 Agent 猜 |
+| 启停/重试 | `POST /ai/downloads/{id}/start|pause|cancel` | 复用现有语义，返回最新 state |
+| 删除 | `DELETE /ai/downloads/{id}` | 软删（墓碑行，等 Android 端同步后物理清），必须 `ops` scope；支持 `?dryRun=true` |
+| 查队列 | `GET /ai/downloads/queue` | `(time,id)` 稳定排序，见 §4 |
+| 查结果 | `GET /ai/downloads/{id}` | state/pages/total/error，Agent 据此决定重试或放弃 |
+| 长任务 | `202 + jobId`，`GET /ai/jobs/{id}` | 回填/评估/批量下载一律异步，禁止 HTTP 长阻塞 |
+| 通知 | `webhook`（可选） | `download.done/fail` 事件回调，HMAC 签名，重试 3 次后落 `audit_event` |
+
+Agent 契约（写进 `docs/ai-api.md` + OpenAPI）：
+
+- **幂等**：`POST /ai/downloads` 对同 gid 天然幂等（已有语义）；其余写接口支持 `Idempotency-Key`。
+- **错误可行动**：4xx 返回稳定 `code` + 人类可读 `message` + `traceId`；503 表示上游 EH 不可达，
+  Agent 应退避而非重试风暴。
+- **破坏性操作**：`DELETE` 必须显式 `ops` scope，且响应带 `deleted:true` 与墓碑 id；默认建议 Agent 先
+  `dryRun=true` 核对目标。
+- **分页**：所有列表返回 `nextCursor`，禁止一次返回全库。
+- **速率**：写接口 20 req/min/token，超限 429 + `Retry-After`；平台侧下载并发仍受
+  `max-concurrent-galleries` 约束，Agent 不能绕过。
+- **审计**：每个 AI 调用写 `audit_event(category=ai, actor=ai:<label>)`，含目标 aggregate id。
+
+MCP 封装（`scripts/ai-mcp-server.mjs`）按"意图"策展，不做端点镜像：
+
+```
+search_galleries(q, tags, page)        -> POST /ai/search
+get_gallery(gid)                       -> GET /ai/gallery/{gid}（新增，读缓存/详情）
+queue_download(gid, startNow)          -> POST /ai/downloads
+download_status(id)                    -> GET /ai/downloads/{id}
+cancel_download(id)                    -> POST /ai/downloads/{id}/cancel
+delete_download(id, dryRun)            -> DELETE /ai/downloads/{id}
+list_subscriptions()                   -> GET /ai/subscriptions
+run_subscription(id, mode)             -> POST /ai/subscriptions/{id}/refresh|backfill
+search_logs(traceId, query)            -> GET /ai/logs/search
+```
+
+传输选 Streamable HTTP（服务端自持、可升级、可审计），stdio 仅作为本地开发者可选包；工具标注
+`readOnlyHint/destructiveHint/idempotentHint`，但安全控制放在服务端 scope 与审计上，不依赖客户端遵守
+提示。MCP server 不转发客户端 token 到平台（token 面向平台签发），避免 token passthrough。
 
 ## 4. 与本次崩溃/排序问题的关系
 
