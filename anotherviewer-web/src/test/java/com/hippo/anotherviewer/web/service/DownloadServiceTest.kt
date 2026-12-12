@@ -24,12 +24,17 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.mockito.ArgumentCaptor
+import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.times
 import org.springframework.context.ApplicationEventPublisher
+import org.springframework.data.domain.PageImpl
+import org.springframework.data.domain.Pageable
+import org.springframework.data.domain.Sort
 import org.springframework.dao.CannotAcquireLockException
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
@@ -232,6 +237,86 @@ class DownloadServiceTest {
         org.mockito.Mockito.verify(downloadRepository).findAllByDeletedFalse(
             com.hippo.anotherviewer.web.argThatK<org.springframework.data.domain.Pageable> { it.pageSize == 500 }
         )
+    }
+
+    @Test
+    fun `list sort keeps its primary key and appends an id tie-break`() {
+        // P0（2026-12-12）：time 是毫秒墙钟，同一毫秒批量加入的多行取值相同；
+        // SQL 层排序若只有 time 主键，SQLite 不保证并列行次序，翻页会漂移。
+        // 修复后每个分支末尾都追加 id 升序，且 time/title 主语义与未知值
+        // 回落 time_desc 的既有契约不变。
+        `when`(downloadRepository.findAllByDeletedFalse(any(Pageable::class.java)))
+            .thenReturn(PageImpl(emptyList<DownloadInfoEntity>()))
+        `when`(downloadRepository.countByDeletedFalse()).thenReturn(0L)
+        `when`(historyRepository.findByGidIn(any<Collection<Long>>())).thenReturn(emptyList())
+
+        fun ordersOf(sort: String): List<Pair<String, Sort.Direction>> {
+            // 清掉 stubbing 与上一次调用的记录，保证 verify 恰好看到本轮的仓库调用。
+            clearInvocations(downloadRepository)
+            var captured: Pageable? = null
+            service.listDownloads(sort = sort)
+            // 用 argThatK 在匹配时把 Pageable 抄出来：ArgumentCaptor.capture() 在
+            // Kotlin 非空参数位置会触发 checkNotNullExpressionValue，Mockito 的
+            // 契约返回值是 null，会误伤测试本身（captureK 的 returnsNotNull contract
+            // 在本模块对 T=Pageable 未生效）。
+            verify(downloadRepository).findAllByDeletedFalse(
+                argThatK<Pageable> { pageable ->
+                    captured = pageable
+                    true
+                }
+            )
+            val sortSpec = requireNotNull(captured).sort
+            return sortSpec.toList().map { it.property to it.direction }
+        }
+
+        assertEquals(
+            listOf("time" to Sort.Direction.DESC, "id" to Sort.Direction.ASC),
+            ordersOf("time_desc"),
+        )
+        assertEquals(
+            listOf("time" to Sort.Direction.ASC, "id" to Sort.Direction.ASC),
+            ordersOf("time_asc"),
+        )
+        assertEquals(
+            listOf("title" to Sort.Direction.ASC, "id" to Sort.Direction.ASC),
+            ordersOf("title_asc"),
+        )
+        assertEquals(
+            listOf("title" to Sort.Direction.DESC, "id" to Sort.Direction.ASC),
+            ordersOf("title_desc"),
+        )
+        // 未知取值仍回落默认 time_desc，只是多了末位 id 键。
+        assertEquals(
+            listOf("time" to Sort.Direction.DESC, "id" to Sort.Direction.ASC),
+            ordersOf("bogus"),
+        )
+    }
+
+    @Test
+    fun `regex page orders equal time rows by id so pages do not drift`() {
+        // 内存谓词页（regex 路径）与 SQL 层排序同口径：三条 time 完全相同的
+        // 行以乱序（id 3,1,2）进入比较器，tie-break 后必须稳定升序输出；
+        // 否则 offset 翻页会出现重复/漏行。
+        fun proj(id: Long): DownloadInfoRepository.TitleProjection =
+            object : DownloadInfoRepository.TitleProjection {
+                override val id: Long = id
+                override val title: String? = "Same"
+                override val titleJpn: String? = null
+                override val simpleTags: String? = null
+                override val time: Long = 1_700_000_000_000L
+            }
+
+        `when`(downloadRepository.findTitlesByLabel(any())).thenReturn(listOf(proj(3L), proj(1L), proj(2L)))
+        `when`(downloadRepository.findAllById(listOf(1L, 2L, 3L))).thenReturn(
+            listOf(1L, 2L, 3L).map {
+                DownloadInfoEntity().apply { id = it; gid = 100L + it; token = "t$it"; title = "Same" }
+            },
+        )
+        `when`(historyRepository.findByGidIn(any<Collection<Long>>())).thenReturn(emptyList())
+
+        val response = service.listDownloads(q = ".*", regex = true, sort = "time_desc")
+
+        assertEquals(listOf(1L, 2L, 3L), response.downloads.map { it.id })
     }
 
     @Test

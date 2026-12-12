@@ -376,15 +376,27 @@ class DownloadService(
         } else {
             Comparator.comparingLong<TitleProjection> { it.time }
         }
-        return if (desc) cmp.reversed() else cmp
+        // P0（2026-12-12）：末位 id 键做 tie-break（主键升序，不随 desc 翻转），
+        // 与 sortOf 的 SQL 层排序同口径——同一 time/title 的多行不再依输入顺序。
+        return (if (desc) cmp.reversed() else cmp).thenComparingLong { it.id }
     }
 
-    /** sort 参数 → Spring Data Sort；未知取值回落默认（time_desc）。 */
-    private fun sortOf(sort: String): Sort = when (sort) {
-        "time_asc" -> Sort.by(Sort.Direction.ASC, "time")
-        "title_asc" -> Sort.by(Sort.Direction.ASC, "title")
-        "title_desc" -> Sort.by(Sort.Direction.DESC, "title")
-        else -> Sort.by(Sort.Direction.DESC, "time")
+    /**
+     * sort 参数 → Spring Data Sort；未知取值回落默认（time_desc）。
+     *
+     * P0（2026-12-12）：每个分支都追加 `id` 升序 tie-break。`time` 是毫秒墙钟，
+     * 同一毫秒批量加入的多行取值相同；只按 time 排序时 SQLite 不保证并列行的
+     * 次序，翻页会漂移（同一行重复/漏出）。`id` 是自增主键、必然唯一且单调，
+     * 作为末位键即可给出确定顺序，time/title 的主语义不变。
+     */
+    private fun sortOf(sort: String): Sort {
+        val byId = Sort.by(Sort.Direction.ASC, "id")
+        return when (sort) {
+            "time_asc" -> Sort.by(Sort.Direction.ASC, "time").and(byId)
+            "title_asc" -> Sort.by(Sort.Direction.ASC, "title").and(byId)
+            "title_desc" -> Sort.by(Sort.Direction.DESC, "title").and(byId)
+            else -> Sort.by(Sort.Direction.DESC, "time").and(byId)
+        }
     }
 
     /** LIKE 通配符转义（与 repository 查询的 ESCAPE '\' 配对）。 */

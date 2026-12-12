@@ -169,32 +169,44 @@ class SubscriptionMetaCacheService(
                 examined++
                 afterGid = meta.gid
                 val info = meta.toGalleryInfo()
-                val verdict = ruleEngine.evaluate(info, params)
-                when (verdict.verdict) {
-                    SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
-                        accepted++
-                        if (autoDownload) {
-                            val rowId = tryAutoDownload(rule, info)
+                // P0（2026-12-12）：单条失败隔离。tryAutoDownload 原本只对
+                // startDownload 做了 runCatching，addDownload / recordDecision
+                // 抛错会冒泡出循环，把整批离线批筛打成 500。这里逐条兜底：失败
+                // 记日志（ruleId / gid / 异常消息）后继续下一条，成功路径语义不变。
+                // 失败条目没有写 triage_decision → 仍是 pending，下一批会重试。
+                try {
+                    val verdict = ruleEngine.evaluate(info, params)
+                    when (verdict.verdict) {
+                        SubscriptionRuleEngine.RuleVerdict.ACCEPT -> {
+                            accepted++
+                            if (autoDownload) {
+                                val rowId = tryAutoDownload(rule, info)
+                                if (rowId != null) downloadsStarted++
+                                recordDecision(rule, info, verdict, "ACCEPT", 1.0f, rowId)
+                            } else {
+                                recordDecision(rule, info, verdict, "ACCEPT", 1.0f, null)
+                            }
+                        }
+                        SubscriptionRuleEngine.RuleVerdict.REJECT -> {
+                            rejected++
+                            recordDecision(rule, info, verdict, "REJECT", 1.0f, null)
+                        }
+                        SubscriptionRuleEngine.RuleVerdict.AMBIGUOUS -> {
+                            ambiguous++
+                            val rowId = if (policy == AmbiguousPolicy.SKIP || !autoDownload) {
+                                null
+                            } else {
+                                tryAutoDownload(rule, info)
+                            }
                             if (rowId != null) downloadsStarted++
-                            recordDecision(rule, info, verdict, "ACCEPT", 1.0f, rowId)
-                        } else {
-                            recordDecision(rule, info, verdict, "ACCEPT", 1.0f, null)
+                            recordDecision(rule, info, verdict, "PENDING", 0.0f, rowId)
                         }
                     }
-                    SubscriptionRuleEngine.RuleVerdict.REJECT -> {
-                        rejected++
-                        recordDecision(rule, info, verdict, "REJECT", 1.0f, null)
-                    }
-                    SubscriptionRuleEngine.RuleVerdict.AMBIGUOUS -> {
-                        ambiguous++
-                        val rowId = if (policy == AmbiguousPolicy.SKIP || !autoDownload) {
-                            null
-                        } else {
-                            tryAutoDownload(rule, info)
-                        }
-                        if (rowId != null) downloadsStarted++
-                        recordDecision(rule, info, verdict, "PENDING", 0.0f, rowId)
-                    }
+                } catch (e: Exception) {
+                    logger.warn(
+                        "离线批筛单条失败，跳过 rule={} gid={} err={}",
+                        rule.id, info.gid, e.message, e,
+                    )
                 }
             }
             if (page.numberOfElements < pageable.pageSize) break
