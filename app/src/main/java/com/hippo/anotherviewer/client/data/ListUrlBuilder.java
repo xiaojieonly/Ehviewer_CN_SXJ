@@ -600,11 +600,16 @@ public class ListUrlBuilder implements Cloneable, Parcelable {
                         ub.addQuery("f_sr", "on");
                         ub.addQuery("f_srdd", mMinRating);
                     }
-                    // Pages
+                    // Pages: omit an absent bound entirely. An empty
+                    // f_spf/f_spt makes the site drop the filter condition.
                     if (mPageFrom != -1 || mPageTo != -1) {
                         ub.addQuery("f_sp", "on");
-                        ub.addQuery("f_spf", mPageFrom != -1 ? Integer.toString(mPageFrom) : "");
-                        ub.addQuery("f_spt", mPageTo != -1 ? Integer.toString(mPageTo) : "");
+                        if (mPageFrom != -1) {
+                            ub.addQuery("f_spf", mPageFrom);
+                        }
+                        if (mPageTo != -1) {
+                            ub.addQuery("f_spt", mPageTo);
+                        }
                     }
                 }
                 return ub.build();
