@@ -55,6 +55,7 @@ import com.hippo.ehviewer.dao.LocalFavoritesDao;
 import com.hippo.ehviewer.dao.QuickSearch;
 import com.hippo.ehviewer.dao.QuickSearchDao;
 import com.hippo.ehviewer.download.DownloadManager;
+import com.hippo.ehviewer.widget.SearchDatabase;
 import com.hippo.util.ExceptionUtils;
 import com.hippo.util.SqlUtils;
 import com.hippo.lib.yorozuya.IOUtils;
@@ -947,6 +948,8 @@ public class EhDB {
                     return false;
                 if (!copyDao(sDaoSession.getFilterDao(), exportSession.getFilterDao()))
                     return false;
+                if (!SearchDatabase.getInstance(context).exportToDB(db))
+                    return false;
             }
 
             // Copy export db to data dir
@@ -980,8 +983,9 @@ public class EhDB {
      * @return error string, null for no error
      */
     public static synchronized String importDB(Context context, File file, Handler handler) {
+        SQLiteDatabase db = null;
         try {
-            SQLiteDatabase db = SQLiteDatabase.openDatabase(
+            db = SQLiteDatabase.openDatabase(
                     file.getPath(), null, SQLiteDatabase.NO_LOCALIZED_COLLATORS);
             int newVersion = DaoMaster.SCHEMA_VERSION;
             int oldVersion = db.getVersion();
@@ -1067,11 +1071,17 @@ public class EhDB {
                 }
             }
 
+            SearchDatabase.getInstance(context).importFromDB(db);
+
             return null;
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
             // Ignore
             return context.getString(R.string.cant_read_the_file);
+        } finally {
+            if (db != null) {
+                db.close();
+            }
         }
     }
 
