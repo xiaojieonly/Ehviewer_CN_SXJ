@@ -29,21 +29,26 @@ import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 
 /**
- * 纯 JVM 单测（服务端 anotherviewer-core 副本）：TorrentParser 对「格式化过」HTML 的容错。
+ * 纯 JVM 单测（服务端 anotherviewer-core 副本）：TorrentParser 对「格式化过」HTML 的容错，
+ * 以及把捕获的 .torrent href 原样存进 {@link TorrentInfo#url}。
  *
  * <p>fixture 与 app 侧 TorrentParserTest 共用：{@code <td} 与 {@code colspan="5"}、
  * {@code <a} 与 {@code href="..."} 之间被换行缩进。旧正则要求字面单个空格，内层匹配失败后
- * 整个 {@code <form>} 块被 continue 跳过；而 anotherviewer-web 的 TorrentService 按序号把
- * 解析结果与另抽的 .torrent href 配对，跳过会让后续条目错位、下载指向别的种子。
+ * 整个 {@code <form>} 块被 continue 跳过；而 anotherviewer-web 的 TorrentService 曾按序号把
+ * 解析结果与另抽的 .torrent href 配对，跳过会让后续条目错位、下载指向别的种子。core 的
+ * {@link TorrentInfo} 当时没有 url 字段，href 在构造器里被丢弃，这个 bug 因此只能由 web
+ * 侧兜住；现在 url 随条目一起返回。
  *
- * <p>本用例锁住 app ff894f77 的空白容错修复在 core 副本上同样生效。
- *
- * <p>core 的 {@link TorrentInfo} 只有 title/posted（url、name 字段在数据层缺失，属另一处
- * 漂移，另行跟踪），因此这里断言条目数、posted 与承载条目名的 title，不断言 url。
+ * <p>本用例锁住 app ff894f77 的空白容错修复在 core 副本上同样生效，并按 app 测试的做法断言
+ * 每条目的 url 各自来自其所在 form 块。
  */
 public class TorrentParserTest {
 
     private static final String FIXTURE = "torrentList.html";
+    private static final String PART2_URL =
+            "https://ehtracker.org/get/3905209/96d5199ddac01181000340a59bb84c218faf0b16.torrent";
+    private static final String SMALL_URL =
+            "https://ehtracker.org/get/3905209/713846c3ddf05826d4443790a5b6619eae734d71.torrent";
 
     private static String readResource(String name) throws Exception {
         InputStream resource = TorrentParser.class.getResourceAsStream(name);
@@ -67,5 +72,33 @@ public class TorrentParserTest {
         assertEquals("2026-04-26 05:14", result[1].posted);
         assertTrue(result[0].title.contains("Part 2"));
         assertTrue(result[1].title.contains("1280x"));
+        // url 来自各条目自己的 form 块，而不是按序号另配的 href 列表。
+        assertEquals(PART2_URL, result[0].url);
+        assertEquals(SMALL_URL, result[1].url);
+    }
+
+    /** href 存进同一条目的 url，且去掉 app 约定的 ?p= 个人令牌；被跳过的块不影响后续条目。 */
+    @Test
+    public void storesHrefInOwnUrlAndStripsPasskey() {
+        String form = "<form method=\"post\" action=\"https://e-hentai.org/gallerytorrents.php?gid=1&amp;t=abc\">";
+        String body = "<html><body>"
+                + form
+                + "<td colspan=\"5\"> &nbsp; <a href=\"https://ehtracker.org/get/1/bbb.torrent?p=secret\">bbb</a></td>"
+                + "</form>"
+                + form
+                + "<td colspan=\"4\"> &nbsp; <a href=\"https://ehtracker.org/get/1/skipped.torrent\">skipped</a></td>"
+                + "</form>"
+                + form
+                + "<td colspan=\"5\"> &nbsp; <a href=\"https://ehtracker.org/get/1/ccc.torrent\">ccc</a></td>"
+                + "</form>"
+                + "</body></html>";
+
+        TorrentInfo[] result = TorrentParser.parse(body);
+
+        assertEquals(2, result.length);
+        assertEquals("bbb", result[0].title);
+        assertEquals("https://ehtracker.org/get/1/bbb.torrent", result[0].url);
+        assertEquals("ccc", result[1].title);
+        assertEquals("https://ehtracker.org/get/1/ccc.torrent", result[1].url);
     }
 }

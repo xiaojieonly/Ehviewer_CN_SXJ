@@ -14,9 +14,11 @@ import org.springframework.stereotype.Service
  * shared Gallery Site session client.
  *
  * The torrent list is parsed from the gallery's `gallerytorrents.php` page.
- * Note: the core `TorrentInfo` DTO drops the parsed href, so the download
- * URLs are extracted from the same page with a dedicated regex; both lists
- * share ordering.
+ * Each parsed `TorrentInfo` carries its own `.torrent` href (`url`, filled from
+ * the same `<form>` block as title/posted), so a download URL always belongs to
+ * the row it is shown on. The previous implementation re-extracted the hrefs
+ * with a page regex and paired them to the parsed rows by index; a skipped
+ * `<form>` block shifted every later row onto its predecessor's torrent.
  */
 @Service
 class TorrentService(
@@ -27,9 +29,6 @@ class TorrentService(
     private val logger = LoggerFactory.getLogger(TorrentService::class.java)
     private val client get() = sessionManager.okHttpClient
 
-    /** Matches direct `.torrent` hrefs (usually ehtracker.org) on the page. */
-    private val torrentUrlPattern = Regex("href=\"(https?://[^\"]+\\.torrent[^\"]*)\"", RegexOption.IGNORE_CASE)
-
     fun listTorrents(gid: Long): List<TorrentItem> {
         val token = galleryLookup.findToken(gid) ?: return emptyList()
         return try {
@@ -39,13 +38,13 @@ class TorrentService(
                 if (!response.isSuccessful) null else response.body?.string()
             } ?: return emptyList()
 
-            val torrents = TorrentParser.parse(body)
-            val downloadUrls = torrentUrlPattern.findAll(body).map { it.groupValues[1] }.toList()
-
-            torrents.mapIndexed { index, info ->
+            TorrentParser.parse(body).map { info ->
                 TorrentItem(
                     gid = gid,
-                    token = downloadUrls.getOrNull(index) ?: "",
+                    // 兜底：解析器保证成功解析的行都有 url；若该契约被破坏，宁可把 token
+                    // 留空（下载时按文件不可用失败），也不回退到「按下标另抽 href」——
+                    // 那种兜底会静默把别的种子 URL 配到当前行。
+                    token = info.url ?: "",
                     name = info.title ?: "",
                     size = "",
                     addedTime = info.posted ?: ""
