@@ -27,7 +27,11 @@ public class TorrentParser {
 
     private static final Pattern PATTERN_TORRENT_BLOCK = Pattern.compile("<form\\b[^>]*>.*?</form>", Pattern.DOTALL);
     private static final Pattern PATTERN_POSTED = Pattern.compile("<span[^>]*>\\s*Posted:\\s*</span>\\s*<span>([^<]+)</span>", Pattern.DOTALL);
-    private static final Pattern PATTERN_TORRENT = Pattern.compile("<td colspan=\"5\">\\s*&nbsp;\\s*<a href=\"([^\"]+)\"[^<]*>([^<]+)</a></td>", Pattern.DOTALL);
+    // 对齐 app 提交 ff894f77：原正则要求标签与属性之间是单个字面空格，页面一旦被换行/缩进
+    //（如 <td\n colspan="5">、<a\n href="...">），内层匹配失败、整个 <form> 块被跳过；
+    // anotherviewer-web 的 TorrentService 按序号把解析结果与另抽的 .torrent href 配对，
+    // 跳过会让后续条目错位、下载指向别的种子。只放宽空白，colspan="5" 与 &nbsp; 结构不变。
+    private static final Pattern PATTERN_TORRENT = Pattern.compile("<td\\s+colspan=\"5\">\\s*&nbsp;\\s*<a\\s+href=\"([^\"]+)\"[^<]*>([^<]+)</a></td>", Pattern.DOTALL);
 
     public static TorrentInfo[] parse(String body) {
         List<TorrentInfo> torrentList = new ArrayList<>();
