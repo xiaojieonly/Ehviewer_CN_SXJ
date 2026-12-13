@@ -1,11 +1,18 @@
 # 自动追补（历史扫库 → 目标日期前批量下载）
 
 > 2026-12-13。解决「规则生效前的历史缺口永远不会被常规刷新看到」的问题：订阅
-> 刷新只看列表前 2 页，更早的作品必须靠追补从第 1 页往后翻，到目标日期为止。
+> 刷新只看列表前几页，更早的作品必须靠追补从第 1 页往后翻，到目标日期为止。
+>
+> **定位：一次性补缺口，不进入日常维护。** 日常只有「刷新 + 下载」；target_date
+> 是给特殊场景（例如长时间未刷新、恢复后要补一段历史）的一次性配置，跑完即结
+> 束。以后再出现长间隔时，把 target_date 改成需要补到的日期、清掉该规则的 done
+> 标记即可复用同一机制，不需要把日期写死进日常部署。
 
 ## 行为
 
-- 调度器在**每轮订阅刷新之后**（同一个单线程 executor 内串行）跑一次 sweep。
+- 调度器在**独立线程**（`subscription-backfill`）按自己的水位
+  `subscription.backfill.sweep_interval_minutes`（默认 60 分钟）跑 sweep；与刷新
+  解耦，避免刷新缩到 5 分钟时 sweep 首尾相接变成不间断抓取。
 - sweep 遍历所有启用规则（id 升序），对每条规则调用
   `SubscriptionBackfillService.backfill(ruleId, postedAfter=target_date, pageLimit=N)`：
   - 从持久化断点（EH `next` 链接）续跑；第一次从第 0 页开始。
@@ -25,6 +32,8 @@
 | `subscription.backfill.enabled` | `false` | 自动追补总开关 |
 | `subscription.backfill.target_date` | `""` | 截止日期 `yyyy-MM-dd`（含当天）；空 = 关闭 |
 | `subscription.backfill.pages_per_tick` | `20` | 每轮每规则最多翻页数（1–200） |
+| `subscription.backfill.sweep_interval_minutes` | `60` | sweep 自身节奏（与刷新解耦，下限 5） |
+| `subscription.backfill.last_sweep` | `0` | sweep 上次运行水位（毫秒） |
 
 初始启动会把上面三个键写进 DB（若不存在）。运行中改值最多 60s 生效，不需要重启。
 
@@ -65,8 +74,8 @@ CG 包的两条规则把英文 / 日文 / 意法等带 `language:` 标签的翻�
   排除 doujinshi / manga / cosplay / asian / non-h / western）。
 - 中文规则不动：关键词就是语言标签，本来就是语言维度筛选。
 
-预设参数只在部署机执行一次，
-可重复执行。部署后实测：追补 URL 已带 `f_cats=966`；首轮扫到的
+预设参数（`excludeTagPrefixes=["language:"]`、`category=966`）只在部署机执行
+一次，不进仓库。部署后实测：追补 URL 已带 `f_cats=966`；首轮扫到的
 语言标签候选全部按 `excluded tag prefix present` REJECT。
 
 注意：列表页 minimal 模式下不一定显示 `language:` 标签；这类条目只能靠下载后
