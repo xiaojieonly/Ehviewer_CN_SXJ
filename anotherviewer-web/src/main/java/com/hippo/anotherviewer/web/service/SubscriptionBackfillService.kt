@@ -158,6 +158,10 @@ class SubscriptionBackfillService(
         var downloadsStarted = 0
         var stoppedReason = "MAX_PAGES"
         var finished = false
+        // 空页/重试计数：EH 偶发列出空列表（删档区间、列表页瞬间故障）时不能当列表尽头，
+        // 否则会把整条规则误标完成（2026-12-13 rule=3 在 next=4372450 命中过一次空页）。
+        var emptyPages = 0
+        var emptyRetried = false
 
         while (nextUrl != null && pagesScanned < (pageLimit ?: maxPages)) {
             val url = nextUrl
@@ -198,10 +202,45 @@ class SubscriptionBackfillService(
                 )
             }
             if (items.isEmpty()) {
-                stoppedReason = "END_OF_LIST"
-                finished = true
-                break
+                emptyPages++
+                val recover = result.nextHref?.takeIf { it.isNotBlank() }?.let { resolveUrl(it) }
+                logger.warn(
+                    "追补 rule={} 第 {} 页空列表（连续第 {} 页），url={}",
+                    rule.id, page, emptyPages, url,
+                )
+                when {
+                    // 页面自带「下一页」：直接续走，不中断（最多连续容忍 3 页）。
+                    recover != null && emptyPages <= MAX_EMPTY_PAGES -> {
+                        nextUrl = recover
+                        page = PAGE_IN_URL.find(recover)?.groupValues?.get(1)?.toIntOrNull() ?: (page + 1)
+                        persistCursor(rule.id, recover)
+                        if (!sleepQuietly(pageDelayMs)) {
+                            stoppedReason = "INTERRUPTED"
+                            break
+                        }
+                    }
+                    // 空页且没有下一页：同页重试一次（多半是瞬时故障），再不行就保留断点等下一轮。
+                    !emptyRetried -> {
+                        emptyRetried = true
+                        persistCursor(rule.id, url)
+                        logger.warn("追补 rule={} 空页无下一页，同页重试一次：{}", rule.id, url)
+                        if (!sleepQuietly(pageDelayMs)) {
+                            stoppedReason = "INTERRUPTED"
+                            break
+                        }
+                        nextUrl = url
+                    }
+                    else -> {
+                        // 断点保留在空页 URL 上，finished=false → 不写 done 标记，下一轮继续试。
+                        persistCursor(rule.id, url)
+                        stoppedReason = "EMPTY_PAGE"
+                        break
+                    }
+                }
+                continue
             }
+            emptyPages = 0
+            emptyRetried = false
 
             var reachedCutoff = false
             for (info in items) {
@@ -470,6 +509,9 @@ class SubscriptionBackfillService(
 
         /** 单次运行最多翻页数（约 40 分钟 @5s/页）。 */
         const val DEFAULT_MAX_PAGES = 500
+
+        /** 空列表页最多连续容忍数：EH 偶发返回空页但仍带「下一页」，跨过去即可。 */
+        private const val MAX_EMPTY_PAGES = 3
 
         private val PAGE_IN_URL = Regex("[?&]page=(\\d+)")
 
