@@ -73,7 +73,7 @@ Vue3+Vite，无 i18n（硬编码中文即可）。设置页单一事实源 `web-
 
 ```
 @Scheduled 心跳(60s, 抄 ProcessingAutomation.periodicScan)
-  └─ KV 门控: subscription.last_scan + subscription.refresh_interval_minutes (≥15)
+└─ KV 门控: subscription.last_scan + subscription.refresh_interval_minutes (≥5)
   └─ availability.isBlocked() 或 session 过期 → 跳过本轮并记账（不重试风暴）
   └─ 每个启用订阅:
        ListUrlBuilder(MODE_SUBSCRIPTION / MODE_NORMAL+关键词 / MODE_TOP_LIST)
@@ -360,7 +360,6 @@ STOMP: 新候选/自动下载 → 复用 syncInvalidation 思路或直接 /topic
 **验证。** `SearchView.spec.ts` +3 例（右键上传者→菜单→`addBlock(1,'artist_x')`、右键标签→`addBlock(2,'tag one')`、左键上传者→走搜不拉黑不进详情）；`GalleryDetailView.spec.ts` +3 例（右键上传者→`addBlock(1,'someone')` 且不触发左键搜索、右键标签→`addBlock(2,'female:big breasts')`、Escape 关闭不写任何行）；`BlockFilterServiceTest` +5 例（写入归一化并立刻生效、标题/标签小写、墓碑复活不新增重复、删除墓碑化后立刻不再拦、未命中幂等）。前端 `vue-tsc` 0 错、114 文件 1434 例全绿；后端 1696 例（4 个 `IntegrityControllerTest` 409 仍为会话前 `JobService` 未提交改动所致）。
 
 **测试替身的选择。** `BlockFilterServiceTest` 第一版用 Mockito 打桩仓储，被 `any()` 在 Kotlin 重载上的 null 行为绊住（`NullPointerException: any(...) must not be null` + `InvalidUseOfMatchersException` 连锁）。改用内存 `FilterRepository` 替身后反而更准——被测的正是「同键去重 / 墓碑复活 / 整表替换」这些仓储语义，打桩等于把待验证行为自己写一遍。
-
 
 
 

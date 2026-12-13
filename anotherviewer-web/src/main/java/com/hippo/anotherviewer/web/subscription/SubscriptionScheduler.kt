@@ -21,7 +21,7 @@ import java.util.concurrent.Executors
  *
  * 门控形状照抄 processing/ProcessingAutomation.periodicScan：
  * - KV 开关 subscription.automation_enabled（默认 false，用户显式开启）。
- * - subscription.last_scan + subscription.refresh_interval_minutes（最小 15，
+ * - subscription.last_scan + subscription.refresh_interval_minutes（最小 5，
  *   默认 60）到期判断；**未到期直接返回**。
  * - 到期先写 last_scan=now 再跑（防重试风暴，ProcessingAutomation:121 同形）。
  * - 单线程 executor 串行跑刷新（**不抢下载 workerPool**）。
@@ -51,6 +51,18 @@ class SubscriptionScheduler(
         Thread(r, "subscription-refresh").apply { isDaemon = true }
     }
 
+    /**
+     * 单线程追补执行器：历史扫库与刷新解耦，各自独立节奏。
+     *
+     * 刷新间隔可以很短（默认 60 分钟，可调到 5 分钟），但一轮 sweep 是 120 页
+     * 的长时间任务（十几分钟）。若仍挂在刷新线程后面，短间隔会让 sweep 任务
+     * 不断堆叠、首尾相接，把「每小时一轮」变成不间断抓取；因此 sweep 单独排队，
+     * 由 [KEY_SUBSCRIPTION_BACKFILL_SWEEP_INTERVAL] 自己的水位控制节奏。
+     */
+    private val sweepExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "subscription-backfill").apply { isDaemon = true }
+    }
+
     @PostConstruct
     fun startupNote() {
         // 启动只记录状态，不自动跑刷新（避免服务重启即打上游）。
@@ -73,11 +85,11 @@ class SubscriptionScheduler(
             // 1. KV 开关。
             if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_AUTOMATION_ENABLED, false)) return
 
-            // 2. 到期判断（最小 15 分钟，默认 60）。
+            // 2. 到期判断（最小 5 分钟，默认 60）。
             val now = System.currentTimeMillis()
             val intervalMinutes = serverConfig
                 .getLong(ServerConfigService.KEY_SUBSCRIPTION_REFRESH_INTERVAL, 60L)
-                .coerceAtLeast(15L)
+                .coerceAtLeast(5L)
             val lastScan = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_LAST_SCAN, 0L)
             if (now - lastScan < intervalMinutes * 60_000L) return
 
@@ -98,6 +110,10 @@ class SubscriptionScheduler(
 
             // 6. 串行提交单线程 executor。
             refreshExecutor.execute { runRefreshSafely() }
+
+            // 7. 追补 sweep 独立节奏（见 sweepExecutor 注释）：与刷新解耦，
+            //    默认仍每小时一轮，不随刷新间隔缩短而加速。
+            scheduleBackfillSweepIfDue(now)
         } catch (e: Exception) {
             logger.warn("订阅调度心跳失败（非致命）：{}", e.message)
         }
@@ -116,8 +132,31 @@ class SubscriptionScheduler(
         } catch (e: Exception) {
             logger.warn("订阅刷新失败（非致命）：{}", e.message)
         }
-        // 刷新之后串行追补历史缺口（同一线程：不与刷新/下载抢上游，且断点天然串行）。
-        runBackfillSweepSafely()
+    }
+
+    /**
+     * 追补 sweep 的独立到期判断：KV 开关/目标日期 → 熔断/限流 gate → 水位。
+     *
+     * 不健康时直接返回且**不写水位**，下一轮心跳再试（避免 DOWN 期间白耗一小时）。
+     */
+    private fun scheduleBackfillSweepIfDue(now: Long) {
+        if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_ENABLED, false)) return
+        if (serverConfig.get(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE, "").trim().isEmpty()) return
+        if (availability.isBlocked()) {
+            logger.debug("自动追补跳过：EH 熔断 DOWN（不推进水位）")
+            return
+        }
+        if (budgetService.isRateLimited()) {
+            logger.debug("自动追补跳过：限流冷却中（不推进水位）")
+            return
+        }
+        val sweepIntervalMinutes = serverConfig
+            .getLong(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_SWEEP_INTERVAL, 60L)
+            .coerceAtLeast(5L)
+        val lastSweep = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_LAST_SWEEP, 0L)
+        if (now - lastSweep < sweepIntervalMinutes * 60_000L) return
+        serverConfig.set(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_LAST_SWEEP, now.toString())
+        sweepExecutor.execute { runBackfillSweepSafely() }
     }
 
     /**

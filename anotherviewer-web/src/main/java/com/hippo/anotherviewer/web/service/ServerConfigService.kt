@@ -197,6 +197,11 @@ class ServerConfigService(
         const val KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE = "subscription.backfill.target_date"
         // 每轮刷新后每个规则最多追补多少页（≈ 每页 8-10s，含列表节奏与 5s 间歇）。
         const val KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK = "subscription.backfill.pages_per_tick"
+        // 追补 sweep 自身的节奏（分钟）：刷新间隔可以很短（如 5 分钟），但历史
+        // 扫库必须保持低频，否则 120 页/轮的 sweep 会被连续触发变成不间断抓取。
+        const val KEY_SUBSCRIPTION_BACKFILL_SWEEP_INTERVAL = "subscription.backfill.sweep_interval_minutes"
+        // sweep 水位（epoch millis，无 UI）。
+        const val KEY_SUBSCRIPTION_BACKFILL_LAST_SWEEP = "subscription.backfill.last_sweep"
         // 追补完成标记前缀（追加 `<ruleId>.<targetDate>`）；改目标日期会重新扫一轮。
         const val KEY_SUBSCRIPTION_BACKFILL_DONE_PREFIX = "subscription.backfill.done."
 
@@ -253,6 +258,8 @@ class ServerConfigService(
             KEY_SUBSCRIPTION_BACKFILL_ENABLED to "false",
             KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE to "",
             KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK to "20",
+            KEY_SUBSCRIPTION_BACKFILL_SWEEP_INTERVAL to "60",
+            KEY_SUBSCRIPTION_BACKFILL_LAST_SWEEP to "0",
             // 元数据巡检：默认关，7 天一轮，回看 7 天。
             KEY_METADATA_ENABLED to "false",
             KEY_METADATA_INTERVAL_MINUTES to (7 * 24 * 60).toString(),

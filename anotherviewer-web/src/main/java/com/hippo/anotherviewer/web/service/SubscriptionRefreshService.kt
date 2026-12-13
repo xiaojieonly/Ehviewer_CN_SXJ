@@ -115,7 +115,7 @@ class SubscriptionRefreshService(
         }
 
         // 指定单条 = 手动触发，跳过到期判断（用户显式意图）；全量扫描则按
-        // 每规则各自的到期窗口过滤（intervalOverride 覆盖全局间隔，最小 15 分钟）。
+        // 每规则各自的到期窗口过滤（intervalOverride 覆盖全局间隔，最小 5 分钟）。
         val rules = ruleIdFilter?.let { id ->
             ruleRepository.findById(id).orElse(null)?.let { listOf(it) }
         } ?: ruleRepository.findByEnabledTrueAndDeletedFalseOrderByIdAsc()
@@ -148,16 +148,16 @@ class SubscriptionRefreshService(
      * 单规则是否到期：lastRunAt + 生效间隔 ≤ now。
      *
      * 生效间隔 = max(规则 intervalOverride, 全局 subscription.refresh_interval_minutes，
-     * 均下限 15 分钟)。取 max 而非覆盖：调度心跳本身是全局节奏，单规则无法
+     * 均下限 5 分钟)。取 max 而非覆盖：调度心跳本身是全局节奏，单规则无法
      * 低于全局实际触发频率，所以 intervalOverride 只能**拉长**某条的间隔；
      * 全局间隔仍由 [com.hippo.anotherviewer.web.subscription.SubscriptionScheduler]
      * 的到期判断把关。无 intervalOverride 的规则恒为到期（由调度器统一节流）。
      */
     private fun isDue(rule: SubscriptionRuleEntity): Boolean {
         if (rule.lastRunAt <= 0L) return true
-        val override = rule.intervalOverride?.toLong()?.coerceAtLeast(15L) ?: return true
+        val override = rule.intervalOverride?.toLong()?.coerceAtLeast(5L) ?: return true
         val global = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_REFRESH_INTERVAL, 60L)
-            .coerceAtLeast(15L)
+            .coerceAtLeast(5L)
         return System.currentTimeMillis() - rule.lastRunAt >= maxOf(override, global) * 60_000L
     }
 
