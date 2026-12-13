@@ -1171,8 +1171,12 @@ class DownloadService(
         }
 
         task.pageExecutor.shutdown()
+        // 等待预算按页数放大：10 秒/张的抓取节拍下单页约 10-20s，固定 10 分钟
+        // 只够约 50 页；几百页的画廊会在收尾前被 shutdownNow 打断，state=4 后
+        // 60s 又重试，形成「每 10 分钟失败一次」的死循环（2026-12-13 线上）。
+        val waitMinutes = pageExecutorWaitMinutes(totalPages)
         try {
-            if (!task.pageExecutor.awaitTermination(10, TimeUnit.MINUTES)) {
+            if (!task.pageExecutor.awaitTermination(waitMinutes, TimeUnit.MINUTES)) {
                 task.pageExecutor.shutdownNow()
             }
         } catch (e: InterruptedException) {
@@ -2062,6 +2066,17 @@ class DownloadService(
 
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000
+
+        /**
+         * 页 worker 收尾的等待预算（分钟）。
+         *
+         * 每页 1 分钟、下限 10 分钟：10 秒/张的抓取节拍下单页约 10-20s，旧固定
+         * 10 分钟只够约 50 页，几百页的画廊会被 `shutdownNow` 在收尾前打断，
+         * 变成「每 10 分钟失败一次 + 60s 自动重试」的死循环（2026-12-13 线上）。
+         * 页请求本身有 OkHttp 超时兜底，因此这里不需要额外上限。
+         */
+        internal fun pageExecutorWaitMinutes(totalPages: Int): Long =
+            maxOf(10L, totalPages.toLong())
 
         /**
          * 启动恢复的延迟。

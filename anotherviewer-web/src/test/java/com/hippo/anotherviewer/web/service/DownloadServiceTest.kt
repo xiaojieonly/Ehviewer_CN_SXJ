@@ -1163,6 +1163,17 @@ class DownloadServiceTest {
         verify(downloadRepository, times(2)).save(any(DownloadInfoEntity::class.java))
     }
 
+    @Test
+    fun `page executor wait budget scales with page count`() {
+        // 2026-12-13 线上：固定 10 分钟只够约 50 页，几百页的画廊每次收尾都被
+        // shutdownNow 打断，然后 60s 重试。预算按页数放大，下限仍是 10 分钟；
+        // 页请求本身有 OkHttp 超时兜底，因此不设额外上限。
+        assertEquals(10L, DownloadService.pageExecutorWaitMinutes(0))
+        assertEquals(10L, DownloadService.pageExecutorWaitMinutes(9))
+        assertEquals(50L, DownloadService.pageExecutorWaitMinutes(50))
+        assertEquals(207L, DownloadService.pageExecutorWaitMinutes(207))
+    }
+
     /** 测试辅助：构造同 id 的独立副本（startDownload 会把 state 写进加载的行）。 */
     private fun DownloadInfoEntity.copyLike(): DownloadInfoEntity = DownloadInfoEntity().apply {
         id = this@copyLike.id
