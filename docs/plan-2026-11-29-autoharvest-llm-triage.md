@@ -73,7 +73,8 @@ Vue3+Vite，无 i18n（硬编码中文即可）。设置页单一事实源 `web-
 
 ```
 @Scheduled 心跳(60s, 抄 ProcessingAutomation.periodicScan)
-└─ KV 门控: subscription.last_scan + subscription.refresh_interval_minutes (≥5)
+└─ KV 门控: subscription.last_scan + subscription.refresh_interval_minutes (≥5；线上定 240=4 小时，头部追新接受最长 4 小时延迟，sweep 另行推进历史覆盖)
+   └─ 单轮翻页数读 KV subscription.refresh.max_pages（默认 2，1–20 封顶；线上配 8，覆盖 4 小时间隔内的新画廊突发）
   └─ availability.isBlocked() 或 session 过期 → 跳过本轮并记账（不重试风暴）
   └─ 每个启用订阅:
        ListUrlBuilder(MODE_SUBSCRIPTION / MODE_NORMAL+关键词 / MODE_TOP_LIST)

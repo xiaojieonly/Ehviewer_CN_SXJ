@@ -189,6 +189,9 @@ class ServerConfigService(
         // 订阅刷新调度自记录（epoch millis，无 UI）。
         const val KEY_SUBSCRIPTION_LAST_SCAN = "subscription.last_scan"
         const val KEY_SUBSCRIPTION_REFRESH_INTERVAL = "subscription.refresh_interval_minutes"
+    // 每轮刷新单规则最多翻几页列表（默认 2）。刷新间隔拉长后（如 4 小时）应同步调大，
+    // 否则间隔内的新画廊超过两页时会被下一轮慢慢消化。
+    const val KEY_SUBSCRIPTION_REFRESH_MAX_PAGES = "subscription.refresh.max_pages"
         const val KEY_SUBSCRIPTION_AUTOMATION_ENABLED = "subscription.automation_enabled"
         // 自动追补（历史扫库）：开启后在每轮订阅刷新之后，按规则顺序断点续跑
         // 早于 target_date 的条目，直到追到目标日期。开关默认关，由用户显式开启。
@@ -253,6 +256,7 @@ class ServerConfigService(
             // 自动订阅默认（保守：功能默认关，间隔≥30min）。
             KEY_SUBSCRIPTION_LAST_SCAN to "0",
             KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",
+            KEY_SUBSCRIPTION_REFRESH_MAX_PAGES to "2",
             KEY_SUBSCRIPTION_AUTOMATION_ENABLED to "false",
             // 自动追补默认关、日期留空（留空 = 关闭）、每轮 20 页。
             KEY_SUBSCRIPTION_BACKFILL_ENABLED to "false",

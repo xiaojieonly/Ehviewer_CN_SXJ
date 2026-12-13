@@ -79,7 +79,8 @@ class SubscriptionRefreshService(
         .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     companion object {
-        /** 每轮拉取页数上限（计划 §7：保守 1–2 页）。 */
+        /** 每轮拉取页数默认上限（计划 §7：保守 1–2 页）；实际值读 KV
+         *  [ServerConfigService.KEY_SUBSCRIPTION_REFRESH_MAX_PAGES]，1–20 封顶。 */
         private const val MAX_PAGES_PER_ROUND = 2
 
         /** 每轮单规则候选处理上限（防单轮雪崩，剩余下轮）。 */
@@ -182,7 +183,11 @@ class SubscriptionRefreshService(
         // 跟随 nextHref，直到没有下一页或达到本轮页数上限。
         var nextUrl: String? = buildRuleUrl(rule, params, 0)
         var pagesFetched = 0
-        while (nextUrl != null && pagesFetched < MAX_PAGES_PER_ROUND) {
+        val maxPagesThisRound = serverConfig.getLong(
+            ServerConfigService.KEY_SUBSCRIPTION_REFRESH_MAX_PAGES,
+            MAX_PAGES_PER_ROUND.toLong(),
+        ).coerceIn(1L, 20L).toInt()
+        while (nextUrl != null && pagesFetched < maxPagesThisRound) {
             if (!budget.canFetch()) break
             val url = nextUrl
             if (governor?.acquirePage("list", url = url) == false) {
