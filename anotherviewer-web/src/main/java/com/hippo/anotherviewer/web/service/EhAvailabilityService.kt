@@ -32,9 +32,10 @@ data class AvailabilityStatus(
  * - `state == DOWN` ([isBlocked]) short-circuits every automatic upstream
  *   EH request at the caller (search/feed/detail-enrich/image fetch/proxy/
  *   prefetch/download start) — see the task table in §3.2 of the plan.
- * - Probes are only issued by MANUAL user actions (POST
- *   `/api/v1/site/availability`, health-check galleryApi probe): there is no
- *   TTL-based auto-recovery and no background sweeping. On success the state
+ * - Probes are only issued by an explicit MANUAL trigger (POST
+ *   `/api/v1/site/availability`); health polling only reads the snapshot and
+ *   never probes. There is no TTL-based auto-recovery and no background
+ *   sweeping. On success the state
  *   returns to UP; on failure it stays DOWN (the state never transitions
  *   UNKNOWN → DOWN except through a probe that actually fails).
  * - The probe is a single flight: concurrent [probeNow] callers never issue
