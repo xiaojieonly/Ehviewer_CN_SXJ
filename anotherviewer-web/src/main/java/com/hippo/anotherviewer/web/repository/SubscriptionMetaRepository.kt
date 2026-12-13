@@ -32,11 +32,12 @@ interface SubscriptionMetaRepository : JpaRepository<SubscriptionMetaEntity, Lon
      * 某一元数据层级的行数（`list` = 待详情补全，`detail` = 已补全）。
      *
      * 旧库升级后 `meta_level` 为 NULL 的行语义等同 `list`（尚未补详情）。
+     * NULL 只归入 `list`，否则 `detail`/`failed` 会把旧行也算进去。
      */
     @Query(
         """
         SELECT COUNT(m) FROM SubscriptionMetaEntity m
-        WHERE (m.metaLevel IS NULL OR m.metaLevel = :level)
+        WHERE m.metaLevel = :level OR (:level = 'list' AND m.metaLevel IS NULL)
         """,
     )
     fun countByMetaLevel(@Param("level") level: String): Long
