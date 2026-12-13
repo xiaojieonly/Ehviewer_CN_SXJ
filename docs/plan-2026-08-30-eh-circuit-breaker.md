@@ -44,18 +44,18 @@ perf 实测（2026-08-30）：
        │                  │
        ▼                  ▼
  DOWN: EhAvailabilityService.isBlocked() == true
-   ├─ 自动上游路由（search/feed/detail-enrich/image fetch/proxy/fetchImageUrl/
-   │   prefetch/下载worker重试/健康HEAD）→ 直接 404 EH_UNAVAILABLE，无网络IO
+    ├─ 自动上游路由（search/feed/detail-enrich/image fetch/proxy/fetchImageUrl/
+    │   prefetch/下载worker重试）→ 直接 404 EH_UNAVAILABLE，无网络IO
    ├─ 本地路由（history/download/favorite/settings/preferences/metrics/cache
    │   status/推送文件/本地详情）→ 完全不受影响
-   └─ health 的 galleryApi 组件报告 DOWN（不再占用请求线程）
+    └─ health 的 galleryApi 组件报告 DOWN（只读状态机快照，health 轮询不探测、不占请求线程）
 ```
 
 ### 3.1 服务端：`EhAvailabilityService`（@Service，进程级状态机）
 
-- 状态：`UNKNOWN | UP | DOWN`（DOWN 记录 `downAt`、`lastReason`；UNKNOWN 只在启动后未探测时存在，实际请求视同 UP 但失败即 DOWN）。
+- 状态：`UNKNOWN | UP | DOWN`（DOWN 记录 `downAt`、`lastReason`；UNKNOWN 持续到首次真实请求或手动探测，请求视同 UP 但失败即 DOWN）。
 - 判定失败：`connect/read/write 超时、UnknownHost、连接拒绝、5xx、404（站点级：根路径/搜索列表）、403/429（ECF 反爬）`。**不是**失败：单画廊页 404（Invalid page 语义仍由 GalleryLookupService 处理）、用户输入的非法搜索词、509（限流视为站点可达）。
-- `probeNow()`：单飞（`AtomicBoolean`/`CompletableFuture`），HEAD `https://e-hentai.org`（或当前站点）超时 5s，复用 HealthController 的探测逻辑并**收拢到该类**（HealthController 只读其结果，HTTP 请求不再放在请求线程上——G1 的前置）。
+- `probeNow()`：单飞（`AtomicBoolean`/`CompletableFuture`），GET `https://e-hentai.org`（或当前站点）超时 12s（需读响应体识别封禁页）。**唯一触发点是显式 `POST /api/v1/site/availability`**；health 只读快照，绝不再隐式探测（用户裁决 2026-12-13：探针默认不访问 EH，只在需要时 trigger）。
 - `isBlocked()`：DOWN 时返回 true；不自动恢复（无 TTL 到期重探——**自动恢复违反 §0.3**；只允许 `probeNow()`（手动）恢复）。
 - 可观测：`GET /api/v1/site/availability`（公开，供前端提示与诊断页）。`POST` 同一路径执行手动探测（鉴权同 /api）。
 - 不落库、不与同步/设备状态交互（服务器单用户模型，ADR-0001；会话期=进程运行期，重启回落 UNKNOWN）。

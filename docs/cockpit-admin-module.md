@@ -126,7 +126,7 @@ GET http://127.0.0.1:8080/api/v1/metrics
 GET http://127.0.0.1:8080/api/v1/metrics/dashboard
 ```
 
-- `/api/v1/health`：`{status: "UP|DEGRADED|DOWN", components:{database,diskCache,galleryApi,waifu2x}, version, uptimeMs}`。
+- `/api/v1/health`：`{status: "UP|DEGRADED|DOWN", components:{database,diskCache,galleryApi,waifu2x}, version, uptimeMs}`。`galleryApi` 是状态机快照：health 轮询**不会**触发 EH 探测（探测只在 `POST /api/v1/site/availability` 手动触发）。
 - `/api/v1/metrics/dashboard`：预聚合面板数据，字段含 `summary.status/version/uptime`、`cache.{memoryUsedBytes,memoryMaxBytes,memoryUsagePercent,diskUsedBytes,diskMaxBytes,diskUsagePercent,hitRatio}`、`downloads.{active,failedTotal,activeTasks}`、`processing.{queueSize,activeCount,processorAvailable}`、`recentErrors`（最近 20 条 ERROR 事件，内存环形缓冲，重启清空）等。
 - 应用其它 `/api/**`（如 `/api/v1/settings` 改下载/缓存路径）**均需 Bearer token**：先 `POST /api/v1/auth/login {username,password}` 取 `token`。本模块**不建议**管理应用内配置（§9 边界），如要在界面显示缓存大小，用 `/api/v1/metrics/dashboard` 只读即可。
 - 服务停机时这些端点不可达：这是 UI 里明确"服务状态"的依据之一（与 systemd ActiveState 双源比对）。

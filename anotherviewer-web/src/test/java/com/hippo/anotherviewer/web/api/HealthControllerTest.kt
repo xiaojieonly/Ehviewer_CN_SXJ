@@ -173,7 +173,7 @@ class HealthControllerTest {
         assertEquals(mapOf("reason" to "connection refused"), body.components["database"]?.details)
     }
 
-    // --- galleryApi delegation to EhAvailabilityService (plan-2026-08-30) ---
+    // --- galleryApi snapshot semantics: health NEVER probes E-Hentai ---
 
     private fun upDatabase() {
         val connection = mock(Connection::class.java)
@@ -186,7 +186,7 @@ class HealthControllerTest {
     }
 
     @Test
-    fun `galleryApi probes through EhAvailabilityService and reports UP on reachable`() {
+    fun `health never probes the gallery site`() {
         upDatabase()
         val probes = AtomicInteger(0)
         availability = EhAvailabilityService(
@@ -198,29 +198,33 @@ class HealthControllerTest {
 
         val body = controller.healthCheck().body!!
         assertEquals("UP", body.components["galleryApi"]?.status)
-        assertEquals(1, probes.get())
+        assertEquals(0, probes.get(), "health must never trigger an E-Hentai probe")
+        assertFalse(body.components["galleryApi"]!!.details!!.containsKey("lastCheck"))
     }
 
     @Test
-    fun `galleryApi is DOWN when probe fails but overall stays UP`() {
+    fun `recorded failure reports galleryApi DOWN without probing and stays informational`() {
         upDatabase()
+        val probes = AtomicInteger(0)
         availability = EhAvailabilityService(
             mock(com.hippo.anotherviewer.web.service.WebProxyManager::class.java),
             "https://e-hentai.org", 5000,
-            probe = { false }
+            probe = { probes.incrementAndGet(); false }
         )
+        availability.recordFailure("Your IP address has been temporarily banned for excessive pageloads")
         controller = HealthController(dataSource, config, availability)
 
         val response = controller.healthCheck()
         val body = response.body!!
         assertEquals("DOWN", body.components["galleryApi"]?.status)
+        assertEquals(0, probes.get(), "health must not probe; it only reads the state machine")
         // galleryApi is informational only — overall stays UP (observability.md §2.3).
         assertEquals(200, response.statusCode.value())
         assertEquals("UP", body.status)
     }
 
     @Test
-    fun `galleryApi result is cached with cached=true within the 60s window`() {
+    fun `health does not re-probe after a manual probe`() {
         upDatabase()
         val probes = AtomicInteger(0)
         availability = EhAvailabilityService(
@@ -230,10 +234,13 @@ class HealthControllerTest {
         )
         controller = HealthController(dataSource, config, availability)
 
-        controller.healthCheck()
-        val cached = controller.healthCheck().body!!.components["galleryApi"]!!
-        assertEquals("true", cached.details!!["cached"])
-        assertEquals(1, probes.get(), "second check must serve the cached result without a new probe")
+        availability.probeNow() // explicit trigger: the only place that probes
+        assertEquals(1, probes.get())
+
+        val component = controller.healthCheck().body!!.components["galleryApi"]!!
+        assertEquals("UP", component.status)
+        assertEquals(1, probes.get(), "health only reads the snapshot; the manual probe is the sole trigger")
+        assertNotNull(component.details!!["lastCheck"])
     }
 
     // --- computeOverallStatus: observability.md §2.3 rev.1.1 semantics ---

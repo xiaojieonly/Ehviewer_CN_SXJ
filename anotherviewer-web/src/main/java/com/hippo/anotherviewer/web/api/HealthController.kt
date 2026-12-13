@@ -25,7 +25,6 @@ class HealthController(
     private val logger = LoggerFactory.getLogger(HealthController::class.java)
 
     companion object {
-        private const val GALLERY_CHECK_INTERVAL_MS = 60_000L
         private const val DISK_MIN_FREE_BYTES = 100L * 1024 * 1024 // 100 MB
 
         /**
@@ -157,38 +156,24 @@ class HealthController(
     }
 
     /**
-     * Gallery Site reachability (informational component) is delegated to
-     * [EhAvailabilityService]: no HTTP happens on this request thread beyond
-     * the probe. Result is cached for [GALLERY_CHECK_INTERVAL_MS] since the
-     * last actual probe; an older entry (or none) triggers ONE manual probe
-     * (single-flighted, probe-timeout bounded). See observability.md §2.3 —
-     * galleryApi DOWN never degrades the overall status.
+     * Gallery Site reachability (informational component): a PURE SNAPSHOT of
+     * [EhAvailabilityService] — health requests never produce E-Hentai
+     * traffic. The state machine is fed only by real crawl outcomes (ban /
+     * failure detected on an actual request) and by the explicit manual probe
+     * (`POST /api/v1/site/availability`).
+     *
+     * Policy: the probe must not hit E-Hentai by default; it is triggered only
+     * on demand (user decision 2026-12-13). UNKNOWN maps to "UP" (no observed
+     * failure yet); DOWN stays DOWN. galleryApi DOWN never degrades the
+     * overall status (observability.md §2.3).
      */
     private fun checkGalleryApi(): HealthComponent {
-        val now = System.currentTimeMillis()
         val status = availability.status()
-        val lastProbeAt = status.lastProbeAt ?: 0L
-        if (lastProbeAt > 0 && now - lastProbeAt < GALLERY_CHECK_INTERVAL_MS) {
-            return HealthComponent(
-                status = galleryStatusString(status.state),
-                details = mapOf(
-                    "lastCheck" to Instant.ofEpochMilli(lastProbeAt).toString(),
-                    "cached" to "true"
-                )
-            )
-        }
-
-        // probeNow() records success/failure into the state machine and returns
-        // the outcome: true = UP (probe succeeded or the site is not blocked).
-        availability.probeNow()
-        val fresh = availability.status()
-        val freshProbeAt = fresh.lastProbeAt ?: now
-        val details = mutableMapOf<String, String>(
-            "lastCheck" to Instant.ofEpochMilli(freshProbeAt).toString()
-        )
-        fresh.lastReason?.let { details["reason"] = it }
+        val details = mutableMapOf<String, String>()
+        status.lastProbeAt?.let { details["lastCheck"] = Instant.ofEpochMilli(it).toString() }
+        status.lastReason?.let { details["reason"] = it }
         return HealthComponent(
-            status = galleryStatusString(fresh.state),
+            status = galleryStatusString(status.state),
             details = details
         )
     }
