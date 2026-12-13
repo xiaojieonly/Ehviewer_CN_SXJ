@@ -111,12 +111,15 @@ class SubscriptionBackfillService(
      * @param startPage 起始页（0 基）；null = 从持久化断点续跑
      * @param cacheOnly 只缓存元数据、不做判定。配合 `/meta-cache/evaluate` 就能
      *   先把订阅流抓完（慢、受 EH 频率限制），再离线反复试不同规则（零请求）。
+     * @param pageLimit 本轮最多翻多少页（null = 用全局 backfill-max-pages）；调度器
+     *   用它把长追补切成每轮 20 页，剩余部分由持久化断点下一轮续跑。
      */
     fun backfill(
         ruleId: Long,
         postedAfter: String? = null,
         startPage: Int? = null,
         cacheOnly: Boolean = false,
+        pageLimit: Int? = null,
     ): BackfillResult {
         val rule = ruleRepository.findById(ruleId).orElse(null)
             ?: return emptyResult(ruleId, "RULE_NOT_FOUND")
@@ -156,7 +159,7 @@ class SubscriptionBackfillService(
         var stoppedReason = "MAX_PAGES"
         var finished = false
 
-        while (nextUrl != null && pagesScanned < maxPages) {
+        while (nextUrl != null && pagesScanned < (pageLimit ?: maxPages)) {
             val url = nextUrl
             if (governor?.acquirePage("backfill_list", url = url) == false) {
                 stoppedReason = "INTERRUPTED"

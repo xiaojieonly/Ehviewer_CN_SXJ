@@ -1,6 +1,8 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.client.data.GalleryInfo
+import com.hippo.anotherviewer.web.dto.Predicate
+import com.hippo.anotherviewer.web.dto.RuleExpr
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -464,6 +466,42 @@ class SubscriptionRuleEngineTest {
             gallery(title = "Vocaloid Album (English)", uploader = "bad", simpleTags = arrayOf("language:english")),
             SubscriptionRuleParams(keyword = "vocaloid", language = "EN"),
             BlockedFilters(uploaders = listOf("bad")),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+    }
+
+    // ── 标签前缀预设（language:）──
+
+    @Test
+    fun `excludeTagPrefixes rejects visible language tag even when expr accepts`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("male:tomgirl", "language:english")),
+            SubscriptionRuleParams(
+                excludeTagPrefixes = listOf("language:"),
+                expr = RuleExpr.Pred(Predicate.Tag("male:tomgirl")),
+            ),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
+        assertTrue(verdict.reason.contains("language:english"))
+    }
+
+    @Test
+    fun `excludeTagPrefixes lets art gallery through when no language tag`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("male:tomgirl", "parody:original")),
+            SubscriptionRuleParams(
+                excludeTagPrefixes = listOf("language:"),
+                expr = RuleExpr.Pred(Predicate.Tag("male:tomgirl")),
+            ),
+        )
+        assertEquals(SubscriptionRuleEngine.RuleVerdict.ACCEPT, verdict.verdict)
+    }
+
+    @Test
+    fun `excludeTagPrefixes is case insensitive and ignores blank prefixes`() {
+        val verdict = engine.evaluate(
+            gallery(simpleTags = arrayOf("Language:Japanese")),
+            SubscriptionRuleParams(excludeTagPrefixes = listOf(" ", "language:")),
         )
         assertEquals(SubscriptionRuleEngine.RuleVerdict.REJECT, verdict.verdict)
     }

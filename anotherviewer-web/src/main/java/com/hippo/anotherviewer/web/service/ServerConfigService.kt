@@ -190,6 +190,15 @@ class ServerConfigService(
         const val KEY_SUBSCRIPTION_LAST_SCAN = "subscription.last_scan"
         const val KEY_SUBSCRIPTION_REFRESH_INTERVAL = "subscription.refresh_interval_minutes"
         const val KEY_SUBSCRIPTION_AUTOMATION_ENABLED = "subscription.automation_enabled"
+        // 自动追补（历史扫库）：开启后在每轮订阅刷新之后，按规则顺序断点续跑
+        // 早于 target_date 的条目，直到追到目标日期。开关默认关，由用户显式开启。
+        const val KEY_SUBSCRIPTION_BACKFILL_ENABLED = "subscription.backfill.enabled"
+        // 追补截止日期（yyyy-MM-dd）：只下载该日期（含当天）之后发布的作品。
+        const val KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE = "subscription.backfill.target_date"
+        // 每轮刷新后每个规则最多追补多少页（≈ 每页 8-10s，含列表节奏与 5s 间歇）。
+        const val KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK = "subscription.backfill.pages_per_tick"
+        // 追补完成标记前缀（追加 `<ruleId>.<targetDate>`）；改目标日期会重新扫一轮。
+        const val KEY_SUBSCRIPTION_BACKFILL_DONE_PREFIX = "subscription.backfill.done."
 
         // 存量元数据巡检（docs/plan-2026-12-06-metadata-repair.md）：对已入库的
         // 下载/历史行按 gdata 批量补齐 titleJpn/uploader/pages/tags 等缺口。
@@ -240,6 +249,10 @@ class ServerConfigService(
             KEY_SUBSCRIPTION_LAST_SCAN to "0",
             KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",
             KEY_SUBSCRIPTION_AUTOMATION_ENABLED to "false",
+            // 自动追补默认关、日期留空（留空 = 关闭）、每轮 20 页。
+            KEY_SUBSCRIPTION_BACKFILL_ENABLED to "false",
+            KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE to "",
+            KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK to "20",
             // 元数据巡检：默认关，7 天一轮，回看 7 天。
             KEY_METADATA_ENABLED to "false",
             KEY_METADATA_INTERVAL_MINUTES to (7 * 24 * 60).toString(),

@@ -16,7 +16,8 @@ import java.util.regex.Pattern
  *
  * 判定次序（先硬后软，命中即定）：
  * 1. REJECT 类谓词（硬信号明确不符即拒）：category 位掩码不符、titleRegex
- *    不匹配（含标题缺失）、uploader 不符、excludeTags 命中、language 明确
+ *    不匹配（含标题缺失）、uploader 不符、excludeTags 命中、excludeTagPrefixes
+ *    命中（如 `language:` 前缀 = 只收原画/CG，不碰带语言的资源）、language 明确
  *    不符（generateSLang 推断出且不等于规则语言）、rating 低于 minRating。
  * 2. ACCEPT 类谓词（通过项收集）：includeTags 全含、keyword 命中（标题/日文
  *    标题，大小写不敏感）、titleRegex 匹配、uploader 相符、language 相符。
@@ -59,6 +60,22 @@ class SubscriptionRuleEngine(
             val reason = blockReason(candidate, blocked)
             if (reason != null) return Verdict(RuleVerdict.REJECT, reason)
             accepts += "not blocked"
+        }
+
+        // ── 标签前缀硬拒（预设规范：如只收原画/CG、不收带语言标签的内容）──
+        // 与拉黑同级、先于表达式：expr 只能决定“要不要”，不能推翻显式排除。
+        // 只对列表可见标签生效（预览缺席不等于没有，因此不产生 AMBIGUOUS）。
+        val previewTags: List<String> = candidate.simpleTags?.toList().orEmpty()
+        if (params.excludeTagPrefixes.any { it.isNotBlank() }) {
+            val hit = previewTags.firstOrNull { tag ->
+                params.excludeTagPrefixes.any { prefix ->
+                    prefix.trim().isNotEmpty() && tag.startsWith(prefix.trim(), ignoreCase = true)
+                }
+            }
+            if (hit != null) {
+                return Verdict(RuleVerdict.REJECT, "excluded tag prefix present: '$hit'")
+            }
+            accepts += "no excluded tag prefixes"
         }
 
         // ── 逻辑表达式（设置时取代扁平谓词）──

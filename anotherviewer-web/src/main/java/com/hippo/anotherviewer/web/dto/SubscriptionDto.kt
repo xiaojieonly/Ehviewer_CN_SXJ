@@ -37,6 +37,16 @@ data class SubscriptionRuleParams(
     val includeTags: List<String> = emptyList(),
     /** 标签命名空间「排除」谓词：simpleTags 须不含这些标签。 */
     val excludeTags: List<String> = emptyList(),
+    /**
+     * 标签**前缀**排除（预设规范用）：任一 simpleTags 以这些前缀开头即硬拒，
+     * 如 `["language:"]` = 只收不带语言标签的原画集/CG 包，不碰英文/日文等
+     * 带语言的资源。
+     *
+     * 与 [excludeTags] 一样属于「显式排除」：即便规则设置了 [expr]，本谓词
+     * 也在表达式之前生效，表达式只能决定“要不要”，不能推翻排除。只对列表
+     * 可见标签生效——标签预览缺席不代表没有，因此不会把它判成 AMBIGUOUS。
+     */
+    val excludeTagPrefixes: List<String> = emptyList(),
     /** 可选标题正则（大小写不敏感）；null = 不设正则谓词。 */
     val titleRegex: String? = null,
     /**

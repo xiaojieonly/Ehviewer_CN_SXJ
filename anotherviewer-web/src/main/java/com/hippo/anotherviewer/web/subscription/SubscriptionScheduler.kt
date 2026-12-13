@@ -5,6 +5,8 @@ import com.hippo.anotherviewer.web.dto.JobType
 import com.hippo.anotherviewer.web.service.EhAvailabilityService
 import com.hippo.anotherviewer.web.service.JobService
 import com.hippo.anotherviewer.web.service.ServerConfigService
+import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
+import com.hippo.anotherviewer.web.service.SubscriptionBackfillService
 import com.hippo.anotherviewer.web.service.SubscriptionBudgetService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import jakarta.annotation.PostConstruct
@@ -35,6 +37,8 @@ class SubscriptionScheduler(
     private val refreshService: SubscriptionRefreshService,
     private val budgetService: SubscriptionBudgetService,
     private val jobService: JobService,
+    private val backfillService: SubscriptionBackfillService,
+    private val ruleRepository: SubscriptionRuleRepository,
     // 心跳间隔（与 @Scheduled fixedDelayString 同源占位符）；当前未被方法体直接读取
     // （@Scheduled 经占位符自行解析间隔），保留为构造属性供未来自适应间隔逻辑使用。
     @Value("\${anotherviewer.subscription.scan-interval-ms:60000}") private val scanIntervalMs: Long,
@@ -112,6 +116,83 @@ class SubscriptionScheduler(
         } catch (e: Exception) {
             logger.warn("订阅刷新失败（非致命）：{}", e.message)
         }
+        // 刷新之后串行追补历史缺口（同一线程：不与刷新/下载抢上游，且断点天然串行）。
+        runBackfillSweepSafely()
+    }
+
+    /**
+     * 自动追补 sweep：把订阅规则的历史缺口按 `target_date` 逐条补到断点。
+     *
+     * 门控与刷新同形：KV 开关（默认关）+ EH 熔断 + 限流冷却；每轮每个规则最多
+     * `pages_per_tick` 页，剩余由 `SubscriptionBackfillService` 的持久化断点下一轮
+     * 续跑。规则追到目标日期（或列表尽头）后写 `subscription.backfill.done.<id>.<date>`
+     * 标记，改目标日期会自动重新开一轮。
+     */
+    private fun runBackfillSweepSafely() {
+        try {
+            if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_ENABLED, false)) return
+            val targetDate = serverConfig
+                .get(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_TARGET_DATE, "")
+                .trim()
+            if (targetDate.isEmpty()) return
+            if (availability.isBlocked()) {
+                logger.debug("自动追补跳过：EH 熔断 DOWN")
+                return
+            }
+            if (budgetService.isRateLimited()) {
+                logger.debug("自动追补跳过：限流冷却中")
+                return
+            }
+            val pageLimit = serverConfig
+                .getLong(ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK, 20L)
+                .toInt()
+                .coerceIn(1, 200)
+            val rules = ruleRepository.findByEnabledTrueAndDeletedFalseOrderByIdAsc()
+            if (rules.isEmpty()) return
+
+            logger.info(
+                "自动追补开始：targetDate={} pagesPerTick={} rules={}",
+                targetDate, pageLimit, rules.joinToString(",") { "${it.id}:${it.label ?: it.name}" },
+            )
+            for (rule in rules) {
+                if (availability.isBlocked()) {
+                    logger.info("自动追补中止：EH 熔断 DOWN")
+                    return
+                }
+                val doneKey = ServerConfigService.KEY_SUBSCRIPTION_BACKFILL_DONE_PREFIX + rule.id + "." + targetDate
+                if (serverConfig.getBoolean(doneKey, false)) {
+                    logger.debug("自动追补 rule={} 已追到 {}，跳过", rule.id, targetDate)
+                    continue
+                }
+                val result = backfillService.backfill(
+                    ruleId = rule.id,
+                    postedAfter = targetDate,
+                    pageLimit = pageLimit,
+                )
+                logger.info(
+                    "自动追补 rule={} 本轮：pages={} new={} accept={} reject={} ambiguous={} downloads={} stop={} nextPage={} finished={}",
+                    rule.id, result.pagesScanned, result.newCandidates, result.accepted,
+                    result.rejected, result.ambiguous, result.downloadsStarted,
+                    result.stoppedReason, result.nextPage, result.finished,
+                )
+                if (result.finished) {
+                    serverConfig.setBoolean(doneKey, true)
+                }
+                // 封禁/限流/会话失效：本轮立即止步，下一 tick 再说。
+                if (result.stoppedReason in UNHEALTHY_STOPS) {
+                    logger.info("自动追补中止：rule={} stop={}", rule.id, result.stoppedReason)
+                    return
+                }
+            }
+            logger.info("自动追补本轮结束：targetDate={}", targetDate)
+        } catch (e: Exception) {
+            logger.warn("自动追补失败（非致命）：{}", e.message)
+        }
+    }
+
+    private companion object {
+        /** 需要立即中止整轮 sweep 的停止原因（上游不可用，继续只会放大封禁）。 */
+        val UNHEALTHY_STOPS = setOf("BANNED", "RATE_LIMITED", "EH_UNAVAILABLE", "SESSION_INVALID", "INTERRUPTED")
     }
 
     /**
