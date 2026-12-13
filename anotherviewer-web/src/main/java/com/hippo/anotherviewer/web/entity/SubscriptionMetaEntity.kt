@@ -85,6 +85,42 @@ class SubscriptionMetaEntity {
     @Column(length = 32)
     var simpleLanguage: String? = null
 
+    /** 详情页字段：体积（原样串，如 `123.4 MB`）。 */
+    @Column(length = 32)
+    var size: String? = null
+
+    /** 详情页字段：收藏数。 */
+    @Column
+    var favoriteCount: Int? = null
+
+    /** 详情页字段：种子数。 */
+    @Column
+    var torrentCount: Int? = null
+
+    /**
+     * 元数据层级：
+     * - `list`：只有列表页元数据（标签可能只是预览子集），待详情补全；
+     * - `detail`：已补全详情页字段（体积/收藏数/种子数/完整标签）；
+     * - `failed`：连续抓取失败达到上限，不再重试（人工排查后可改回 `list`）。
+     *
+     * 可空是为了让 SQLite 的 `ALTER TABLE ADD COLUMN`（不可加 NOT NULL 列）
+     * 能直接升级旧库；读取端把 NULL 视为 `list`。
+     */
+    @Column(length = 16)
+    var metaLevel: String? = null
+
+    /** 详情页最近一次成功抓取时刻（0 = 从未成功）。 */
+    @Column
+    var detailFetchedAt: Long? = null
+
+    /** 详情页抓取连续失败次数（成功后清零）。 */
+    @Column
+    var detailAttempts: Int? = null
+
+    /** 详情页最近一次尝试时刻。 */
+    @Column
+    var detailLastAttemptAt: Long? = null
+
     /** 第一次见到该条目的时刻。 */
     @Column(nullable = false)
     var firstSeenAt: Long = 0

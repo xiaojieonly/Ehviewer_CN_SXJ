@@ -208,6 +208,15 @@ class ServerConfigService(
         // 追补完成标记前缀（追加 `<ruleId>.<targetDate>`）；改目标日期会重新扫一轮。
         const val KEY_SUBSCRIPTION_BACKFILL_DONE_PREFIX = "subscription.backfill.done."
 
+        // 详情补全（2026-12-13）：把列表级元数据（subscription_meta.meta_level =
+        // list）逐条补成详情级（体积/收藏数/种子数/完整标签），供离线筛选与
+        // 后续判定使用。开关默认关：开一轮就是全缓存量级的详情页抓取。
+        const val KEY_SUBSCRIPTION_DETAIL_ENABLED = "subscription.detail.enabled"
+        // 每轮（心跳）最多补多少条；按 3-5s/页节拍，20 条约 1-2 分钟。
+        const val KEY_SUBSCRIPTION_DETAIL_BATCH_SIZE = "subscription.detail.batch_size"
+        // 单条连续失败多少次后标 failed（不再重试，避免坏 gid 反复打上游）。
+        const val KEY_SUBSCRIPTION_DETAIL_MAX_ATTEMPTS = "subscription.detail.max_attempts"
+
         // 存量元数据巡检（docs/plan-2026-12-06-metadata-repair.md）：对已入库的
         // 下载/历史行按 gdata 批量补齐 titleJpn/uploader/pages/tags 等缺口。
         // 开关默认关（首次值得手动跑一轮全量 dry-run 看量），间隔默认 7 天——
@@ -264,6 +273,10 @@ class ServerConfigService(
             KEY_SUBSCRIPTION_BACKFILL_PAGES_PER_TICK to "20",
             KEY_SUBSCRIPTION_BACKFILL_SWEEP_INTERVAL to "60",
             KEY_SUBSCRIPTION_BACKFILL_LAST_SWEEP to "0",
+            // 详情补全：默认关；每轮 20 条；单条连续失败 3 次标 failed。
+            KEY_SUBSCRIPTION_DETAIL_ENABLED to "false",
+            KEY_SUBSCRIPTION_DETAIL_BATCH_SIZE to "20",
+            KEY_SUBSCRIPTION_DETAIL_MAX_ATTEMPTS to "3",
             // 元数据巡检：默认关，7 天一轮，回看 7 天。
             KEY_METADATA_ENABLED to "false",
             KEY_METADATA_INTERVAL_MINUTES to (7 * 24 * 60).toString(),

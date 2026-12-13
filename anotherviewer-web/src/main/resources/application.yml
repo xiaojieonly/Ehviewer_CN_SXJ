@@ -67,6 +67,13 @@ anotherviewer:
     raw-dir: ${anotherviewer.data-dir}/logs/crawl-raw
     # audit-dir 缺省 = ${anotherviewer.data-dir}/logs，显式覆盖示例：
     # audit-dir: /srv/anotherviewer/data/logs
+  subscription:
+    detail:
+      # 详情补全心跳（2026-12-13）：真正开关/批量在 KV——
+      # subscription.detail.enabled / subscription.detail.batch_size /
+      # subscription.detail.max_attempts。默认关闭，开启后按 3-5s/页节拍
+      # 把列表级元数据逐条补成详情级（体积/收藏数/种子数/完整标签）。
+      scan-interval-ms: 60000
   download:
     path: ${anotherviewer.data-dir}/downloads
     cache-path: ${anotherviewer.data-dir}/cache

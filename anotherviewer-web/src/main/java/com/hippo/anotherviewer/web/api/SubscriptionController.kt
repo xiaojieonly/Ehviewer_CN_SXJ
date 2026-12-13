@@ -33,6 +33,7 @@ import com.hippo.anotherviewer.web.service.BlockFilterService
 import com.hippo.anotherviewer.web.service.BlockedUploaderCleanupService
 import com.hippo.anotherviewer.web.service.SubscriptionBackfillService
 import com.hippo.anotherviewer.web.service.SubscriptionMetaCacheService
+import com.hippo.anotherviewer.web.service.SubscriptionMetaHydrationService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
 import com.hippo.anotherviewer.web.service.TagDictionaryService
 import com.hippo.anotherviewer.web.service.TagSuggestService
@@ -71,6 +72,7 @@ class SubscriptionController(
     private val blockedUploaderCleanupService: BlockedUploaderCleanupService,
     private val backfillService: SubscriptionBackfillService,
     private val metaCacheService: SubscriptionMetaCacheService,
+    private val hydrationService: SubscriptionMetaHydrationService,
 ) {
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
@@ -295,7 +297,17 @@ class SubscriptionController(
      */
     @GetMapping("/meta-cache/stats")
     fun metaCacheStats(): ResponseEntity<Map<String, Long>> =
-        ResponseEntity.ok(metaCacheService.stats())
+        ResponseEntity.ok(metaCacheService.stats() + hydrationService.stats())
+
+    /**
+     * 手动触发一轮详情补全（异步，立即返回受理结果）。
+     *
+     * 补全本身受 KV 批量与 3-5s/页节拍约束，一轮 20 条约 1-2 分钟；返回后
+     * 可通过 `/meta-cache/stats` 观察 pendingDetail/detail/failed 变化。
+     */
+    @PostMapping("/meta-cache/hydrate/run")
+    fun hydrateRun(): ResponseEntity<Map<String, Any>> =
+        ResponseEntity.ok(mapOf("accepted" to hydrationService.triggerOnce()))
 
     /**
      * 离线批筛：只查本地缓存，不请求 EH。

@@ -29,6 +29,36 @@ interface SubscriptionMetaRepository : JpaRepository<SubscriptionMetaEntity, Lon
     fun countAllRows(): Long
 
     /**
+     * 某一元数据层级的行数（`list` = 待详情补全，`detail` = 已补全）。
+     *
+     * 旧库升级后 `meta_level` 为 NULL 的行语义等同 `list`（尚未补详情）。
+     */
+    @Query(
+        """
+        SELECT COUNT(m) FROM SubscriptionMetaEntity m
+        WHERE (m.metaLevel IS NULL OR m.metaLevel = :level)
+        """,
+    )
+    fun countByMetaLevel(@Param("level") level: String): Long
+
+    /**
+     * 待补详情页的缓存行（新的优先）。
+     *
+     * 每轮取一批；处理成功的行 `metaLevel` 变为 `detail`，自动退出本查询；
+     * 连续失败达上限的行变为 `failed`，同样退出，不会无限重试。
+     */
+    @Query(
+        """
+        SELECT m FROM SubscriptionMetaEntity m
+        WHERE (m.metaLevel IS NULL OR m.metaLevel = 'list')
+          AND m.token IS NOT NULL
+          AND m.token <> ''
+        ORDER BY m.firstSeenAt DESC, m.id DESC
+        """,
+    )
+    fun findPendingDetail(pageable: Pageable): Page<SubscriptionMetaEntity>
+
+    /**
      * 未判定过的缓存行（离线批筛用）：按 gid 键集推进。
      *
      * `triage_decision` 按 gid 缓存判定，所以「缓存里但还没有判定」的行就是
