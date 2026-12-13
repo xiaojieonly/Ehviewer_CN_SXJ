@@ -78,4 +78,29 @@ interface SubscriptionMetaRepository : JpaRepository<SubscriptionMetaEntity, Lon
         @Param("afterGid") afterGid: Long,
         pageable: Pageable,
     ): Page<SubscriptionMetaEntity>
+
+    /**
+     * 待「判定层」评分的缓存行（2026-12-13）。
+     *
+     * 判定层 = 用完整元数据给候选打分并决定是否入下载队列，与列表层规则判定
+     * 解耦。已评分（`triage_decision.score` 非空）的行退出本查询；只处理启用
+     * 规则名下的行（规则停用则暂停评分，重新启用后自动续上）。
+     *
+     * 排序：已补详情的优先（分数依据更全），同层内按首次见到时间倒序。
+     */
+    @Query(
+        """
+        SELECT m FROM SubscriptionMetaEntity m
+        WHERE NOT EXISTS (
+            SELECT 1 FROM TriageDecisionEntity t
+            WHERE t.gid = m.gid AND t.score IS NOT NULL
+        )
+          AND EXISTS (
+            SELECT 1 FROM SubscriptionRuleEntity r
+            WHERE r.id = m.subscriptionId AND r.enabled = true AND r.deleted = false
+        )
+        ORDER BY CASE WHEN m.metaLevel = 'detail' THEN 0 ELSE 1 END, m.firstSeenAt DESC, m.id DESC
+        """,
+    )
+    fun findPendingJudgment(pageable: Pageable): Page<SubscriptionMetaEntity>
 }

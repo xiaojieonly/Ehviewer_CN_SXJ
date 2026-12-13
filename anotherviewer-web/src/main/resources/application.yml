@@ -74,6 +74,12 @@ anotherviewer:
       # subscription.detail.max_attempts。默认关闭，开启后按 3-5s/页节拍
       # 把列表级元数据逐条补成详情级（体积/收藏数/种子数/完整标签）。
       scan-interval-ms: 60000
+    judgment:
+      # 判定层心跳（2026-12-13）：真正开关/批量/配额在 KV——
+      # subscription.judgment.enabled / batch_size / daily_quota。
+      # 默认关闭；开启后刷新/追补只采集元数据，由判定层按「规则 + 评分」
+      # 每轮从缓存里挑候选入下载队列（纯本地计算，无上游请求）。
+      scan-interval-ms: 600000
   download:
     path: ${anotherviewer.data-dir}/downloads
     cache-path: ${anotherviewer.data-dir}/cache

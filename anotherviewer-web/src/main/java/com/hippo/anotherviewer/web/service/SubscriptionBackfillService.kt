@@ -255,7 +255,8 @@ class SubscriptionBackfillService(
                 }
                 // 只缓存模式：不判定、不标记 seen、不下载——这样同一批条目
                 // 之后还能被任意规则重新筛（见 /meta-cache/evaluate）。
-                if (cacheOnly) continue
+                // 判定层开启时同样只采集：判定与入队统一交给判定层。
+                if (cacheOnly || judgmentLayerEnabled()) continue
                 if (info.gid in seenGids) continue
                 newCandidates++
                 val verdict = ruleEngine.evaluate(info, params, blocked)
@@ -357,6 +358,10 @@ class SubscriptionBackfillService(
     private fun keyRule(ruleId: Long) = "subscription.backfill.rule.$ruleId"
 
     private fun keyPage(ruleId: Long) = "subscription.backfill.page.$ruleId"
+
+    /** 判定层是否接管自动下载（判定模式只采集，不下发）。 */
+    private fun judgmentLayerEnabled(): Boolean =
+        serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false)
 
     private fun emptyResult(ruleId: Long, reason: String) = BackfillResult(
         ruleId = ruleId, pagesScanned = 0, newCandidates = 0, accepted = 0,

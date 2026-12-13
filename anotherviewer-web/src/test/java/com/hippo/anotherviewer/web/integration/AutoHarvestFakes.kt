@@ -309,6 +309,16 @@ internal class FakeTriageDecisionRepository : TriageDecisionRepository {
         return store.snapshot().filter { it.subscriptionId in wanted && !it.deleted }
     }
 
+    override fun countByScoreIsNotNull(): Long =
+        store.snapshot().count { it.score != null }.toLong()
+
+    override fun findQueuedAccepts(pageable: Pageable): Page<TriageDecisionEntity> {
+        val rows = store.snapshot()
+            .filter { it.verdict == "ACCEPT" && it.score != null && !it.deleted }
+            .sortedWith(compareByDescending<TriageDecisionEntity> { it.score }.thenBy { it.createdAt })
+        return PageImpl(rows, pageable, rows.size.toLong())
+    }
+
     @Suppress("UNCHECKED_CAST")
     override fun <S : TriageDecisionEntity> save(entity: S): S = store.put(entity) as S
 

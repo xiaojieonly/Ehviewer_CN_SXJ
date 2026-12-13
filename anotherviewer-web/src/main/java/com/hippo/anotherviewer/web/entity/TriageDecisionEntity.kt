@@ -71,6 +71,15 @@ class TriageDecisionEntity {
     @Column(nullable = false)
     var confidence: Float = 0f
 
+    /**
+     * 元数据综合评分（0..1，2026-12-13 判定层引入）。
+     *
+     * 判定层用完整元数据（页数/收藏数/评分/新鲜度）给候选打分，下载队列按分数
+     * 从高到低消费；null = 尚未被判定层评过（旧行或非订阅链路）。
+     */
+    @Column
+    var score: Float? = null
+
     /** 判定理由（短文案，规则引擎的 reason / LLM 的 rationale）。 */
     @Column(length = 512)
     var rationale: String? = null

@@ -32,6 +32,7 @@ import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import com.hippo.anotherviewer.web.service.BlockFilterService
 import com.hippo.anotherviewer.web.service.BlockedUploaderCleanupService
 import com.hippo.anotherviewer.web.service.SubscriptionBackfillService
+import com.hippo.anotherviewer.web.service.SubscriptionJudgmentService
 import com.hippo.anotherviewer.web.service.SubscriptionMetaCacheService
 import com.hippo.anotherviewer.web.service.SubscriptionMetaHydrationService
 import com.hippo.anotherviewer.web.service.SubscriptionRefreshService
@@ -73,6 +74,7 @@ class SubscriptionController(
     private val backfillService: SubscriptionBackfillService,
     private val metaCacheService: SubscriptionMetaCacheService,
     private val hydrationService: SubscriptionMetaHydrationService,
+    private val judgmentService: SubscriptionJudgmentService,
 ) {
 
     /** params JSON 编解码（与 SubscriptionRefreshService 同款）。 */
@@ -308,6 +310,20 @@ class SubscriptionController(
     @PostMapping("/meta-cache/hydrate/run")
     fun hydrateRun(): ResponseEntity<Map<String, Any>> =
         ResponseEntity.ok(mapOf("accepted" to hydrationService.triggerOnce()))
+
+    /** 判定层概况：已评分行数、待入队候选数、当日配额用量。 */
+    @GetMapping("/judgment/stats")
+    fun judgmentStats(): ResponseEntity<Map<String, Any>> =
+        ResponseEntity.ok(judgmentService.stats())
+
+    /**
+     * 手动触发一轮判定（同步，纯本地计算，通常亚秒级）。
+     *
+     * 便于开启判定模式后立刻看效果，不必等 10 分钟心跳。
+     */
+    @PostMapping("/judgment/run")
+    fun judgmentRun(): ResponseEntity<Map<String, Any>> =
+        ResponseEntity.ok(judgmentService.triggerOnce())
 
     /**
      * 离线批筛：只查本地缓存，不请求 EH。

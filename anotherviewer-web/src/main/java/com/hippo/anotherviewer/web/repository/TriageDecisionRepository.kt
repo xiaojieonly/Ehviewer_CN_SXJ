@@ -4,6 +4,7 @@ import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.Pageable
 import org.springframework.data.jpa.repository.JpaRepository
+import org.springframework.data.jpa.repository.Query
 
 /**
  * 甄别判定记录仓库（docs/plan-2026-11-29-autoharvest-llm-triage.md §2.2）。
@@ -38,4 +39,27 @@ interface TriageDecisionRepository : JpaRepository<TriageDecisionEntity, Long> {
      * 避免逐规则 N+1（调用方按 verdict/subscriptionId 自行过滤）。
      */
     fun findBySubscriptionIdInAndDeletedFalse(subscriptionIds: Collection<Long>): List<TriageDecisionEntity>
+
+    /** 判定层已评分的行数（观测用）。 */
+    fun countByScoreIsNotNull(): Long
+
+    /**
+     * 判定层「已接受、待入队」的候选（2026-12-13）。
+     *
+     * 条件：score 非空（判定层评过）且 verdict=ACCEPT，并且该 gid 还没有存活的
+     * 下载行（`download_info.deleted=false`）——已经入过队的自然退出。
+     * 排序按 score 降序，让高价值候选先占用配额。
+     */
+    @Query(
+        """
+        SELECT t FROM TriageDecisionEntity t
+        WHERE t.verdict = 'ACCEPT' AND t.score IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM DownloadInfoEntity d
+            WHERE d.gid = t.gid AND d.deleted = false
+          )
+        ORDER BY t.score DESC, t.createdAt ASC
+        """,
+    )
+    fun findQueuedAccepts(pageable: Pageable): Page<TriageDecisionEntity>
 }

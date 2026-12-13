@@ -217,6 +217,20 @@ class ServerConfigService(
         // 单条连续失败多少次后标 failed（不再重试，避免坏 gid 反复打上游）。
         const val KEY_SUBSCRIPTION_DETAIL_MAX_ATTEMPTS = "subscription.detail.max_attempts"
 
+        // 判定层（2026-12-13）：订阅刷新/追补只负责「发现 + 缓存元数据」，是否
+        // 入下载队列由判定层统一决定——规则表达式 + 本地综合评分 + 每日配额。
+        // 开关默认关；打开前请确认详情补全已把元数据补得差不多，否则评分依据
+        // 只有列表级元数据。
+        const val KEY_SUBSCRIPTION_JUDGMENT_ENABLED = "subscription.judgment.enabled"
+        // 判定轮每次从缓存里取多少条未评分候选（按页数≈网络量与解析量，全内存）。
+        const val KEY_SUBSCRIPTION_JUDGMENT_BATCH_SIZE = "subscription.judgment.batch_size"
+        // 每日入队配额（本机瞬时下载能力约 200-280 本/天，默认 200）。
+        const val KEY_SUBSCRIPTION_JUDGMENT_DAILY_QUOTA = "subscription.judgment.daily_quota"
+        // 配额日窗口起点（epoch millis，无 UI）：跨天自动重置计数。
+        const val KEY_SUBSCRIPTION_JUDGMENT_DAY_START = "subscription.judgment.day_start"
+        // 当日已入队数（无 UI）。
+        const val KEY_SUBSCRIPTION_JUDGMENT_DAY_COUNT = "subscription.judgment.day_count"
+
         // 存量元数据巡检（docs/plan-2026-12-06-metadata-repair.md）：对已入库的
         // 下载/历史行按 gdata 批量补齐 titleJpn/uploader/pages/tags 等缺口。
         // 开关默认关（首次值得手动跑一轮全量 dry-run 看量），间隔默认 7 天——
@@ -277,6 +291,12 @@ class ServerConfigService(
             KEY_SUBSCRIPTION_DETAIL_ENABLED to "false",
             KEY_SUBSCRIPTION_DETAIL_BATCH_SIZE to "20",
             KEY_SUBSCRIPTION_DETAIL_MAX_ATTEMPTS to "3",
+            // 判定层：默认关；每轮 100 条候选；每日入队配额 200。
+            KEY_SUBSCRIPTION_JUDGMENT_ENABLED to "false",
+            KEY_SUBSCRIPTION_JUDGMENT_BATCH_SIZE to "100",
+            KEY_SUBSCRIPTION_JUDGMENT_DAILY_QUOTA to "200",
+            KEY_SUBSCRIPTION_JUDGMENT_DAY_START to "0",
+            KEY_SUBSCRIPTION_JUDGMENT_DAY_COUNT to "0",
             // 元数据巡检：默认关，7 天一轮，回看 7 天。
             KEY_METADATA_ENABLED to "false",
             KEY_METADATA_INTERVAL_MINUTES to (7 * 24 * 60).toString(),

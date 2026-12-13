@@ -231,6 +231,13 @@ class SubscriptionRefreshService(
                 if (processedThisPage >= MAX_CANDIDATES_PER_RULE) break // 单轮上限
                 processedThisPage++
                 newCandidates++
+                // 判定层模式（2026-12-13）：刷新只负责发现 + 缓存元数据，是否
+                // 入队由 SubscriptionJudgmentService 统一按「规则 + 评分 + 配额」
+                // 决定。这里标记 seen（列表不再重扫），但不判定、不下载。
+                if (judgmentLayerEnabled()) {
+                    markSeen(rule.id, info.gid)
+                    continue
+                }
                 val verdict = ruleEngine.evaluate(info, params, blocked)
                 // 是否已「处理完毕」：只有处理完才记入 seen 水位。
                 // 预算耗尽导致没下载的候选**必须留着重试**，否则会被永久丢弃
@@ -443,6 +450,10 @@ class SubscriptionRefreshService(
     fun serializeParams(params: SubscriptionRuleParams): String = mapper.writeValueAsString(params)
 
     private fun stamp(): Long = syncClock.next()
+
+    /** 判定层是否接管自动下载（判定模式只采集，不下发）。 */
+    private fun judgmentLayerEnabled(): Boolean =
+        serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false)
 
     /** 上游限流信号识别（509 / 429 / 自定义错误串）。 */
     private fun isRateLimited(t: Throwable): Boolean {
