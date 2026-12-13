@@ -660,11 +660,6 @@ public class SiteApplication extends RecordingApplication {
         return application.mFavouriteStatusRouter;
     }
 
-    @NonNull
-    public static String getDeveloperEmail() {
-        return "<email>".replace('$', '@');
-    }
-
     public void registerActivity(Activity activity) {
         mActivityList.add(activity);
     }

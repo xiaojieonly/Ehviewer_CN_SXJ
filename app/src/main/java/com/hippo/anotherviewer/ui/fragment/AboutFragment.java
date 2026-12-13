@@ -38,9 +38,8 @@ import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 
 import com.hippo.anotherviewer.AppConfig;
-import com.hippo.anotherviewer.SiteApplication;
 import com.hippo.anotherviewer.R;
-import com.hippo.util.AppHelper;
+import com.hippo.anotherviewer.UrlOpener;
 import com.hippo.util.ExceptionUtils;
 
 import java.io.File;
@@ -65,7 +64,7 @@ public class AboutFragment extends BasePreferenceFragmentCompat
         Preference author = findPreference(KEY_AUTHOR);
         Preference donate = findPreference(KEY_DONATE);
 
-        author.setSummary(getString(R.string.settings_about_author_summary).replace('$', '@'));
+        author.setSummary(getString(R.string.settings_about_author_summary));
 
         author.setOnPreferenceClickListener(this);
         donate.setOnPreferenceClickListener(this);
@@ -75,9 +74,8 @@ public class AboutFragment extends BasePreferenceFragmentCompat
     public boolean onPreferenceClick(Preference preference) {
         String key = preference.getKey();
         Activity activity =getActivity();
-        if (KEY_AUTHOR.equals(key)&&activity!=null) {
-            AppHelper.sendEmail(activity, SiteApplication.getDeveloperEmail(),
-                    "About AnotherViewer", null);
+        if (KEY_AUTHOR.equals(key) && activity != null) {
+            UrlOpener.openUrl(activity, "https://github.com/PegionFish", false);
         } else if (KEY_DONATE.equals(key)) {
             showDonationDialog();
         }

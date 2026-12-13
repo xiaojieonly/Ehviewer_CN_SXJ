@@ -90,7 +90,7 @@
 
 - 环境：Windows，JDK 21（`C:\Users\dev\jdk\jdk-21.0.12.1+1`），离线 Gradle；MSYS bash 下 `./gradlew` 因 CRLF 不可用，统一用 `cmd /c` 调 `gradlew.bat`。
 - 移植前基线：`:app:compileAppReleaseReleaseKotlin` 任务名可用（`compileAppReleaseKotlin` 有歧义），编译链路正常。
-- 资源阻塞修复：`strings.xml` 等 8 个 locale 的 `settings_about_author_summary` 原为 `PegionFish &lt;<email>&gt;`（`<email>` 未转义，aapt2 报 XML 结构错误，属既有问题）。统一改为 `PegionFish &lt;PegionFish$users.noreply.github.com&gt;`（沿用上游用 `$` 代替 `@` 的反爬写法）。
+- 资源阻塞修复：`strings.xml` 等 8 个 locale 的 `settings_about_author_summary` 原为 `PegionFish &lt;<email>&gt;`（`<email>` 未转义，aapt2 报 XML 结构错误，属既有问题）。统一改为 GitHub 主页链接（关于页不再显示邮箱）。
 - 编译（移植后 + 资源修复）：`:app:compileAppReleaseReleaseKotlin` **BUILD SUCCESSFUL（55s）**。
 - 单测：新增 `GalleryDetailParserSpriteTest`（Robolectric，3 个用例：上游真实 fixture 20 条雪碧图、第二行纵向位移、WITH_LABEL 正则）**3/3 通过**。
 - 既有测试修复：`GalleryListParserTest` 三处断言用了 JUnit5 参数顺序而 import 是 JUnit4，导致 `:app:compileAppReleaseDebugUnitTestJavaWithJavac` 直接编译失败（`f275f65b` 起遗留）；已改为 JUnit4 顺序（message 在前）。
