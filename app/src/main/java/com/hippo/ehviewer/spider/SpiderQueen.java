@@ -607,12 +607,16 @@ public final class SpiderQueen implements Runnable {
         }
 
         // Add to request
+        boolean checkLocalFirst = false;
         synchronized (mRequestPageQueue) {
             if (state == STATE_NONE) {
                 if (force) {
                     mForceRequestPageQueue.add(index);
                 } else {
+                    // 仍立即入队，保证 cancelRequest 能撤销；同时另派一个 IO 任务，
+                    // 本地已有图片时直接把这一页标记完成，不必等被下载任务占满的 worker
                     mRequestPageQueue.add(index);
+                    checkLocalFirst = true;
                 }
             }
 
@@ -631,6 +635,11 @@ public final class SpiderQueen implements Runnable {
                     }
                 }
             }
+        }
+
+        if (checkLocalFirst) {
+            // 本地已有图片的页直接在 IO 线程标记完成，不必占用下载 worker 的名额
+            IoThreadPoolExecutor.Companion.getInstance().execute(() -> checkLocalPage(index));
         }
 
         Object result;
@@ -664,6 +673,63 @@ public final class SpiderQueen implements Runnable {
         tryToEnsureWorkers();
 
         return result;
+    }
+
+    /**
+     * 在 IO 线程确认这一页本地是否已有图片。
+     * 已下载或已缓存的页直接标记完成，后续由 listener 回到 GL 线程重新请求进入解码队列；
+     * 该页在调用前已照常排入请求队列，本地缺失时无需额外处理，worker 会自行下载。
+     * 运行期间状态可能被强制刷新或 cancel 改变，因此标记完成前复查状态。
+     *
+     * @param index 页号
+     */
+    private void checkLocalPage(int index) {
+        if (mQueenThread == null) {
+            return;
+        }
+        int[] pageStateArray = mPageStateArray;
+        if (pageStateArray == null || index < 0 || index >= pageStateArray.length) {
+            // 总页数尚未就绪时 worker 会按原流程处理，这里不介入
+            return;
+        }
+        // 期间可能已被强制请求、取消或其它请求处理
+        if (STATE_NONE != getPageState(index)) {
+            return;
+        }
+
+        int mode = mSpiderDen.getMode();
+        if (!mSpiderDen.containsExistingImage(index, mode)) {
+            return;
+        }
+
+        // 文件检查耗时，不能放在状态锁内；拿到结果后再原子地确认这一页仍是待处理状态，
+        // 否则可能把已经交给下载线程的页覆盖成完成
+        if (markPageFinishedIfNone(index, pageStateArray)) {
+            // 已经从请求队列消失，避免 worker 再取一次；worker 侧的状态检查也能兜住
+            synchronized (mRequestPageQueue) {
+                mRequestPageQueue.remove(index);
+                mRequestPageQueue2.remove(index);
+            }
+            // 通知放在锁外，避免 listener 回主流程时再抢状态锁
+            notifyPageSuccess(index);
+        }
+    }
+
+    /**
+     * 仅当这一页仍是待处理状态时把它标记为已完成，并同步完成计数与进度清理。
+     * 标记与判定必须在同一把状态锁内完成，调用方负责在锁外发通知。
+     *
+     * @param expectedArray 调用方读取状态时看到的状态数组，用来发现数组已被重建
+     * @return true 表示本次成功把该页标记为完成
+     */
+    private boolean markPageFinishedIfNone(int index, int[] expectedArray) {
+        synchronized (mPageStateLock) {
+            if (mPageStateArray != expectedArray || expectedArray[index] != STATE_NONE) {
+                return false;
+            }
+            applyPageStateLocked(index, STATE_FINISHED, null);
+            return true;
+        }
     }
 
     private void ensureWorkers() {
@@ -1180,39 +1246,54 @@ public final class SpiderQueen implements Runnable {
     }
 
     private void updatePageState(int index, @State int state, String error) {
-        int oldState;
+        String notifyError;
         synchronized (mPageStateLock) {
-            oldState = mPageStateArray[index];
-            mPageStateArray[index] = state;
+            notifyError = applyPageStateLocked(index, state, error);
+        }
+        notifyPageStateChanged(index, state, notifyError);
+    }
 
-            if (!isStateDone(oldState) && isStateDone(state)) {
-                mDownloadedPages.incrementAndGet();
-            } else if (isStateDone(oldState) && !isStateDone(state)) {
-                mDownloadedPages.decrementAndGet();
-            }
-            if (oldState != STATE_FINISHED && state == STATE_FINISHED) {
-                mFinishedPages.incrementAndGet();
-            } else if (oldState == STATE_FINISHED && state != STATE_FINISHED) {
-                mFinishedPages.decrementAndGet();
-            }
+    /**
+     * 在已持有 {@link #mPageStateLock} 的前提下写入页面状态，并同步完成计数与进度清理。
+     *
+     * @return 需要随失败通知一起上报的错误文案
+     */
+    private String applyPageStateLocked(int index, @State int state, String error) {
+        int oldState = mPageStateArray[index];
+        mPageStateArray[index] = state;
 
-            // Clear
-            if (state == STATE_DOWNLOADING) {
-                mPageErrorMap.remove(index);
-            } else if (state == STATE_FINISHED || state == STATE_FAILED) {
-                mPagePercentMap.remove(index);
-            }
-
-            // Get default error
-            if (state == STATE_FAILED) {
-                if (error == null) {
-                    error = GetText.getString(R.string.error_unknown);
-                }
-                mPageErrorMap.put(index, error);
-            }
+        if (!isStateDone(oldState) && isStateDone(state)) {
+            mDownloadedPages.incrementAndGet();
+        } else if (isStateDone(oldState) && !isStateDone(state)) {
+            mDownloadedPages.decrementAndGet();
+        }
+        if (oldState != STATE_FINISHED && state == STATE_FINISHED) {
+            mFinishedPages.incrementAndGet();
+        } else if (oldState == STATE_FINISHED && state != STATE_FINISHED) {
+            mFinishedPages.decrementAndGet();
         }
 
-        // Notify listeners
+        // Clear
+        if (state == STATE_DOWNLOADING) {
+            mPageErrorMap.remove(index);
+        } else if (state == STATE_FINISHED || state == STATE_FAILED) {
+            mPagePercentMap.remove(index);
+        }
+
+        // Get default error
+        if (state == STATE_FAILED) {
+            if (error == null) {
+                error = GetText.getString(R.string.error_unknown);
+            }
+            mPageErrorMap.put(index, error);
+        }
+        return error;
+    }
+
+    /**
+     * 在状态锁外通知页面状态变化，避免 listener 回调时再次进入状态锁。
+     */
+    private void notifyPageStateChanged(int index, @State int state, String error) {
         if (state == STATE_FAILED) {
             notifyPageFailure(index, error);
         } else if (state == STATE_FINISHED) {

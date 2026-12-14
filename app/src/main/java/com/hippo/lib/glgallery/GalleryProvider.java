@@ -32,6 +32,8 @@ import com.hippo.lib.yorozuya.OSUtils;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.HashMap;
+import java.util.Map;
 
 public abstract class GalleryProvider {
 
@@ -39,6 +41,11 @@ public abstract class GalleryProvider {
     public static final int STATE_ERROR = -2;
 
     private final ConcurrentPool<NotifyTask> mNotifyTaskPool = new ConcurrentPool<>(5);
+    /**
+     * 每页当前排队中的进度通知。下载时每读一小段都会回调进度，
+     * 全部入 GL idle 队列会把解码结果压在队尾，因此同页只保留一个任务并原地更新数值。
+     */
+    private final Map<Integer, NotifyTask> mPendingProgress = new HashMap<>();
     private volatile Listener mListener;
     private volatile GLRoot mGLRoot;
 
@@ -136,6 +143,11 @@ public abstract class GalleryProvider {
         notify(NotifyTask.TYPE_FAILED, index, 0.0f, null, error);
     }
 
+    /**
+     * 把通知投递到 GL idle 队列。同一页的进度通知会合并成一个排队任务，
+     * 后续进度只更新它携带的数值；切换到其它状态时先丢弃该页残留的进度任务，
+     * 避免成功或失败之后仍被旧的进度值覆盖显示。
+     */
     private void notify(@NotifyTask.Type int type, int index, float percent, ImageWrapper image, String error) {
         Listener listener = mListener;
         if (listener == null) {
@@ -147,12 +159,29 @@ public abstract class GalleryProvider {
             return;
         }
 
-        NotifyTask task = mNotifyTaskPool.pop();
-        if (task == null) {
-            task = new NotifyTask(listener, mNotifyTaskPool);
+        synchronized (mPendingProgress) {
+            if (type == NotifyTask.TYPE_PERCENT) {
+                NotifyTask pending = mPendingProgress.get(index);
+                if (pending != null) {
+                    // 队列里已有该页的进度任务，直接改数值，不再新增任务
+                    pending.updatePercent(percent);
+                    return;
+                }
+            } else {
+                // 状态变化后，旧进度任务不能再代表这一页
+                mPendingProgress.remove(index);
+            }
+
+            NotifyTask task = mNotifyTaskPool.pop();
+            if (task == null) {
+                task = new NotifyTask(listener, mNotifyTaskPool, mPendingProgress);
+            }
+            task.setData(type, index, percent, image, error);
+            if (type == NotifyTask.TYPE_PERCENT) {
+                mPendingProgress.put(index, task);
+            }
+            glRoot.addOnGLIdleListener(task);
         }
-        task.setData(type, index, percent, image, error);
-        glRoot.addOnGLIdleListener(task);
     }
 
     private static class NotifyTask implements GLRoot.OnGLIdleListener {
@@ -170,6 +199,10 @@ public abstract class GalleryProvider {
 
         private final Listener mListener;
         private final ConcurrentPool<NotifyTask> mPool;
+        /**
+         * 所在 GalleryProvider 的待处理进度表，进度任务执行时用来清理自己。
+         */
+        private final Map<Integer, NotifyTask> mPendingProgress;
 
         @Type
         private int mType;
@@ -178,9 +211,11 @@ public abstract class GalleryProvider {
         private ImageWrapper mImage;
         private String mError;
 
-        public NotifyTask(Listener listener, ConcurrentPool<NotifyTask> pool) {
+        public NotifyTask(Listener listener, ConcurrentPool<NotifyTask> pool,
+                          Map<Integer, NotifyTask> pendingProgress) {
             mListener = listener;
             mPool = pool;
+            mPendingProgress = pendingProgress;
         }
 
         public void setData(@Type int type, int index, float percent, ImageWrapper image, String error) {
@@ -189,6 +224,13 @@ public abstract class GalleryProvider {
             mPercent = percent;
             mImage = image;
             mError = error;
+        }
+
+        /**
+         * 只更新进度值。调用方必须持有 {@link #mPendingProgress} 的锁。
+         */
+        public void updatePercent(float percent) {
+            mPercent = percent;
         }
 
         @Override
@@ -205,7 +247,16 @@ public abstract class GalleryProvider {
                     mListener.onPageWait(mIndex);
                     break;
                 case TYPE_PERCENT:
-                    mListener.onPagePercent(mIndex, mPercent);
+                    // 执行时先把自己从待处理表摘掉并取走最新数值，
+                    // 之后的进度会重新建任务，不会覆盖这一帧的显示
+                    float percent;
+                    synchronized (mPendingProgress) {
+                        if (mPendingProgress.get(mIndex) == this) {
+                            mPendingProgress.remove(mIndex);
+                        }
+                        percent = mPercent;
+                    }
+                    mListener.onPagePercent(mIndex, percent);
                     break;
                 case TYPE_SUCCEED:
                     mListener.onPageSucceed(mIndex, mImage);

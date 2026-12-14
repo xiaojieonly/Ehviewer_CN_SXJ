@@ -202,6 +202,13 @@ public final class SpiderDen {
         mMode = mode;
     }
 
+    /**
+     * 返回当前 SpiderDen 的工作模式，供调用方在异步检查前后判断模式是否被切换。
+     */
+    public int getMode() {
+        return mMode;
+    }
+
     public boolean isDownloadMode() {
         return mMode == SpiderQueen.MODE_DOWNLOAD;
     }
@@ -358,6 +365,17 @@ public final class SpiderDen {
         } else {
             return false;
         }
+    }
+
+    /**
+     * 只检查本地是否已有这一页的图片，不做任何拷贝或删除。
+     * 阅读时用来在下载线程之外尽快把已下载的页标记为完成，
+     * 因此不能像 {@link #contain(int)} 那样在下载模式下触发缓存回拷。
+     *
+     * @param mode 调用方读到的当前模式，用于判断缓存是否需要计入
+     */
+    public boolean containsExistingImage(int index, @SpiderQueen.Mode int mode) {
+        return (mode == SpiderQueen.MODE_READ && containInCache(index)) || containInDownloadDir(index);
     }
 
     private boolean removeFromCache(int index) {
