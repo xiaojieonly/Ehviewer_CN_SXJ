@@ -5,13 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.net.toUri
+import com.hippo.content.FileProvider
 import com.hippo.ehviewer.Analytics
-import com.hippo.ehviewer.client.EhConfig
+import com.hippo.ehviewer.AppConfig
 import com.hippo.lib.yorozuya.IOUtils
 import com.hippo.unifile.UniFile
 import java.io.File
@@ -103,51 +105,66 @@ class FileUtils {
         }
 
         /**
-         * 打开目录
-         *
-         * @param path
-         * @param context
+         * 打开种子所在目录。公共存储走系统文档选择器并定位到实际目录；
+         * 应用专属目录用 FileProvider 授权，避免仍打开公共 Download 而看不到文件。
          */
         @JvmStatic
         fun openAssignFolder(path: String, context: Context) {
-            Log.d(TAG,path)
+            Log.d(TAG, path)
             val file = File(path)
             if (!file.exists()) {
                 return
             }
-            val intent: Intent
-//            intent= Intent(Intent.ACTION_VIEW)
-//            intent.setDataAndType(path.toUri(), "vnd.android.document/directory");
-//
-//            if (intent.resolveActivity(context.getPackageManager()) != null) {
-//                context.startActivity(intent)
-//            } else {
-//                Handler(Looper.getMainLooper()).post {
-//                    Toast.makeText(context, "无法打开下载目录", Toast.LENGTH_SHORT).show();
-//                }
-//            }
-
-//                    Uri uri = Uri.parse(path);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val uri =
-                    ("content://com.android.externalstorage.documents/document/primary%3ADownload/" + EhConfig.TORRENT_PATH).toUri()
-                intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.setType("*/*")
-                intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri)
+            val intent = if (AppConfig.isUnderAppSpecificStorage(file.absolutePath)) {
+                appSpecificFolderIntent(context, file)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                publicFolderIntent(file)
             } else {
-                intent = Intent(Intent.ACTION_GET_CONTENT)
-                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.setType("*/*")
-                intent.setDataAndType(Uri.fromFile(file), "file/*")
+                Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    setDataAndType(Uri.fromFile(file), "file/*")
+                }
             }
-
             try {
-//            context.startActivity(intent);
-                context.startActivity(Intent.createChooser(intent, "选择浏览工具"))
+                val chooser = Intent.createChooser(intent, "选择浏览工具")
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                context.startActivity(chooser)
             } catch (e: ActivityNotFoundException) {
                 e.printStackTrace()
             }
+        }
+
+        /**
+         * 用 FileProvider 把应用专属目录交给外部文件管理器查看。
+         */
+        private fun appSpecificFolderIntent(context: Context, file: File): Intent {
+            val authority = context.packageName + ".fileprovider"
+            val uri = FileProvider.getUriForFile(context, authority, file)
+            return Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+        /**
+         * 按实际路径定位公共存储目录，不再固定打开 Download/Ehviewer/Torrent。
+         */
+        private fun publicFolderIntent(file: File): Intent {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.type = "*/*"
+            val root = Environment.getExternalStorageDirectory().absolutePath
+            val absolute = file.absolutePath
+            val prefix = if (root.endsWith("/")) root else "$root/"
+            if (absolute == root || absolute.startsWith(prefix)) {
+                val relative = absolute.removePrefix(prefix).trimStart('/', '\\')
+                val documentUri = (
+                    "content://com.android.externalstorage.documents/document/primary%3A" +
+                        Uri.encode(relative, "/")
+                    ).toUri()
+                intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, documentUri)
+            }
+            return intent
         }
 
         @JvmStatic

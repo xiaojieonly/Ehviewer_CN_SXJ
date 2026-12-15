@@ -16,10 +16,18 @@
 
 package com.hippo.ehviewer;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Environment;
+
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+
+import com.hippo.ehviewer.client.EhConfig;
 import com.hippo.ehviewer.client.exception.ParseException;
 import com.hippo.util.ReadableTime;
 import com.hippo.util.IoThreadPoolExecutor;
@@ -57,13 +65,100 @@ public class AppConfig {
         sContext = context.getApplicationContext();
     }
 
+    /**
+     * 是否可以向共享存储根目录写入。Android 11 及以上看「所有文件访问」，
+     * 更低版本看写入外部存储的运行时权限。
+     */
+    public static boolean canUsePublicStorage() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        if (sContext == null) {
+            return false;
+        }
+        return ContextCompat.checkSelfPermission(sContext, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * 应用数据根目录。已有公共存储权限时仍使用共享存储下的 EhViewer，
+     * 未授权时改用应用专属外部目录，不需要存储权限。
+     */
     @Nullable
     public static File getExternalAppDir() {
-        if (Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+        if (canUsePublicStorage()
+                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
             File dir = new File(Environment.getExternalStorageDirectory(), APP_DIRNAME);
-            return FileUtils.ensureDirectory(dir) ? dir : null;
+            if (FileUtils.ensureDirectory(dir)) {
+                return dir;
+            }
         }
-        return null;
+        return getAppSpecificRoot();
+    }
+
+    /**
+     * 未授予公共存储权限时的根目录，对应 Android/data/包名/files。
+     */
+    @Nullable
+    public static File getAppSpecificRoot() {
+        if (sContext == null) {
+            return null;
+        }
+        File dir = sContext.getExternalFilesDir(null);
+        return dir != null && FileUtils.ensureDirectory(dir) ? dir : null;
+    }
+
+    /**
+     * 路径是否位于本应用专属存储内。这类 file 路径不依赖公共存储权限。
+     */
+    public static boolean isUnderAppSpecificStorage(@NonNull String path) {
+        if (sContext == null) {
+            return false;
+        }
+        String normalized = normalizePath(path);
+        File[] dirs = ContextCompat.getExternalFilesDirs(sContext, null);
+        if (dirs != null) {
+            for (File dir : dirs) {
+                if (dir != null && isPathUnder(normalized, normalizePath(dir.getPath()))) {
+                    return true;
+                }
+            }
+        }
+        File internal = sContext.getFilesDir();
+        return internal != null && isPathUnder(normalized, normalizePath(internal.getPath()));
+    }
+
+    /**
+     * 种子保存目录。已授权时仍写到公共 Download/Ehviewer/Torrent，否则写到应用专属目录。
+     */
+    @Nullable
+    public static File getTorrentDir() {
+        if (canUsePublicStorage()
+                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+            File dir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    EhConfig.TORRENT_PATH);
+            if (FileUtils.ensureDirectory(dir)) {
+                return dir;
+            }
+        }
+        return getDirInExternalAppDir("Torrent");
+    }
+
+    private static boolean isPathUnder(String path, String root) {
+        if (path.equals(root)) {
+            return true;
+        }
+        String prefix = root.endsWith(File.separator) ? root : root + File.separator;
+        return path.startsWith(prefix);
+    }
+
+    private static String normalizePath(String path) {
+        try {
+            return new File(path).getCanonicalPath();
+        } catch (IOException e) {
+            return new File(path).getAbsolutePath();
+        }
     }
 
     /**

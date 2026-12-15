@@ -35,6 +35,10 @@
         name="external_file_path"
         path="EhViewer/temp/files" />
 
+    <external-files-path
+        name="app_external_files"
+        path="." />
+
     <external-cache-path
         name="external_cache_path"
         path="EhViewer/temp/cache" />

@@ -772,28 +772,104 @@ public class Settings {
     /********************
      ****** Download
      ********************/
+    public static final String KEY_DECLINED_PUBLIC_STORAGE = "declined_public_storage";
+
+    /**
+     * 用户是否在启动询问中点过「暂不」。只由否定按钮写入，有公共存储权限时不参与目录选择。
+     */
+    public static boolean hasDeclinedPublicStoragePermission() {
+        return getBoolean(KEY_DECLINED_PUBLIC_STORAGE, false);
+    }
+
+    /**
+     * 记录用户在启动询问中点了「暂不」，之后的冷启动不再弹出授权说明。
+     */
+    public static void putDeclinedPublicStoragePermission(boolean value) {
+        putBoolean(KEY_DECLINED_PUBLIC_STORAGE, value);
+    }
+
     public static final String KEY_DOWNLOAD_SAVE_SCHEME = "image_scheme";
     public static final String KEY_DOWNLOAD_SAVE_AUTHORITY = "image_authority";
     public static final String KEY_DOWNLOAD_SAVE_PATH = "image_path";
     public static final String KEY_DOWNLOAD_SAVE_QUERY = "image_query";
     public static final String KEY_DOWNLOAD_SAVE_FRAGMENT = "image_fragment";
 
+    /**
+     * 当前实际使用的下载目录。已保存的 SAF 树和应用专属 file 路径直接使用；
+     * 公共 file 路径仅在已有公共存储权限时使用。不可用时回退到默认目录，且不写回偏好。
+     */
     @Nullable
     public static UniFile getDownloadLocation() {
-        UniFile dir = null;
+        UniFile saved = readSavedDownloadLocation();
+        if (saved != null && canKeepSavedDownloadLocation(saved)) {
+            return saved;
+        }
+        return UniFile.fromFile(AppConfig.getDefaultDownloadDir());
+    }
+
+    /**
+     * 用户曾保存公共 file 下载路径，但当前没有公共存储权限。
+     * 下载会临时改用应用专属目录，授权恢复后原路径重新生效。
+     */
+    public static boolean isSavedPublicDownloadLocationUnavailable() {
+        UniFile saved = readSavedDownloadLocation();
+        if (saved == null) {
+            return false;
+        }
+        Uri uri = saved.getUri();
+        if (uri == null || !"file".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        String path = uri.getPath();
+        if (path == null || AppConfig.isUnderAppSpecificStorage(path)) {
+            return false;
+        }
+        return !AppConfig.canUsePublicStorage();
+    }
+
+    @Nullable
+    private static UniFile readSavedDownloadLocation() {
+        String scheme = getString(KEY_DOWNLOAD_SAVE_SCHEME, null);
+        if (scheme == null || scheme.isEmpty()) {
+            return null;
+        }
         try {
             Uri.Builder builder = new Uri.Builder();
-            builder.scheme(getString(KEY_DOWNLOAD_SAVE_SCHEME, null));
+            builder.scheme(scheme);
             builder.encodedAuthority(getString(KEY_DOWNLOAD_SAVE_AUTHORITY, null));
             builder.encodedPath(getString(KEY_DOWNLOAD_SAVE_PATH, null));
             builder.encodedQuery(getString(KEY_DOWNLOAD_SAVE_QUERY, null));
             builder.encodedFragment(getString(KEY_DOWNLOAD_SAVE_FRAGMENT, null));
-            dir = UniFile.fromUri(sContext, builder.build());
+            return UniFile.fromUri(sContext, builder.build());
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
-            // Ignore
+            return null;
         }
-        return dir != null ? dir : UniFile.fromFile(AppConfig.getDefaultDownloadDir());
+    }
+
+    /**
+     * SAF 树和应用专属目录不依赖公共存储权限。公共 file 路径只在已授权时保留。
+     */
+    private static boolean canKeepSavedDownloadLocation(@NonNull UniFile dir) {
+        Uri uri = dir.getUri();
+        if (uri == null) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || scheme.isEmpty()) {
+            return false;
+        }
+        if (!"file".equalsIgnoreCase(scheme)) {
+            return true;
+        }
+        String path = uri.getPath();
+        if (path == null) {
+            return false;
+        }
+        if (AppConfig.isUnderAppSpecificStorage(path)) {
+            return true;
+        }
+        return AppConfig.canUsePublicStorage();
     }
 
     public static void putDownloadLocation(@NonNull UniFile location) {

@@ -16,20 +16,26 @@
 
 package com.hippo.ehviewer.ui.fragment;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.ProgressDialog;
+import android.content.ActivityNotFoundException;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.AsyncTask;
 import android.os.Build;
 import android.os.Bundle;
 import android.widget.Toast;
+
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 
+import com.hippo.ehviewer.AppConfig;
 import com.hippo.ehviewer.EhApplication;
 import com.hippo.ehviewer.EhDB;
 import com.hippo.ehviewer.R;
@@ -61,6 +67,8 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
     public static final int REQUEST_CODE_PICK_IMAGE_DIR = 0;
     public static final int REQUEST_CODE_PICK_IMAGE_DIR_L = 1;
     private static final int REQUEST_CODE_PICK_DOWNLOAD_IMPORT_FILE = 2;
+    private static final int REQUEST_CODE_WRITE_EXTERNAL_STORAGE = 3;
+    private static final String KEY_AWAITING_ALL_FILES_ACCESS = "awaiting_all_files_access";
 
     public static final String KEY_DOWNLOAD_LOCATION = "download_location";
     public static final String KEY_EXPORT_DOWNLOAD_ITEMS = "export_download_items";
@@ -69,6 +77,49 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
 
     @Nullable
     private Preference mDownloadLocation;
+    private boolean mAwaitingAllFilesAccess;
+
+    @Override
+    public void onCreate(@Nullable Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            mAwaitingAllFilesAccess = savedInstanceState.getBoolean(KEY_AWAITING_ALL_FILES_ACCESS);
+        }
+    }
+
+    @Override
+    public void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(KEY_AWAITING_ALL_FILES_ACCESS, mAwaitingAllFilesAccess);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (!mAwaitingAllFilesAccess) {
+            return;
+        }
+        mAwaitingAllFilesAccess = false;
+        if (AppConfig.canUsePublicStorage()) {
+            launchDirPicker();
+        } else {
+            Toast.makeText(getActivity(), R.string.you_rejected_me, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
+                                           @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_CODE_WRITE_EXTERNAL_STORAGE) {
+            return;
+        }
+        if (grantResults.length == 1 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            launchDirPicker();
+        } else {
+            Toast.makeText(getActivity(), R.string.you_rejected_me, Toast.LENGTH_SHORT).show();
+        }
+    }
 
     @Override
     public void onCreatePreferences(@Nullable Bundle savedInstanceState, @Nullable String rootKey) {
@@ -199,12 +250,58 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
     }
 
     private void openDirPicker() {
+        if (AppConfig.canUsePublicStorage()) {
+            launchDirPicker();
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            mAwaitingAllFilesAccess = requestAllFilesAccess(activity);
+            if (!mAwaitingAllFilesAccess) {
+                Toast.makeText(activity, R.string.you_rejected_me, Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                REQUEST_CODE_WRITE_EXTERNAL_STORAGE);
+    }
+
+    private void launchDirPicker() {
         UniFile uniFile = Settings.getDownloadLocation();
         Intent intent = new Intent(getActivity(), DirPickerActivity.class);
         if (uniFile != null) {
             intent.putExtra(DirPickerActivity.KEY_FILE_URI, uniFile.getUri());
         }
         startActivityForResult(intent, REQUEST_CODE_PICK_IMAGE_DIR);
+    }
+
+    /**
+     * 部分系统会拒绝应用专属的「所有文件访问」页。先打开应用页，失败再打开总列表。
+     */
+    private boolean requestAllFilesAccess(@NonNull Activity activity) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false;
+        }
+        Intent appSpecific = new Intent(
+                android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+        appSpecific.setData(Uri.parse("package:" + activity.getPackageName()));
+        if (startActivityQuietly(activity, appSpecific)) {
+            return true;
+        }
+        Intent global = new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+        return startActivityQuietly(activity, global);
+    }
+
+    private boolean startActivityQuietly(@NonNull Activity activity, @NonNull Intent intent) {
+        try {
+            activity.startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            return false;
+        }
     }
 
     private void openDirPickerL() {

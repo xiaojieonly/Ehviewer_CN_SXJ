@@ -513,11 +513,19 @@ public final class MainActivity extends StageActivity
     }
 
     private void checkDownloadLocation() {
+        if (Settings.isSavedPublicDownloadLocationUnavailable()) {
+            showInvalidDownloadLocation();
+            return;
+        }
         UniFile uniFile = Settings.getDownloadLocation();
         // null == uniFile for first start
         if (null == uniFile || uniFile.ensureDir()) {
             return;
         }
+        showInvalidDownloadLocation();
+    }
+
+    private void showInvalidDownloadLocation() {
         new AlertDialog.Builder(this)
                 .setTitle(R.string.waring)
                 .setMessage(R.string.invalid_download_location)
@@ -532,15 +540,7 @@ public final class MainActivity extends StageActivity
     }
 
     private void onInit() {
-        // Check permission
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                requestAllFilesAccessPermissionSafely();
-            }
-        } else {
-            PermissionRequester.request(this, Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                    getString(R.string.write_rationale), PERMISSION_REQUEST_WRITE_EXTERNAL_STORAGE);
-        }
+        askPublicStoragePermissionIfNeeded();
         EhCookieStore store = EhApplication.getEhCookieStore(getApplicationContext());
         List<Cookie> eCookies = store.getCookies(HttpUrl.get(EhUrl.HOST_E));
         List<Cookie> exCookies = store.getCookies(HttpUrl.get(EhUrl.HOST_EX));
@@ -571,6 +571,32 @@ public final class MainActivity extends StageActivity
 //            Settings.setLoginState(false);
 //        }
         Settings.setLoginState(ipbMemberId != null || ipbPassHash != null || igneous != null);
+    }
+
+    /**
+     * 冷启动时若还没有公共存储权限，询问是否授权以读取旧的公共目录数据。
+     * 点过「暂不」后不再询问；从系统设置返回后也不在 onResume 里重复弹出。
+     */
+    private void askPublicStoragePermissionIfNeeded() {
+        if (AppConfig.canUsePublicStorage() || Settings.hasDeclinedPublicStoragePermission()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setMessage(R.string.public_storage_permission_message)
+                .setPositiveButton(R.string.public_storage_permission_grant,
+                        (dialog, which) -> requestPublicStoragePermission())
+                .setNegativeButton(R.string.public_storage_permission_later,
+                        (dialog, which) -> Settings.putDeclinedPublicStoragePermission(true))
+                .show();
+    }
+
+    private void requestPublicStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            requestAllFilesAccessPermissionSafely();
+        } else {
+            PermissionRequester.request(this, Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    getString(R.string.write_rationale), PERMISSION_REQUEST_WRITE_EXTERNAL_STORAGE);
+        }
     }
 
     /**

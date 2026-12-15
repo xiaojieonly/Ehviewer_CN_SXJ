@@ -1,13 +1,10 @@
 package com.hippo.ehviewer.ui.scene.gallery.detail;
 
-import static com.hippo.ehviewer.client.EhConfig.TORRENT_PATH;
-
 import android.annotation.SuppressLint;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
@@ -24,6 +21,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 
+import com.hippo.ehviewer.AppConfig;
 import com.hippo.ehviewer.EhApplication;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.client.EhClient;
@@ -36,6 +34,7 @@ import com.hippo.util.ExceptionUtils;
 import com.hippo.util.FileUtils;
 import com.hippo.widget.ProgressView;
 
+import java.io.File;
 import java.lang.ref.WeakReference;
 
 import okhttp3.OkHttpClient;
@@ -322,7 +321,12 @@ class TorrentDownloadController {
             try {
                 String url = torrentList[position].url;
                 String name = DownloadTorrentManager.createTorrentFileName(torrentList[position].name, url);
-                String path = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getPath() + "/" + TORRENT_PATH;
+                File torrentDir = AppConfig.getTorrentDir();
+                if (torrentDir == null) {
+                    Toast.makeText(context, R.string.directory_not_writable, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String path = torrentDir.getPath();
                 DownloadTorrentManager downloadTorrentManager = DownloadTorrentManager.get(okHttpClient);
                 if (!EhApplication.addDownloadTorrent(context, url)) {
                     Toast.makeText(context, R.string.downloading, Toast.LENGTH_LONG).show();
