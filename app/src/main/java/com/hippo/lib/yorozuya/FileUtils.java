@@ -165,34 +165,54 @@ public final class FileUtils {
         }
     }
 
+    /**
+     * 去掉不能做文件名的字符，并把 UTF-8 长度限制在 255 字节以内。
+     * 补充平面字符（如表情）和落单代理项会被整段丢掉，截断只发生在完整码点边界。
+     */
     public static String sanitizeFilename(@NonNull String filename) {
-        // Remove forbidden_filename_characters
         filename = StringUtils.remove(filename, FORBIDDEN_FILENAME_CHARACTERS);
 
-        // Ensure utf-8 byte count <= 255
+        StringBuilder builder = new StringBuilder(filename.length());
         int byteCount = 0;
-        int length = 0;
-        for (int len = filename.length(); length < len; length++) {
-            char ch = filename.charAt(length);
-            if (ch <= 0x7F) {
-                byteCount++;
-            } else if (ch <= 0x7FF) {
-                byteCount += 2;
-            } else if (Character.isHighSurrogate(ch)) {
-                byteCount += 4;
-                ++length;
-            } else {
-                byteCount += 3;
+        int index = 0;
+        while (index < filename.length()) {
+            int codePoint = filename.codePointAt(index);
+            int charCount = Character.charCount(codePoint);
+            if (!isIllegalFilenameCodePoint(codePoint)) {
+                int nextByteCount = byteCount + utf8ByteCount(codePoint);
+                if (nextByteCount > 255) {
+                    break;
+                }
+                builder.appendCodePoint(codePoint);
+                byteCount = nextByteCount;
             }
-            // Meet max byte count
-            if (byteCount > 255) {
-                filename = filename.substring(0, length);
-                break;
-            }
+            index += charCount;
         }
 
-        // Trim
-        return StringUtils.trim(filename);
+        return StringUtils.trim(builder.toString());
+    }
+
+    /**
+     * 控制字符、DEL、补充平面字符和落单代理项在 FAT 与 SAF 上无法作为目录名。
+     */
+    private static boolean isIllegalFilenameCodePoint(int codePoint) {
+        return codePoint <= 0x1F
+                || codePoint == 0x7F
+                || codePoint > 0xFFFF
+                || Character.isSurrogate((char) codePoint);
+    }
+
+    /**
+     * 返回 BMP 内码点的 UTF-8 字节数。调用前须已排除补充平面字符。
+     */
+    private static int utf8ByteCount(int codePoint) {
+        if (codePoint <= 0x7F) {
+            return 1;
+        }
+        if (codePoint <= 0x7FF) {
+            return 2;
+        }
+        return 3;
     }
 
     /**
