@@ -151,8 +151,8 @@ object EhUtils {
 
     @JvmStatic
     fun judgeSuitableTitle(gi: GalleryInfo, key: String): Boolean {
-        val titleB = gi.titleJpn + "" + gi.title
-        return titleB.contains(key)
+        return gi.title.orEmpty().contains(key, ignoreCase = true) ||
+                gi.titleJpn.orEmpty().contains(key, ignoreCase = true)
     }
 
     @JvmStatic
