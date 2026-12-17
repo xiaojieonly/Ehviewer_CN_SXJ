@@ -498,6 +498,10 @@
     <string name="page_menu_share">แชร์</string>
     <string name="page_menu_save">บันทึก</string>
     <string name="page_menu_save_to">บันทึกลงที่…</string>
+    <string name="page_menu_save_origin">บันทึกภาพต้นฉบับ</string>
+    <string name="page_menu_save_origin_to">บันทึกภาพต้นฉบับไปที่…</string>
+    <string name="page_menu_save_origin_loading">กำลังดึงภาพต้นฉบับ…</string>
+    <string name="page_menu_save_origin_already">ภาพปัจจุบันเป็นต้นฉบับอยู่แล้ว</string>
     <string name="page_menu_add_bookmark">เพิ่มบุคมาร์ก</string>
     <string name="gallery_menu_title">เมนู</string>
     <string name="share_image">แชร์รูปภาพ</string>

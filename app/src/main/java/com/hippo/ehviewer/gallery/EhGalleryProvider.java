@@ -94,6 +94,21 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
         }
     }
 
+    /**
+     * 把指定页的站点原图写到目录。会请求原图并可能消耗 GP，不写入阅读缓存。
+     * 阅读器已经停止时返回失败。进度回调在下载线程触发，可为 null。
+     * {@code control} 用于取消本次请求，可为 null。
+     */
+    @NonNull
+    public SpiderQueen.OriginSaveResult saveOrigin(int index, @NonNull UniFile dir, @NonNull String filename,
+                                                   @Nullable SpiderQueen.OriginSaveProgressListener progressListener,
+                                                   @Nullable SpiderQueen.OriginSaveControl control) {
+        if (mSpiderQueen != null) {
+            return mSpiderQueen.saveOrigin(index, dir, filename, progressListener, control);
+        }
+        return SpiderQueen.OriginSaveResult.failure(null);
+    }
+
     @Override
     public void putStartPage(int page) {
         if (mSpiderQueen != null) {

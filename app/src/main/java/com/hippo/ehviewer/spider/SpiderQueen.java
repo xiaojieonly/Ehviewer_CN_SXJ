@@ -818,6 +818,320 @@ public final class SpiderQueen implements Runnable {
         }
     }
 
+    /**
+     * 单页原图的保存结果。成功时 {@link #file} 是已经写到调用方目录的文件；
+     * {@link #noOrigin} 表示页面没有原图链接，当前阅读图就是原图；
+     * {@link #cancelled} 表示用户取消，不当成失败；
+     * {@link #error} 是失败原因。这个结果不表示阅读缓存被改过。
+     */
+    public static final class OriginSaveResult {
+        @Nullable
+        public final UniFile file;
+        public final boolean noOrigin;
+        public final boolean cancelled;
+        @Nullable
+        public final String error;
+
+        private OriginSaveResult(@Nullable UniFile file, boolean noOrigin, boolean cancelled, @Nullable String error) {
+            this.file = file;
+            this.noOrigin = noOrigin;
+            this.cancelled = cancelled;
+            this.error = error;
+        }
+
+        @NonNull
+        public static OriginSaveResult success(@NonNull UniFile file) {
+            return new OriginSaveResult(file, false, false, null);
+        }
+
+        @NonNull
+        public static OriginSaveResult noOrigin() {
+            return new OriginSaveResult(null, true, false, null);
+        }
+
+        @NonNull
+        public static OriginSaveResult cancelled() {
+            return new OriginSaveResult(null, false, true, null);
+        }
+
+        @NonNull
+        public static OriginSaveResult failure(@Nullable String error) {
+            return new OriginSaveResult(null, false, false, error);
+        }
+    }
+
+    /**
+     * 原图下载进度。在下载线程回调。{@code percent} 为 0 到 100；
+     * {@code lengthKnown} 为 false 时响应没有总长度。
+     */
+    public interface OriginSaveProgressListener {
+        void onProgress(int percent, boolean lengthKnown);
+    }
+
+    /**
+     * 一次原图保存的取消开关。取消会中断当前请求，并让保存线程在检查点停下来。
+     */
+    public static final class OriginSaveControl {
+        private final AtomicBoolean mCancelled = new AtomicBoolean();
+        private final AtomicReference<Call> mCall = new AtomicReference<>();
+        private volatile Thread mWorker;
+
+        /**
+         * 绑定执行保存的线程。若此时已经取消，立刻中断该线程。
+         */
+        public void attachWorker(@NonNull Thread worker) {
+            mWorker = worker;
+            if (mCancelled.get()) {
+                worker.interrupt();
+            }
+        }
+
+        /**
+         * 标记取消并中断正在进行的请求。
+         */
+        public void cancel() {
+            mCancelled.set(true);
+            Thread worker = mWorker;
+            if (worker != null) {
+                worker.interrupt();
+            }
+            Call current = mCall.get();
+            if (current != null) {
+                current.cancel();
+            }
+        }
+
+        /**
+         * 是否已经取消。
+         */
+        public boolean isCancelled() {
+            return mCancelled.get();
+        }
+
+        /**
+         * 供页面请求登记当前 {@link Call}，取消时能把它停掉。
+         */
+        @NonNull
+        AtomicReference<Call> callSlot() {
+            return mCall;
+        }
+
+        /**
+         * 登记跳转或图片下载的请求。若已经取消，立刻取消这个请求。
+         */
+        void bind(@NonNull Call call) {
+            mCall.set(call);
+            if (mCancelled.get() || Thread.currentThread().isInterrupted()) {
+                call.cancel();
+            }
+        }
+
+        /**
+         * 请求结束后移除登记，避免取消到下一次请求。
+         */
+        void unbind(@NonNull Call call) {
+            mCall.compareAndSet(call, null);
+        }
+    }
+
+    /**
+     * 请求指定页的站点原图并写到 {@code dir}，文件名是 {@code filename} 加上图片扩展名。
+     * 会拉取页面并跟随原图跳转，可能消耗 GP。不写入阅读缓存，也不修改页状态。
+     * {@code progressListener} 只在写出图片字节时回调，可为 null。
+     * {@code control} 用于取消本次请求，可为 null。
+     */
+    @NonNull
+    public OriginSaveResult saveOrigin(int index, @NonNull UniFile dir, @NonNull String filename,
+                                       @Nullable OriginSaveProgressListener progressListener,
+                                       @Nullable OriginSaveControl control) {
+        if (isOriginSaveCancelled(control)) {
+            return OriginSaveResult.cancelled();
+        }
+        String pToken = getPTokenFromInternet(index);
+        if (isOriginSaveCancelled(control)) {
+            return OriginSaveResult.cancelled();
+        }
+        if (pToken == null || SpiderInfo.TOKEN_FAILED.equals(pToken)) {
+            return OriginSaveResult.failure(GetText.getString(R.string.error_get_ptoken_error));
+        }
+
+        long gid = mGalleryInfo.gid;
+        String pageUrl = EhUrl.getPageUrl(gid, index, pToken);
+        GalleryPageParser.Result pageResult;
+        try {
+            pageResult = EhEngine.getGalleryPage(null, mHttpClient, pageUrl, gid, mGalleryInfo.token,
+                    control == null ? null : control.callSlot());
+        } catch (Throwable e) {
+            if (isOriginSaveCancelled(control)) {
+                return OriginSaveResult.cancelled();
+            }
+            ExceptionUtils.throwIfFatal(e);
+            return OriginSaveResult.failure(ExceptionUtils.getReadableString(e));
+        }
+        if (isOriginSaveCancelled(control)) {
+            return OriginSaveResult.cancelled();
+        }
+        if (pageResult.imageUrl != null && StringUtils.endsWith(pageResult.imageUrl, URL_509_SUFFIX_ARRAY)) {
+            return OriginSaveResult.failure(GetText.getString(R.string.error_509));
+        }
+        if (TextUtils.isEmpty(pageResult.originImageUrl)) {
+            return OriginSaveResult.noOrigin();
+        }
+
+        String targetImageUrl = pageResult.originImageUrl;
+        if (!TextUtils.isEmpty(pageResult.skipHathKey)) {
+            if (targetImageUrl.contains("?")) {
+                targetImageUrl = targetImageUrl + "&nl=" + pageResult.skipHathKey;
+            } else {
+                targetImageUrl = targetImageUrl + "?nl=" + pageResult.skipHathKey;
+            }
+        }
+
+        Call redirectCall = mHttpImageClient.newBuilder()
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build()
+                .newCall(new EhRequestBuilder(targetImageUrl, pageUrl).build());
+        if (control != null) {
+            control.bind(redirectCall);
+        }
+        try {
+            Response redirectResponse = redirectCall.execute();
+            try {
+                targetImageUrl = redirectResponse.header("location");
+            } finally {
+                IOUtils.closeQuietly(redirectResponse);
+            }
+        } catch (IOException | NoSuchElementException e) {
+            if (isOriginSaveCancelled(control)) {
+                return OriginSaveResult.cancelled();
+            }
+            Analytics.recordException(new IOException("原图链接获取失败", e));
+            return OriginSaveResult.failure(GetText.getString(R.string.error_cant_save_image));
+        } finally {
+            if (control != null) {
+                control.unbind(redirectCall);
+            }
+        }
+        if (isOriginSaveCancelled(control)) {
+            return OriginSaveResult.cancelled();
+        }
+        if (targetImageUrl == null) {
+            return OriginSaveResult.failure(GetText.getString(R.string.error_cant_save_image));
+        }
+
+        InputStream is = null;
+        OutputStream os = null;
+        UniFile dst = null;
+        Response response = null;
+        Call call = newImageDownloadClient()
+                .newCall(new EhRequestBuilder(targetImageUrl, pageUrl).build());
+        if (control != null) {
+            control.bind(call);
+        }
+        try {
+            response = call.execute();
+            ResponseBody responseBody = response.body();
+            String responseUrl = null;
+            if (response.networkResponse() != null) {
+                responseUrl = response.networkResponse().request().url().toString();
+            } else if (response.cacheResponse() != null) {
+                responseUrl = response.cacheResponse().request().url().toString();
+            }
+            if (!targetImageUrl.equals(responseUrl)) {
+                return OriginSaveResult.failure(GetText.getString(R.string.error_cant_save_image));
+            }
+            if (response.code() >= 400 || responseBody == null) {
+                return OriginSaveResult.failure(GetText.getString(R.string.error_cant_save_image));
+            }
+
+            String extension = extensionFromImageType(responseBody.contentType());
+            dst = dir.subFile(filename + extension);
+            if (dst == null) {
+                return OriginSaveResult.failure(GetText.getString(R.string.error_write_failed));
+            }
+
+            long contentLength = responseBody.contentLength();
+            is = responseBody.byteStream();
+            os = dst.openOutputStream();
+            byte[] data = new byte[1024 * 4];
+            long receivedSize = 0;
+            int bytesRead;
+            int lastPercent = -1;
+            boolean lengthKnown = contentLength > 0;
+            if (progressListener != null) {
+                progressListener.onProgress(0, lengthKnown);
+            }
+            while ((bytesRead = is.read(data)) != -1) {
+                if (isOriginSaveCancelled(control)) {
+                    dst.delete();
+                    dst = null;
+                    return OriginSaveResult.cancelled();
+                }
+                os.write(data, 0, bytesRead);
+                receivedSize += bytesRead;
+                if (lengthKnown && progressListener != null) {
+                    int percent = (int) (receivedSize * 100 / contentLength);
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        progressListener.onProgress(percent, true);
+                    }
+                }
+            }
+            if (isOriginSaveCancelled(control)) {
+                dst.delete();
+                dst = null;
+                return OriginSaveResult.cancelled();
+            }
+            os.flush();
+            if (contentLength >= 0 && receivedSize < contentLength) {
+                dst.delete();
+                dst = null;
+                return OriginSaveResult.failure(GetText.getString(R.string.error_socket));
+            }
+            return OriginSaveResult.success(dst);
+        } catch (IOException e) {
+            if (dst != null) {
+                dst.delete();
+            }
+            if (isOriginSaveCancelled(control)) {
+                return OriginSaveResult.cancelled();
+            }
+            return OriginSaveResult.failure(GetText.getString(R.string.error_socket));
+        } finally {
+            if (control != null) {
+                control.unbind(call);
+            }
+            IOUtils.closeQuietly(is);
+            IOUtils.closeQuietly(os);
+            IOUtils.closeQuietly(response);
+        }
+    }
+
+    /**
+     * 本次原图保存是否已被取消。没有控制对象时视为未取消。
+     */
+    private static boolean isOriginSaveCancelled(@Nullable OriginSaveControl control) {
+        return control != null && (control.isCancelled() || Thread.currentThread().isInterrupted());
+    }
+
+    /**
+     * 从图片响应类型得到阅读器支持的扩展名，带前导点。认不出来时用 jpg。
+     */
+    @NonNull
+    private static String extensionFromImageType(@Nullable MediaType mediaType) {
+        String extension = null;
+        if (mediaType != null) {
+            extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mediaType.toString());
+            if (extension != null && !extension.startsWith(".")) {
+                extension = "." + extension;
+            }
+        }
+        if (!Utilities.contain(GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS, extension)) {
+            extension = GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS[0];
+        }
+        return extension;
+    }
+
     @Nullable
     public String getExtension(int index) {
         int state = getPageState(index);

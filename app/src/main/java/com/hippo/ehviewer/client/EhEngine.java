@@ -73,6 +73,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1225,6 +1226,15 @@ public class EhEngine {
 
     public static GalleryPageParser.Result getGalleryPage(@Nullable EhClient.Task task,
                                                           OkHttpClient okHttpClient, String url, long gid, String token) throws Throwable {
+        return getGalleryPage(task, okHttpClient, url, gid, token, null);
+    }
+
+    /**
+     * 拉取画廊单页。{@code callSlot} 非空时放入本次请求，供外部取消；已有调用方不用传。
+     */
+    public static GalleryPageParser.Result getGalleryPage(@Nullable EhClient.Task task,
+                                                          OkHttpClient okHttpClient, String url, long gid, String token,
+                                                          @Nullable AtomicReference<Call> callSlot) throws Throwable {
         String referer = EhUrl.getGalleryDetailUrl(gid, token);
         Log.d(TAG, url);
         Request request = new EhRequestBuilder(url, referer).build();
@@ -1234,11 +1244,18 @@ public class EhEngine {
         if (null != task) {
             task.setCall(call);
         }
+        if (callSlot != null) {
+            callSlot.set(call);
+        }
 
         String body = null;
         Headers headers = null;
         int code = -1;
         try {
+            if (call.isCanceled() || Thread.currentThread().isInterrupted()) {
+                call.cancel();
+                throw new IOException("Canceled");
+            }
             Response response = call.execute();
             code = response.code();
             headers = response.headers();
@@ -1249,6 +1266,10 @@ public class EhEngine {
             ExceptionUtils.throwIfFatal(e);
             throwException(call, code, headers, body, e);
             throw e;
+        } finally {
+            if (callSlot != null) {
+                callSlot.compareAndSet(call, null);
+            }
         }
     }
 

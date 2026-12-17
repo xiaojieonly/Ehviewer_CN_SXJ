@@ -418,6 +418,10 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">Speichern</string>
     <string name="page_menu_save_to">Speichern unter …</string>
+    <string name="page_menu_save_origin">Original speichern</string>
+    <string name="page_menu_save_origin_to">Original speichern unter …</string>
+    <string name="page_menu_save_origin_loading">Originalbild wird geladen…</string>
+    <string name="page_menu_save_origin_already">Dieses Bild ist bereits das Original</string>
     <string name="page_menu_add_bookmark">Zu Lesezeichen hinzufügen</string>
     <string name="gallery_menu_title">Menü</string>
     <string name="share_image">Das Bild teilen</string>

@@ -508,6 +508,10 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">저장</string>
     <string name="page_menu_save_to">다른 이름으로 저장</string>
+    <string name="page_menu_save_origin">원본 저장</string>
+    <string name="page_menu_save_origin_to">원본으로 저장…</string>
+    <string name="page_menu_save_origin_loading">원본 이미지 가져오는 중…</string>
+    <string name="page_menu_save_origin_already">현재 이미지는 이미 원본입니다</string>
     <string name="page_menu_add_bookmark">북마크에 추가</string>
     <string name="gallery_menu_title">메뉴</string>
     <string name="share_image">이미지 공유</string>

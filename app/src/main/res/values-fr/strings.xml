@@ -471,6 +471,10 @@
     <string name="page_menu_refresh">@string/refresh</string>
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">Enregistrer</string>
+    <string name="page_menu_save_origin">Enregistrer l\'original</string>
+    <string name="page_menu_save_origin_to">Enregistrer l\'original sous…</string>
+    <string name="page_menu_save_origin_loading">Récupération de l\'image originale…</string>
+    <string name="page_menu_save_origin_already">Cette image est déjà l\'originale</string>
     <string name="page_menu_add_bookmark">Ajouter un signet</string>
     <string name="gallery_menu_title">Menu</string>
     <string name="share_image">Partager l\'image</string>

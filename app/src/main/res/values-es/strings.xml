@@ -465,6 +465,10 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">Guardar</string>
     <string name="page_menu_save_to">Guardar en…</string>
+    <string name="page_menu_save_origin">Guardar original</string>
+    <string name="page_menu_save_origin_to">Guardar original en…</string>
+    <string name="page_menu_save_origin_loading">Obteniendo imagen original…</string>
+    <string name="page_menu_save_origin_already">Esta imagen ya es original</string>
     <string name="page_menu_add_bookmark">Añadir a marcadores</string>
     <string name="gallery_menu_title">Menú</string>
     <string name="share_image">Compartir imagen</string>

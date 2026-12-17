@@ -463,6 +463,10 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">保存</string>
     <string name="page_menu_save_to">名前を付けて保存</string>
+    <string name="page_menu_save_origin">原画像を保存</string>
+    <string name="page_menu_save_origin_to">原画像を保存…</string>
+    <string name="page_menu_save_origin_loading">原画像を取得中…</string>
+    <string name="page_menu_save_origin_already">現在の画像は既に原画像です</string>
     <string name="page_menu_add_bookmark">ブックマークに追加</string>
     <string name="gallery_menu_title">メニュー</string>
     <string name="share_image">画像を共有</string>

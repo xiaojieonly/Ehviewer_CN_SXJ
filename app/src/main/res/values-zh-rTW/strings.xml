@@ -486,6 +486,10 @@
     <string name="page_menu_share">@string/share</string>
     <string name="page_menu_save">儲存</string>
     <string name="page_menu_save_to">儲存至 …</string>
+    <string name="page_menu_save_origin">儲存原圖</string>
+    <string name="page_menu_save_origin_to">儲存原圖至 …</string>
+    <string name="page_menu_save_origin_loading">正在取得原圖…</string>
+    <string name="page_menu_save_origin_already">目前圖片已是原圖</string>
     <string name="page_menu_add_bookmark">新增書籤</string>
     <string name="gallery_menu_title">選單</string>
     <string name="share_image">分享圖片</string>
