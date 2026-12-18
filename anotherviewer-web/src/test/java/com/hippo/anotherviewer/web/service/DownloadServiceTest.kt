@@ -13,8 +13,10 @@ import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.DownloadLabelRepository
 import com.hippo.anotherviewer.web.repository.PageFileHashRepository
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -25,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.mockito.ArgumentCaptor
+import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
@@ -993,7 +997,17 @@ class DownloadServiceTest {
 
     @Test
     fun `download pipeline fails a truncated page without persisting it (S3 e2e)`() {
-        val server = startPageServer(fixture("truncated.jpg"))
+        // 页内 V 门拒收后会换 URL 再取一次（V_GATE_PAGE_ATTEMPTS=2），所以服务端
+        // 对每次请求都必须立即返回截断的 200——只 enqueue 一个响应会让第二次请求
+        // 落进空队列并卡到超时，把 15s 的 awaitUntil 拖爆。
+        val truncated = fixture("truncated.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(truncated))
+            }
+            start()
+        }
         try {
             val row = DownloadInfoEntity().apply {
                 id = 1L
@@ -1017,11 +1031,198 @@ class DownloadServiceTest {
             // 不落盘、不建基线；重跑时该页因文件缺席被自然重试。
             assertEquals(4, row.state)
             assertEquals(0, row.done)
-            assertTrue(row.error!!.contains("incomplete"))
+            // 无失败页记录时保持旧文案；这里带上了页级诊断摘要前缀与 V 门拒因。
+            assertEquals(
+                "Download incomplete: 0 of 1 pages completed; failed pages: 1(V2_TAIL)",
+                row.error,
+            )
+            // 首次拉取 + 页内重取一次，恰好 2 次请求（有界，不无限重试）。
+            assertEquals(2, server.requestCount)
+            verify(galleryLookup, times(2)).fetchImageUrl(42L, "tok", 1)
             assertFalse(java.io.File(row.downloadDir, "00000001.jpg").exists())
             assertTrue(hashStore.isEmpty())
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun `download pipeline retries a 503 then a 429 and lands the page`() {
+        // 瞬时失败（5xx / 429）必须走完尝试：两次失败后第三次 200 成功，整页照常落盘。
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            start()
+            enqueue(MockResponse().setResponseCode(503))
+            enqueue(MockResponse().setResponseCode(429))
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(valid)))
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1)).thenReturn(server.url("/1.jpg").toString())
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 || row.state == 3 }
+
+            assertEquals(3, row.state)
+            assertEquals(1, row.done)
+            assertEquals(3, server.requestCount)
+            val pageFile = java.io.File(row.downloadDir, "00000001.jpg")
+            assertTrue(pageFile.isFile)
+            assertTrue(pageFile.readBytes().contentEquals(valid))
+            assertEquals("downloader", hashStore[PageFileHashId(42L, 0)]!!.origin)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `download pipeline retries transport failures three times before failing the page`() {
+        // 连接级异常（EOF/reset 等 IOException）同样走满 3 次尝试，全部失败才记页失败；
+        // 不落盘、不建基线，incomplete error 带页号与原因。
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            start()
+            // 响应体读到一半断连 → OkHttp 抛 IOException（unexpected end of stream）。
+            repeat(3) {
+                enqueue(
+                    MockResponse()
+                        .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                        .setBody(Buffer().write(valid))
+                )
+            }
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            // 显式用 IPv4 地址：关闭 OkHttp 连接重试后，localhost 若先解析到 ::1 会连不上仅监听 IPv4 的 MockWebServer。
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1)).thenReturn("http://127.0.0.1:${server.port}/1.jpg")
+            // 关掉 OkHttp 自身的连接重试，确保 3 次请求 = 我们自己的 3 次尝试。
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 }
+
+            assertEquals(4, row.state)
+            assertEquals(0, row.done)
+            assertEquals(3, server.requestCount)
+            assertEquals(
+                "Download incomplete: 0 of 1 pages completed; failed pages: 1(image download failed)",
+                row.error,
+            )
+            assertFalse(java.io.File(row.downloadDir, "00000001.jpg").exists())
+            assertTrue(hashStore.isEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `download pipeline fails fast on a permanent 404 without retrying`() {
+        // 其余 4xx 是永久错误：同一 URL 重试无意义，只发 1 次请求即判该页失败。
+        val server = MockWebServer().apply {
+            start()
+            enqueue(MockResponse().setResponseCode(404))
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1)).thenReturn(server.url("/1.jpg").toString())
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 }
+
+            assertEquals(4, row.state)
+            assertEquals(0, row.done)
+            assertEquals(1, server.requestCount)
+            assertEquals(
+                "Download incomplete: 0 of 1 pages completed; failed pages: 1(image download failed)",
+                row.error,
+            )
+            assertFalse(java.io.File(row.downloadDir, "00000001.jpg").exists())
+            assertTrue(hashStore.isEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `image url lookup is retried three times and reports the failed page`() {
+        // 线上 9224 类问题：fetchImageUrl 抛异常（curl exited 35 等）此前直接 return，
+        // 现在必须走满 3 次尝试；最终仍失败时留下带 gid/page 与最后原因的 WARN，
+        // incomplete error 带页级原因，而不是静默丢页。
+        val logger = org.slf4j.LoggerFactory.getLogger(DownloadService::class.java) as ch.qos.logback.classic.Logger
+        val appender = ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            org.mockito.Mockito.doAnswer { throw java.io.IOException("curl exited 35") }
+                .`when`(galleryLookup).fetchImageUrl(42L, "tok", 1)
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 }
+
+            assertEquals(4, row.state)
+            assertEquals(0, row.done)
+            verify(galleryLookup, times(3)).fetchImageUrl(42L, "tok", 1)
+            assertEquals(
+                "Download incomplete: 0 of 1 pages completed; failed pages: 1(image URL unavailable)",
+                row.error,
+            )
+            assertFalse(java.io.File(row.downloadDir, "00000001.jpg").exists())
+            assertTrue(hashStore.isEmpty())
+            val messages = appender.list.map { it.formattedMessage }
+            val finalWarn = messages.lastOrNull {
+                it.startsWith("Failed to fetch image URL for gid=42 page=1 after 3 attempts")
+            }
+            assertNotNull(finalWarn, "3 次全败必须留下带 gid/page 的最终 WARN，实际日志: $messages")
+            assertTrue(finalWarn!!.contains("curl exited 35"))
+        } finally {
+            logger.detachAppender(appender)
         }
     }
 
@@ -1131,14 +1332,203 @@ class DownloadServiceTest {
 
     @Test
     fun `startup recovery never resumes user-paused rows`() {
-        // state=0 是用户主动暂停：恢复只读 1/2，不得把暂停的行拉起来。
+        // state=0 是用户主动暂停：恢复只读 1/2，以及带 banned 标记的 0/4 残留行；
+        // 普通暂停行（无 banned 标记）不得被拉起来。
+        val paused = DownloadInfoEntity().apply { id = 47L; gid = 7006L; state = 0 }
         `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
         `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(listOf(paused))
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(emptyList())
         val spied = org.mockito.Mockito.spy(service)
 
         assertEquals(0, spied.recoverOrphanedDownloads())
-        verify(downloadRepository, never()).findByStateAndDeletedFalse(0)
         verify(spied, never()).startDownload(org.mockito.ArgumentMatchers.anyLong())
+    }
+
+    @Test
+    fun `startup recovery resumes rows paused by an EH ban`() {
+        // 下载期封禁写入的残留行：state=0/4 + error 含 banned。封禁解除后重启必须
+        // 重新接上，否则那批下载永远停在原地。
+        val bannedPaused = DownloadInfoEntity().apply {
+            id = 48L; gid = 7007L; state = 0
+            error = DownloadService.ERROR_BANNED
+        }
+        val bannedFailed = DownloadInfoEntity().apply {
+            id = 49L; gid = 7008L; state = 4
+            error = DownloadService.ERROR_BANNED
+        }
+        val userPaused = DownloadInfoEntity().apply { id = 50L; gid = 7009L; state = 0 }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(listOf(bannedPaused, userPaused))
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(listOf(bannedFailed))
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        assertEquals(2, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(48L)
+        verify(spied).startDownload(49L)
+        verify(spied, never()).startDownload(50L)
+    }
+
+    @Test
+    fun `startup recovery submits resume and banned rows before fresh queued rows`() {
+        // workerPool 的前 corePoolSize 个任务会直接交给新建核心线程、不经优先队列，
+        // 所以恢复顺序本身必须让续跑/封禁行先提交——否则重启后先跑的仍是新行。
+        val fresh = DownloadInfoEntity().apply { id = 61L; gid = 7011L; state = 1 }
+        val partial = DownloadInfoEntity().apply { id = 62L; gid = 7012L; state = 1; done = 5; total = 10 }
+        val banned = DownloadInfoEntity().apply {
+            id = 63L; gid = 7013L; state = 0
+            error = DownloadService.ERROR_BANNED
+        }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(listOf(fresh, partial))
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(listOf(banned))
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(emptyList())
+        val submitted = mutableListOf<Long>()
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doAnswer { invocation ->
+            submitted.add(invocation.getArgument<Long>(0))
+            true
+        }.`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        assertEquals(3, spied.recoverOrphanedDownloads())
+        // 同优先级保持原查询顺序：state=1 的 partial 先于 state=0 的 banned。
+        assertEquals(listOf(62L, 63L, 61L), submitted)
+    }
+
+    @Test
+    fun `queue priority puts resume, incomplete and banned rows ahead of new rows`() {
+        val fresh = DownloadInfoEntity().apply { id = 1L; gid = 1L; state = 1; done = 0 }
+        val partial = DownloadInfoEntity().apply { id = 2L; gid = 2L; state = 1; done = 5; total = 10 }
+        val incomplete = DownloadInfoEntity().apply {
+            id = 3L; gid = 3L; state = 4
+            error = "Download incomplete: 3 of 10 pages completed"
+        }
+        val banned = DownloadInfoEntity().apply {
+            id = 4L; gid = 4L; state = 0
+            error = DownloadService.ERROR_BANNED
+        }
+        assertEquals(DownloadService.PRIORITY_NEW, service.queuePriority(fresh))
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(partial))
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(incomplete))
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(banned))
+        assertTrue(service.workerQueueIsPriorityQueue)
+    }
+
+    @Test
+    fun `queued downloads dequeue resume rows before newer rows`() {
+        // 占满全部画廊 worker（默认 maxConcurrentGalleries=3），再入队 3 个等待任务：
+        // 优先级队列必须让续跑/缺口/封禁行排在新行之前，同优先级按入队序号 FIFO。
+        val blockerLatch = java.util.concurrent.CountDownLatch(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val rows = (1L..6L).map { id ->
+            DownloadInfoEntity().apply {
+                this.id = id
+                gid = 8000L + id
+                token = "tok$id"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), (8000L + id).toString()).absolutePath
+            }
+        }
+        for (r in rows) {
+            `when`(downloadRepository.findById(r.id)).thenReturn(Optional.of(r))
+        }
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val blockedWorkers = java.util.concurrent.atomic.AtomicInteger(0)
+        `when`(galleryLookup.fetchPageCount(anyLong(), any())).thenAnswer {
+            blockedWorkers.incrementAndGet()
+            blockerLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            1
+        }
+        `when`(galleryLookup.fetchImageUrl(anyLong(), any(), anyInt())).thenReturn("http://127.0.0.1:1/x.jpg")
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+        try {
+            (0..2).forEach { assertTrue(service.startDownload(rows[it].id)) }
+            // 等待 3 个 worker 都进入阻塞的 fetchPageCount。
+            awaitUntil { blockedWorkers.get() >= 3 }
+
+            // 先入队一个新行，再入队两个续跑行（done>0 与 banned 标记）。
+            val newRow = rows[5]
+            val partialRow = rows[3].apply { done = 4; total = 10 }
+            val bannedRow = rows[4].apply { error = DownloadService.ERROR_BANNED }
+            assertTrue(service.startDownload(newRow.id))
+            assertTrue(service.startDownload(partialRow.id))
+            assertTrue(service.startDownload(bannedRow.id))
+
+            assertEquals(listOf(partialRow.id, bannedRow.id, newRow.id), service.queuedDownloadIdsInOrder())
+        } finally {
+            blockerLatch.countDown()
+            // 等所有 worker 收尾（页请求失败 → state=4）再退出，避免后台线程落到
+            // @TempDir 清理之后。
+            awaitUntil {
+                rows.all { it.state == 4 }
+            }
+        }
+    }
+
+    @Test
+    fun `download period ban marks the row paused with the banned error and short-circuits`() {
+        // 页面请求抛出封禁页异常：availability.onDownloadBan 记录封禁并返回 true，
+        // 任务标记 banDetected，收尾按 state=0 + ERROR_BANNED 退回待跑（而不是 state=4 永久失败）。
+        val row = DownloadInfoEntity().apply {
+            id = 1L
+            gid = 42L
+            token = "tok"
+            title = "T"
+            state = 0
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        org.mockito.Mockito.doAnswer {
+            throw com.hippo.anotherviewer.client.exception.SiteException(
+                "Your IP address has been temporarily banned for excessive request rate"
+            )
+        }.`when`(galleryLookup).fetchPageCount(42L, "tok")
+        `when`(availability.onDownloadBan(argThatK<String> { it != null && it.contains("banned") }))
+            .thenReturn(true)
+
+        assertTrue(service.startDownload(1L))
+        awaitUntil { row.error == DownloadService.ERROR_BANNED }
+
+        assertEquals(0, row.state)
+        assertEquals(DownloadService.ERROR_BANNED, row.error)
+        verify(availability).onDownloadBan(argThatK<String> { it != null && it.contains("banned") })
+    }
+
+    @Test
+    fun `download period ban while fetching an image URL stops the remaining pages`() {
+        // 页 URL 获取阶段的封禁：第 1 页抛封禁异常 → banDetected 置位 → 其余页不再
+        // 请求上游，收尾 state=0 + ERROR_BANNED。
+        val row = DownloadInfoEntity().apply {
+            id = 1L
+            gid = 43L
+            token = "tok"
+            title = "T"
+            state = 0
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "43").absolutePath
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        `when`(galleryLookup.fetchPageCount(43L, "tok")).thenReturn(3)
+        org.mockito.Mockito.doAnswer {
+            throw com.hippo.anotherviewer.client.exception.SiteException(
+                "Your IP address has been temporarily banned. The ban expires in 5 minutes"
+            )
+        }.`when`(galleryLookup).fetchImageUrl(eq(43L), eq("tok"), anyInt())
+        `when`(availability.onDownloadBan(argThatK<String> { it != null && it.contains("banned") }))
+            .thenReturn(true)
+
+        assertTrue(service.startDownload(1L))
+        awaitUntil { row.error == DownloadService.ERROR_BANNED }
+
+        assertEquals(0, row.state)
+        verify(galleryLookup, org.mockito.Mockito.atMost(3))
+            .fetchImageUrl(eq(43L), eq("tok"), anyInt())
     }
 
     @Test
@@ -1172,6 +1562,268 @@ class DownloadServiceTest {
         assertEquals(10L, DownloadService.pageExecutorWaitMinutes(9))
         assertEquals(50L, DownloadService.pageExecutorWaitMinutes(50))
         assertEquals(207L, DownloadService.pageExecutorWaitMinutes(207))
+    }
+
+    @Test
+    fun `incomplete error keeps the legacy format when no page failures were recorded`() {
+        // 无失败页记录时 error 文案必须与旧版逐字一致（既有断言/UI 依赖）。
+        assertEquals(
+            "Download incomplete: 3 of 10 pages completed",
+            DownloadService.incompleteErrorMessage(3, 10, emptyMap()),
+        )
+    }
+
+    @Test
+    fun `incomplete error appends failed pages sorted by page and whitespace-normalized`() {
+        val error = DownloadService.incompleteErrorMessage(
+            8,
+            10,
+            linkedMapOf(5 to "write failed", 1 to "V2_TAIL", 3 to "error:  curl   exited\n35"),
+        )
+        assertEquals(
+            "Download incomplete: 8 of 10 pages completed; failed pages: " +
+                "1(V2_TAIL), 3(error: curl exited 35), 5(write failed)",
+            error,
+        )
+    }
+
+    @Test
+    fun `incomplete error truncates long failed-page summaries to 200 chars`() {
+        val failed = (1..80).associateWith { "V2_TAIL" }
+        val error = DownloadService.incompleteErrorMessage(1, 100, failed)
+        assertEquals(200, error.length)
+        assertTrue(error.startsWith("Download incomplete: 1 of 100 pages completed; failed pages: 1(V2_TAIL)"))
+        assertTrue(error.endsWith("..."))
+    }
+
+    @Test
+    fun `auto retry attempt counter resets only when a failed attempt completed more pages`() {
+        val id = 1234L
+        // 首次失败计第 1 次；同页数再失败累计到 2。
+        assertEquals(1, service.nextAutoRetryAttempt(id, 5))
+        assertEquals(2, service.nextAutoRetryAttempt(id, 5))
+        // 有进展（6 > 5）→ 清零重计，从第 1 次重新排。
+        assertEquals(1, service.nextAutoRetryAttempt(id, 6))
+        assertEquals(2, service.nextAutoRetryAttempt(id, 6))
+        // 无进展/回退继续累计（不得重置）。
+        assertEquals(3, service.nextAutoRetryAttempt(id, 4))
+        assertEquals(4, service.nextAutoRetryAttempt(id, 4))
+        // 清零后从头开始，且上次完成页数一并丢弃。
+        service.clearRetryState(id)
+        assertEquals(1, service.nextAutoRetryAttempt(id, 5))
+    }
+
+    @Test
+    fun `clear retry state drops both the attempt counter and last completed pages`() {
+        val id = 1235L
+        assertEquals(1, service.nextAutoRetryAttempt(id, 5))
+        assertEquals(2, service.nextAutoRetryAttempt(id, 5))
+        service.clearRetryState(id)
+        // 无历史：即使页数更多也只算第 1 次，而不是误判成「有进展」后累计。
+        assertEquals(1, service.nextAutoRetryAttempt(id, 8))
+        assertEquals(2, service.nextAutoRetryAttempt(id, 8))
+    }
+
+    @Test
+    fun `download pipeline retries a 509 rate limit then lands the page`() {
+        // 509 是 Gallery Site 限流（不属于普通 4xx/5xx 分类）：仍走瞬时重试，不当作永久失败。
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            start()
+            enqueue(MockResponse().setResponseCode(509))
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(valid)))
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1)).thenReturn(server.url("/1.jpg").toString())
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 || row.state == 3 }
+
+            assertEquals(3, row.state)
+            assertEquals(1, row.done)
+            assertEquals(2, server.requestCount)
+            assertTrue(java.io.File(row.downloadDir, "00000001.jpg").isFile)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `v gate rejection refetches a new URL once and lands the page`() {
+        // V 门拒收（截断页）后同页换 URL 重取一次：第二次拿到完整页即正常落盘建基线，
+        // 失败记录被移除，整行完成。
+        val truncated = fixture("truncated.jpg")
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            start()
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(truncated)))
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(valid)))
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1))
+                .thenReturn(server.url("/node-a/1.jpg").toString())
+                .thenReturn(server.url("/node-b/1.jpg").toString())
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 3 || row.state == 4 }
+
+            assertEquals(3, row.state)
+            assertEquals(1, row.done)
+            assertNull(row.error)
+            assertEquals(2, server.requestCount)
+            verify(galleryLookup, times(2)).fetchImageUrl(42L, "tok", 1)
+            assertTrue(java.io.File(row.downloadDir, "00000001.jpg").readBytes().contentEquals(valid))
+            assertNotNull(hashStore[PageFileHashId(42L, 0)])
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `download pipeline retries an empty 200 body before landing the page`() {
+        // OkHttp 的空响应体 bytes() 返回 ByteArray(0) 而不是 null：必须按空 body 走
+        // 瞬时重试，否则会被 V 门以 V1_MAGIC 拒收并浪费页内换源机会。
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            start()
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(ByteArray(0))))
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(ByteArray(0))))
+            enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(valid)))
+        }
+        try {
+            val row = DownloadInfoEntity().apply {
+                id = 1L
+                gid = 42L
+                token = "tok"
+                title = "T"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "42").absolutePath
+            }
+            `when`(availability.isBlocked()).thenReturn(false)
+            `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+            `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+            `when`(galleryLookup.fetchPageCount(42L, "tok")).thenReturn(1)
+            `when`(galleryLookup.fetchImageUrl(42L, "tok", 1)).thenReturn(server.url("/1.jpg").toString())
+            `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+            assertTrue(service.startDownload(1L))
+            awaitUntil { row.state == 4 || row.state == 3 }
+
+            assertEquals(3, row.state)
+            assertEquals(1, row.done)
+            assertEquals(3, server.requestCount)
+            assertTrue(java.io.File(row.downloadDir, "00000001.jpg").isFile)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `startDownload resolves a masked-title row to the bare gid dir`() {
+        // 存量打码标题行（#gid）在 downloadDir 失效时按无标题解析（与 addDownload 同口径），
+        // 不能生成 `gid-#gid` 目录。
+        val row = DownloadInfoEntity().apply {
+            id = 1L; gid = 42L; token = "tok"; title = "#42"; state = 0
+            downloadDir = ""
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        org.mockito.Mockito.doAnswer {
+            throw com.hippo.anotherviewer.client.exception.SiteException("boom")
+        }.`when`(galleryLookup).fetchPageCount(42L, "tok")
+
+        assertTrue(service.startDownload(1L))
+        awaitUntil { row.state == 4 }
+
+        assertEquals(java.io.File(config.download.path, "42").path, row.downloadDir)
+        assertFalse(row.downloadDir!!.contains("#"))
+    }
+
+    @Test
+    fun `pausing a queued download keeps it paused instead of failing on page count`() {
+        // 排队期间暂停：task 留在优先队列里，取到时 stopRequested 已置位。旧路径下
+        // fetchPageCount 返回 null 会落进「Failed to fetch page count」FAILED；现在
+        // 必须保持 state=0（暂停）、不发上游页数请求。
+        val blockerLatch = java.util.concurrent.CountDownLatch(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val blockers = (1L..3L).map { id ->
+            DownloadInfoEntity().apply {
+                this.id = id
+                gid = 8100L + id
+                token = "tok$id"
+                state = 0
+                downloadDir = java.io.File(java.io.File(tempDir, "downloads"), (8100L + id).toString()).absolutePath
+            }
+        }
+        val paused = DownloadInfoEntity().apply {
+            id = 4L
+            gid = 8150L
+            token = "tokP"
+            title = "T"
+            state = 0
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "8150").absolutePath
+        }
+        for (r in blockers) {
+            `when`(downloadRepository.findById(r.id)).thenReturn(Optional.of(r))
+        }
+        `when`(downloadRepository.findById(paused.id)).thenReturn(Optional.of(paused))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val blockedWorkers = java.util.concurrent.atomic.AtomicInteger(0)
+        `when`(galleryLookup.fetchPageCount(anyLong(), any())).thenAnswer {
+            blockedWorkers.incrementAndGet()
+            blockerLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            1
+        }
+        `when`(galleryLookup.fetchImageUrl(anyLong(), any(), anyInt())).thenReturn("http://127.0.0.1:1/x.jpg")
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+        try {
+            blockers.forEach { assertTrue(service.startDownload(it.id)) }
+            awaitUntil { blockedWorkers.get() >= 3 }
+
+            assertTrue(service.startDownload(paused.id))
+            assertTrue(service.pauseDownload(paused.id))
+            assertEquals(0, paused.state)
+
+            blockerLatch.countDown()
+            awaitUntil { blockers.all { it.state == 4 } }
+            awaitUntil { service.queuedDownloadIdsInOrder().isEmpty() }
+            Thread.sleep(300)
+
+            assertEquals(0, paused.state)
+            assertNull(paused.error)
+            verify(galleryLookup, never()).fetchPageCount(8150L, "tokP")
+        } finally {
+            blockerLatch.countDown()
+            awaitUntil { blockers.all { it.state == 4 } }
+        }
     }
 
     /** 测试辅助：构造同 id 的独立副本（startDownload 会把 state 写进加载的行）。 */

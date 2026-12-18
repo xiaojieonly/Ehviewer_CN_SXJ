@@ -110,6 +110,19 @@ public class SiteEngine {
 
     private static final Pattern PATTERN_NEED_HATH_CLIENT = Pattern.compile("(You must have a H@H client assigned to your account to use this feature\\.)");
 
+    /** 异常消息里附带的 "ban expires in ..." 片段最大长度，避免把整页 HTML 塞进异常。 */
+    private static final int BAN_EXPIRY_SNIPPET_MAX_LENGTH = 80;
+
+    /**
+     * 封禁页到期短语，如 "ban expires in 8 hours and 41 minutes"、"ban expires in 1 day,
+     * 2 hours, and 3 minutes"。只匹配时长部分，避免把短语之后的无关数字（如 "wait 30
+     * minutes"）拼进片段、被 web 层 parseBanRemainingMs 一并累加。
+     */
+    private static final Pattern PATTERN_BAN_EXPIRY = Pattern.compile(
+            "ban expires in\\s+\\d+\\s*(?:day|hour|minute|second)s?"
+                    + "(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+|\\s+&\\s+|\\s+)\\d+\\s*(?:day|hour|minute|second)s?)*",
+            Pattern.CASE_INSENSITIVE);
+
     public static SiteFilter sSiteFilter;
 
     /**
@@ -271,16 +284,56 @@ public class SiteEngine {
      * EH 封禁页是 HTTP 200 的普通页面（没有 itg 列表），解析器只会得到空结果，
      * 上层因此误以为「没有新作品」而继续重试。这里统一识别封禁页并抛
      * SiteException（消息含 rate，web 层按限流退避），让调用方停止打请求。
+     * 异常消息同时保留封禁页的 "ban expires in ..." 到期片段（去除 HTML 标签，
+     * 只留到期短语本身、最多 80 字符），供 web 层
+     * EhAvailabilityService.parseBanRemainingMs 解析准确的解封时长。
      */
     private static void throwIfBanned(String body) throws SiteException {
         if (body == null || body.isEmpty()) {
             return;
         }
         String lower = body.toLowerCase(Locale.ROOT);
-        if (lower.contains("temporarily banned") || lower.contains("excessive pageloads")
-                || lower.contains("ban expires in")) {
-            throw new SiteException("Your IP address has been temporarily banned for excessive request rate");
+        boolean banned = lower.contains("temporarily banned")
+                || lower.contains("excessive pageloads")
+                || lower.contains("excessive request rate")
+                || lower.contains("ban expires in");
+        if (!banned) {
+            return;
         }
+        String message = "Your IP address has been temporarily banned for excessive request rate";
+        String expiry = extractBanExpirySnippet(body);
+        if (expiry != null) {
+            message += ". The " + expiry;
+        }
+        throw new SiteException(message);
+    }
+
+    /**
+     * 从封禁页 HTML 提取 "ban expires in ..." 到期片段：Jsoup 去标签（空白归一为
+     * 单空格，供单行日志）、转小写，优先只取到期短语本身，匹配不到时退回归一文本的
+     * 有界窗口（≤80 字符、不拆代理对）。去标签后仍无该短语时返回 null。
+     */
+    private static String extractBanExpirySnippet(String body) {
+        String text = Jsoup.parse(body).text().toLowerCase(Locale.ROOT).replace('\u00A0', ' ');
+        Matcher matcher = PATTERN_BAN_EXPIRY.matcher(text);
+        if (matcher.find()) {
+            String matched = matcher.group();
+            // 匹配只含 ASCII 数字/单位/分隔符，按长度截断不会拆代理对。
+            return matched.length() <= BAN_EXPIRY_SNIPPET_MAX_LENGTH
+                    ? matched
+                    : matched.substring(0, BAN_EXPIRY_SNIPPET_MAX_LENGTH);
+        }
+        int start = text.indexOf("ban expires in");
+        if (start < 0) {
+            return null;
+        }
+        int end = Math.min(text.length(), start + BAN_EXPIRY_SNIPPET_MAX_LENGTH);
+        // Java substring 按 UTF-16 code unit 计长：截断点落在高代理上时整体舍弃该字符。
+        if (end > start + 1 && end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) {
+            end--;
+        }
+        String snippet = text.substring(start, end).trim();
+        return snippet.isEmpty() ? null : snippet;
     }
 
     public static GalleryListParser.Result getGalleryList(SiteClient.Task task, OkHttpClient okHttpClient,
@@ -587,6 +640,7 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            throwIfBanned(body);
             return Pair.create(GalleryDetailParser.parsePreviewSet(body),
                     GalleryDetailParser.parsePreviewPages(body));
         } catch (Throwable e) {
@@ -1443,6 +1497,7 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            throwIfBanned(body);
             return GalleryPageApiParser.parse(body);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);

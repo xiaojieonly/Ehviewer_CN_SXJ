@@ -11,6 +11,7 @@ import com.hippo.anotherviewer.web.entity.DownloadLabelEntity
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.DownloadLabelRepository
 import com.hippo.anotherviewer.web.service.DownloadDirIndex
+import com.hippo.anotherviewer.web.service.DownloadDirs
 import com.hippo.anotherviewer.web.service.DownloadService
 import com.hippo.anotherviewer.web.service.EhAvailabilityService
 import com.hippo.anotherviewer.web.service.GalleryLookupService
@@ -165,7 +166,7 @@ class DownloadControllerTest {
             .andExpect(status().isOk)
             .andExpect(jsonPath("$").value(true))
 
-        val expected = File(config.download.path, "700").path
+        val expected = File(config.download.path, DownloadDirs.dirName(700, "Title 700")).path
         // 等 worker 收尾（页数拉取失败 → state=4），避免与异步保存竞争验证。
         awaitWorkerSettled(migrated)
         // 启动即写回当前主机可用的目录（异步 worker 的后续保存也保持该值）。

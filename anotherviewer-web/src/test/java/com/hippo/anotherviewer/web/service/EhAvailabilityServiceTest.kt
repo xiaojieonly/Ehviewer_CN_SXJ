@@ -239,4 +239,169 @@ class EhAvailabilityServiceTest {
         assertNull(status.downAt)
         assertNull(status.lastReason)
     }
+
+    // ── download-phase bans: short fallback, parsed TTL wins ──────────
+
+    @Test
+    fun `onDownloadBan ignores non-ban text and leaves the service unblocked`() {
+        val s = service()
+        assertFalse(s.onDownloadBan("Read timed out"))
+        assertFalse(s.onDownloadBan(""))
+        assertFalse(s.onDownloadBan(null))
+        assertFalse(s.isBlocked())
+        assertEquals(0L, s.bannedUntilMs())
+        val status = s.status()
+        assertEquals("UNKNOWN", status.state)
+        assertNull(status.bannedUntil)
+        assertNull(status.lastReason)
+    }
+
+    @Test
+    fun `onDownloadBan without parsable ttl uses the ten minute fallback not twelve hours`() {
+        val s = service()
+        val before = System.currentTimeMillis()
+        assertTrue(s.onDownloadBan("Your IP address has been temporarily banned"))
+        val delta = s.bannedUntilMs() - before
+        assertTrue(
+            delta in EhAvailabilityService.DOWNLOAD_BAN_FALLBACK_MS..(EhAvailabilityService.DOWNLOAD_BAN_FALLBACK_MS + 5_000),
+            "expected ~10min fallback, got delta=$delta"
+        )
+        assertTrue(delta < 12L * 60 * 60 * 1000, "download ban must not fall back to 12h")
+        assertTrue(s.isBlocked())
+        val status = s.status()
+        assertEquals("DOWN", status.state)
+        assertEquals("Your IP address has been temporarily banned", status.lastReason)
+        assertEquals(s.bannedUntilMs(), status.bannedUntil)
+    }
+
+    @Test
+    fun `onDownloadBan prefers parsed eight hour forty one minute ttl over the short fallback`() {
+        val s = service()
+        val before = System.currentTimeMillis()
+        assertTrue(s.onDownloadBan(banText))
+        val expected = before + (8L * 60 + 41) * 60_000
+        val actual = s.bannedUntilMs()
+        assertTrue(
+            kotlin.math.abs(actual - expected) < 5_000,
+            "bannedUntil $actual vs $expected"
+        )
+        assertTrue(actual > System.currentTimeMillis() + EhAvailabilityService.DOWNLOAD_BAN_FALLBACK_MS)
+        assertTrue(s.isBlocked())
+        assertEquals("DOWN", s.status().state)
+    }
+
+    @Test
+    fun `onDownloadBan short fallback never shortens an existing longer ban`() {
+        val s = service()
+        s.recordBan(banText) // 8h41m ban already recorded
+        val longUntil = s.bannedUntilMs()
+        assertTrue(s.onDownloadBan("Your IP address has been temporarily banned"))
+        assertEquals(longUntil, s.bannedUntilMs())
+        assertTrue(s.isBlocked())
+        assertEquals(longUntil, s.status().bannedUntil)
+    }
+
+    // ── ban marker parity with SiteEngine.throwIfBanned ───────────────
+
+    @Test
+    fun `isBanMessage covers every SiteEngine ban marker`() {
+        listOf(
+            "Your IP address has been temporarily banned",
+            "Blocked for excessive pageloads",
+            "Blocked due to excessive request rate",
+            "The ban expires in 1 day",
+        ).forEach { text ->
+            assertTrue(EhAvailabilityService.isBanMessage(text), "expected ban marker: $text")
+        }
+        assertFalse(EhAvailabilityService.isBanMessage("Read timed out"))
+        assertFalse(EhAvailabilityService.isBanMessage("   "))
+        assertFalse(EhAvailabilityService.isBanMessage(null))
+    }
+
+    @Test
+    fun `onDownloadBan recognizes excessive request rate and uses the short fallback`() {
+        val s = service()
+        val before = System.currentTimeMillis()
+        assertTrue(s.onDownloadBan("Blocked due to excessive request rate"))
+        val delta = s.bannedUntilMs() - before
+        assertTrue(
+            delta in EhAvailabilityService.DOWNLOAD_BAN_FALLBACK_MS..(EhAvailabilityService.DOWNLOAD_BAN_FALLBACK_MS + 5_000),
+            "expected ~10min fallback, got delta=$delta"
+        )
+        assertTrue(s.isBlocked())
+        assertEquals("DOWN", s.status().state)
+        assertEquals("Blocked due to excessive request rate", s.status().lastReason)
+    }
+
+    // ── TTL fragment parsing (SiteEngine "ban expires in ..." snippet) ──
+
+    @Test
+    fun `parseBanRemainingMs parses days hours minutes and seconds`() {
+        val text = "Your IP address has been temporarily banned. " +
+            "The ban expires in 2 days 3 hours 4 minutes 5 seconds"
+        val expected = 2 * 86_400_000L + 3 * 3_600_000L + 4 * 60_000L + 5_000L
+        assertEquals(expected, EhAvailabilityService.parseBanRemainingMs(text))
+    }
+
+    @Test
+    fun `parseBanRemainingMs handles mixed case and SiteEngine snippet punctuation`() {
+        val text = "Your IP address has been temporarily banned for excessive request rate. " +
+            "The BAN EXPIRES IN 8 hours and 41 minutes."
+        assertEquals((8L * 60 + 41) * 60_000, EhAvailabilityService.parseBanRemainingMs(text))
+    }
+
+    @Test
+    fun `parseBanRemainingMs returns the caller fallback when nothing parses`() {
+        assertEquals(1234L, EhAvailabilityService.parseBanRemainingMs(null, 1234L))
+        assertEquals(1234L, EhAvailabilityService.parseBanRemainingMs("   ", 1234L))
+        assertEquals(1234L, EhAvailabilityService.parseBanRemainingMs("Read timed out", 1234L))
+        assertEquals(1234L, EhAvailabilityService.parseBanRemainingMs("ban expires in soon", 1234L))
+        assertEquals(1234L, EhAvailabilityService.parseBanRemainingMs("ban expires in 0 seconds", 1234L))
+    }
+
+    @Test
+    fun `parseBanRemainingMs locates the phrase in lowercase text even after casing expansion`() {
+        // "İ" lowercase 成 2 个 code point：小写串与原文索引会错位，必须统一在小写串上截取。
+        val text = "İnternet: temporarily banned. The ban expires in 5 minutes and 12 seconds."
+        assertEquals((5L * 60 + 12) * 1_000L, EhAvailabilityService.parseBanRemainingMs(text))
+    }
+
+    @Test
+    fun `parseBanRemainingMs ignores duration tokens far beyond the snippet window`() {
+        val text = "temporarily banned. ban expires in 8 hours" + " ".repeat(150) + "5 minutes"
+        assertEquals(8L * 60 * 60 * 1_000L, EhAvailabilityService.parseBanRemainingMs(text))
+    }
+
+    @Test
+    fun `parseBanRemainingMs ignores overflowing duration tokens`() {
+        val text = "ban expires in 1 hour and 999999999999999999999999 days"
+        assertEquals(3_600_000L, EhAvailabilityService.parseBanRemainingMs(text, 12 * 3_600_000L))
+    }
+
+    // ── concurrency ────────────────────────────────────────────────────
+
+    @Test
+    fun `concurrent recordBan calls keep the longest ban`() {
+        val s = service()
+        val threads = (1..4).map { worker ->
+            Thread {
+                repeat(10) { i ->
+                    val fallback = if ((worker + i) % 2 == 0) 60L * 60 * 1000 else 2L * 60 * 60 * 1000
+                    s.recordBan(null, fallback)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+
+        // 若较短（1h）的并发写入覆盖较长（2h）的封禁，剩余封禁会缩到 ~1h；
+        // 锁内取 max 保证最终剩余仍接近 2h（用剩余时长断言，避免墙钟跳变干扰）。
+        val remaining = s.bannedUntilMs() - System.currentTimeMillis()
+        assertTrue(
+            remaining > 90L * 60 * 1000,
+            "longest ban was lost: remaining=${remaining}ms",
+        )
+        assertTrue(s.isBlocked())
+        assertTrue(s.status().state == "DOWN")
+    }
 }

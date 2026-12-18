@@ -115,6 +115,9 @@ class DownloadService(
     /** In-flight download tasks, keyed by download id. */
     private val tasks = ConcurrentHashMap<Long, DownloadTask>()
 
+    /** 画廊级任务入队序号：同优先级队列严格 FIFO（比较器第二关键字）。 */
+    private val enqueueSequence = AtomicLong(0)
+
     /**
      * 每个下载行的自动重试次数（失败后递增，成功后清零）。
      *
@@ -122,6 +125,24 @@ class DownloadService(
      * 而不是让一个反复失败的条目永久耗尽重试额度。
      */
     private val retryAttempts = ConcurrentHashMap<Long, Int>()
+
+    /**
+     * 每个下载 id 上一次失败尝试完成页数（仅内存，生命周期与 [retryAttempts] 一致）。
+     *
+     * 自动重试再次失败时若完成页数严格多于上次，说明重试有进展：清零
+     * [retryAttempts]，让下一次调度从第 1 次（60s）重新开始，而不是继续
+     * 滑向耗尽。无进展（含首次失败）照旧累计次数。
+     */
+    private val lastFailedCompletedPages = ConcurrentHashMap<Long, Int>()
+
+    /**
+     * 自动重试回调令牌：每次真正排定 [scheduleAutoRetry] 换新令牌；回调触发时
+     * 令牌已变（手动开始 / 清状态 / 再次排定）则跳过。没有它时，手动重启后又
+     * 失败会留下两枚定时器，旧的提前把同一 id 复活并重复累加 [retryAttempts]，
+     * 把额度提早耗尽。
+     */
+    private val retryScheduleTokens = ConcurrentHashMap<Long, Long>()
+    private val retryScheduleSequence = AtomicLong(0)
 
     /**
      * 延迟动作调度器：自动重试入队 + 启动时的孤儿行恢复。
@@ -139,8 +160,7 @@ class DownloadService(
     // 这里不再保留独立的最小间隔，避免两套节拍叠加出不可控的等待。
 
     /** 同一次封禁只排一个到期续跑动作。 */
-    @Volatile
-    private var banResumeScheduled = false
+    private val banResumeScheduled = AtomicBoolean(false)
 
     /**
      * Bounded gallery worker pool — at most [maxConcurrentGalleries] galleries
@@ -151,11 +171,14 @@ class DownloadService(
         config.download.maxConcurrentGalleries,
         config.download.maxConcurrentGalleries,
         60, TimeUnit.SECONDS,
-        LinkedBlockingQueue()
+        PriorityBlockingQueue<Runnable>()
     )
 
     /** 当前画廊并发（core==max 不变式的观测口，测试与启动回喂对齐用）。 */
     internal val galleryConcurrency: Int get() = workerPool.corePoolSize
+
+    /** 队列实现探针：确认画廊队列使用优先级队列（缺口/封禁重试行优先）。 */
+    internal val workerQueueIsPriorityQueue: Boolean get() = workerPool.queue is PriorityBlockingQueue<*>
 
     /**
      * 运行时调整画廊并发（设置页 PUT 落盘后调用，无需重启即生效）。
@@ -192,6 +215,12 @@ class DownloadService(
         maxConcurrentImages: Int
     ) {
         val stopRequested = AtomicBoolean(false)
+        /**
+         * 任务内封禁标记：页数/页 URL/页下载任一处捕获到封禁页文本即置位，
+         * 收尾按「封禁暂停」处理（state=0 + ERROR_BANNED + 到期续跑），
+         * 同时让其余页 worker 快速短路，不再继续打上游。
+         */
+        val banDetected = AtomicBoolean(false)
         val finished = CountDownLatch(1)
         val pageExecutor: ExecutorService = Executors.newFixedThreadPool(maxConcurrentImages)
 
@@ -203,9 +232,19 @@ class DownloadService(
          */
         val transfer = TransferRateSampler()
 
+        /**
+         * 本次任务页级失败记录（1-based 页号 → 简短原因），供 incomplete 终态
+         * error 摘要与收尾日志使用。页 worker 并发写，页号 key 互不重叠；
+         * 同页重取成功后移除记录，成功/中断的页不留陈旧失败。
+         */
+        val failedPages = ConcurrentHashMap<Int, String>()
+
         fun requestStop() {
             stopRequested.set(true)
         }
+
+        /** 用户暂停或已检测到封禁：页 worker 一律尽快退出。 */
+        fun isAborted(): Boolean = stopRequested.get() || banDetected.get()
 
         /** Wait for the worker to exit; returns false on timeout. */
         fun awaitFinished(timeoutMs: Long): Boolean {
@@ -217,6 +256,55 @@ class DownloadService(
                 false
             }
         }
+    }
+
+    /**
+     * 画廊级队列元素：优先级小者先跑，同优先级按入队序号 FIFO
+     * （[enqueueSequence] 由 startDownload 分配）。ThreadPoolExecutor 的
+     * 工作队列用 PriorityBlockingQueue 时，排队元素必须实现 Comparable，
+     * 因此不直接把 lambda 交给 workerPool。
+     */
+    private class GalleryTask(
+        val id: Long,
+        val priority: Int,
+        val sequence: Long,
+        private val work: Runnable,
+    ) : Runnable, Comparable<GalleryTask> {
+        override fun run() = work.run()
+
+        override fun compareTo(other: GalleryTask): Int {
+            val byPriority = priority.compareTo(other.priority)
+            if (byPriority != 0) return byPriority
+            return sequence.compareTo(other.sequence)
+        }
+    }
+
+    /** [writePageWithBaseline] 的详细结果：区分 V 门拒收与原子写失败（页级诊断用）。 */
+    private sealed class PageWriteOutcome {
+        data object Written : PageWriteOutcome()
+        data class Rejected(val gate: VGateResult.Reject) : PageWriteOutcome()
+        data object WriteFailed : PageWriteOutcome()
+    }
+
+    /**
+     * 队列优先级：已部分完成（done>0）、失败于中途（Download incomplete）
+     * 或带封禁标记的续跑行优先于新入队的 state=1 长队。
+     */
+    internal fun queuePriority(entity: DownloadInfoEntity): Int {
+        val error = entity.error.orEmpty()
+        val resume = entity.done > 0 ||
+            error.contains("Download incomplete", ignoreCase = true) ||
+            error.contains("banned", ignoreCase = true)
+        return if (resume) PRIORITY_RESUME else PRIORITY_NEW
+    }
+
+    /** 测试观测口：当前 workerPool 队列里等待中的下载 id（按出队顺序）。 */
+    internal fun queuedDownloadIdsInOrder(): List<Long> {
+        val queue = workerPool.queue as? PriorityBlockingQueue<*> ?: return emptyList()
+        return queue.toArray()
+            .filterIsInstance<GalleryTask>()
+            .sorted()
+            .map { it.id }
     }
 
     // ── query ───────────────────────────────────────────────────
@@ -492,6 +580,8 @@ class DownloadService(
         if ((entity.state == 1 || entity.state == 2) && live != null && live.finished.count > 0L) {
             return false
         }
+        // 任何一次新的开始（手动/续跑/自动重试/批量）都取代尚未触发的自动重试定时器。
+        retryScheduleTokens.remove(id)
 
         // EH DOWN 熔断（docs/plan-2026-08-30-eh-circuit-breaker.md §3.2）：
         // 启动检查——DOWN 时直接置 FAILED（用户手动 start 可重试），绝不静默
@@ -505,7 +595,7 @@ class DownloadService(
             updateEntity(id) {
                 it.state = if (banned) 0 else 4
                 it.error = if (banned) {
-                    "EH temporarily banned; auto-resume after ban"
+                    ERROR_BANNED
                 } else {
                     "EH_UNAVAILABLE: EH 平台当前不可达"
                 }
@@ -520,10 +610,19 @@ class DownloadService(
         // 上有该 gid 的既有目录（`{gid}-{title}`：App 推送行 downloadDir 为空、
         // 旧机器路径失效）→ 采用既有目录：续传进原目录，而不是另建裸 `<gid>`
         // 目录把整套内容重复下载一遍。
-        var downloadDir = DownloadDirs.resolve(config.download.path, entity.gid, entity.downloadDir)
+        // 带 title 解析：DownloadDirs.resolve 会丢弃超长（>255 UTF-8 字节）的旧
+        // downloadDir，按新 dirName 的截断 `{gid}-{title}` 重建，与 addDownload/
+        // poolFile 的目录口径一致；不带 title 会落回裸 `<gid>`，旧超长行就换了布局。
+        // 打码标题（存量 `#gid` 行）按无标题处理（与 addDownload 同一口径），避免
+        // 生成 `gid-#gid` 目录。
+        val resolvableTitle = entity.title?.takeIf { !PrivacyMaskFilter.isMaskedTitle(it) }
+        var downloadDir = DownloadDirs.resolve(config.download.path, entity.gid, entity.downloadDir, resolvableTitle)
         if (!downloadDir.isDirectory) {
             DownloadDirs.findExisting(config.download.path, entity.gid)?.let { downloadDir = it }
         }
+        // 优先级必须按「入队前」的行算：下面的状态写会把 error 清空，续跑/缺口
+        // 标记（done>0 / Download incomplete / banned）会丢失。
+        val priority = queuePriority(entity)
         updateEntity(id) {
             it.state = 1
             it.error = null
@@ -540,7 +639,8 @@ class DownloadService(
         )
         tasks[id] = task
         try {
-            workerPool.execute { executeDownload(task) }
+            val sequence = enqueueSequence.incrementAndGet()
+            workerPool.execute(GalleryTask(id, priority, sequence) { executeDownload(task) })
         } catch (e: RejectedExecutionException) {
             tasks.remove(id, task)
             updateEntity(id) {
@@ -589,6 +689,7 @@ class DownloadService(
             }
         }
         tasks.remove(id)
+        clearRetryState(id)
         downloadDirIndex.invalidate(entity.gid)
         return true
     }
@@ -623,6 +724,7 @@ class DownloadService(
             downloadRepository.save(entity)
         }
         tasks.remove(id)
+        clearRetryState(id)
         downloadDirIndex.invalidate(entity.gid)
         return true
     }
@@ -662,10 +764,21 @@ class DownloadService(
         }
         // A7-2：仅存活行；墓碑行不参与恢复。
         val orphans = downloadRepository.findByStateAndDeletedFalse(1) +
-            downloadRepository.findByStateAndDeletedFalse(2)
+            downloadRepository.findByStateAndDeletedFalse(2) +
+            // 下载期封禁写入的残留行（state=0/4 + error 含 banned）：封禁不是
+            // 用户操作，重启后必须继续恢复，否则封禁到期也没人接上。
+            // 只取带 banned 标记的行——普通 state=0 是用户主动暂停，不能动。
+            downloadRepository.findByStateAndDeletedFalse(0)
+                .filter { it.error?.contains("banned", ignoreCase = true) == true } +
+            downloadRepository.findByStateAndDeletedFalse(4)
+                .filter { it.error?.contains("banned", ignoreCase = true) == true }
         if (orphans.isEmpty()) return 0
+        // 先按优先级排再逐条入队：workerPool 的前 corePoolSize 个任务由 execute
+        // 直接交给新建的核心线程（不经优先队列），若按原始顺序（state=1 长队在前）
+        // 提交，重启后最先开跑的反而是新行。稳定排序保证同优先级维持原顺序。
+        val ordered = orphans.sortedBy { queuePriority(it) }
         var resumed = 0
-        for (row in orphans) {
+        for (row in ordered) {
             // 已有内存任务的行走正常队列，不重复入队（并发调用/重启后二次触发时）。
             if (tasks.containsKey(row.id)) continue
             try {
@@ -1039,28 +1152,45 @@ class DownloadService(
 
     // ── worker ──────────────────────────────────────────────────
 
+    /** 该任务仍是 tasks 里登记的当前任务（未被同 id 的新任务、取消或删除取代）。 */
+    private fun isCurrentTask(task: DownloadTask): Boolean = tasks[task.id] === task
+
     private fun executeDownload(task: DownloadTask) {
+        if (!isCurrentTask(task)) {
+            // 排队项已被同 id 的新任务取代，或行已取消/删除（tasks 已摘除）：旧任务
+            // 不得再碰行状态（否则会把新任务的下载中/已完成覆写回暂停或失败）。
+            logger.info("Download task superseded before start: id={} gid={}", task.id, task.gid)
+            task.pageExecutor.shutdown()
+            task.finished.countDown()
+            return
+        }
         try {
             runDownload(task)
         } catch (e: Exception) {
-            logger.error("Download failed for gid=${task.gid}", e)
-            // P-S8 批量：异常兜底终态写前强制 flush 待写进度。
-            progressPersister.flush(task.id)
-            if (availability.onUpstreamError(e.message)) {
-                // EH IP 封禁不是用户/文件错误：退回待跑，封禁到期自动续跑，
-                // 避免整批下载行被永久标红（旧行为：state=4 只能手动重试）。
-                updateEntity(task.id) {
-                    it.state = 0
-                    it.error = "EH temporarily banned; auto-resume after ban"
-                }
-                publishProgress(task, 0, 0, 0)
-                scheduleResumeAfterBan()
+            if (!isCurrentTask(task)) {
+                logger.info("Superseded download task failed; skipping terminal state id={}: {}", task.id, e.message)
             } else {
-                updateEntity(task.id) {
-                    it.state = 4
-                    it.error = e.message ?: "Download failed"
+                logger.error("Download failed for gid=${task.gid}", e)
+                // P-S8 批量：异常兜底终态写前强制 flush 待写进度。
+                progressPersister.flush(task.id)
+                if (task.banDetected.get() || availability.onDownloadBan(e.message) || isBanActive()) {
+                    // EH IP 封禁不是用户/文件错误：退回待跑，封禁到期自动续跑，
+                    // 避免整批下载行被永久标红（旧行为：state=4 只能手动重试）。
+                    updateEntity(task.id) {
+                        it.state = 0
+                        it.error = ERROR_BANNED
+                    }
+                    val done = downloadRepository.findById(task.id).map { it.done }.orElse(0)
+                    publishProgress(task, 0, done, 0)
+                    scheduleResumeAfterBan()
+                } else {
+                    updateEntity(task.id) {
+                        it.state = 4
+                        it.error = e.message ?: "Download failed"
+                    }
+                    publishProgress(task, 4, 0, 0)
+                    clearRetryState(task.id)
                 }
-                publishProgress(task, 4, 0, 0)
             }
         } finally {
             task.pageExecutor.shutdown()
@@ -1072,9 +1202,46 @@ class DownloadService(
         }
     }
 
+    /**
+     * 下载期检测到 EH 封禁时的收尾：退回待跑（state=0）并写入 [ERROR_BANNED]，
+     * 已落盘的页数记入 done（不改文件），封禁到期后由 [scheduleResumeAfterBan]
+     * 自动续跑。
+     */
+    private fun finishBanned(task: DownloadTask, done: Int, totalPages: Int) {
+        if (!isCurrentTask(task)) return
+        progressPersister.flush(task.id)
+        updateEntity(task.id) {
+            it.state = 0
+            it.done = done
+            it.error = ERROR_BANNED
+        }
+        publishProgress(task, 0, done, totalPages)
+        scheduleResumeAfterBan()
+        logger.warn(
+            "Download paused by EH ban: id={} gid={} done={}/{}",
+            task.id, task.gid, done, totalPages,
+        )
+    }
+
+    /**
+     * 用户暂停（或取消/删除触发的停止）收尾：退回待跑 state=0，不记页失败、不排重试。
+     * 入队等待或取页数/元数据阶段就已被停的任务走这里，绝不写成「页数获取失败」。
+     */
+    private fun finishStopped(task: DownloadTask) {
+        if (!isCurrentTask(task)) return
+        progressPersister.flush(task.id)
+        updateEntity(task.id) { it.state = 0 }
+    }
+
     private fun runDownload(task: DownloadTask) {
         val downloadDir = File(task.downloadDir)
         downloadDir.mkdirs()
+
+        if (task.stopRequested.get()) {
+            // 排队期间已被暂停（或取消/删除）：不排画廊节拍、不取页数/元数据、不写失败。
+            finishStopped(task)
+            return
+        }
 
         // 画廊级节奏：批量下载也要按「一分钟一部」的真人节奏错开开始。
         if (governor?.acquireGallery(task.gid) == false) {
@@ -1089,7 +1256,18 @@ class DownloadService(
 
         val existingTotal = downloadRepository.findById(task.id)
             .map { it.total }.orElse(0)
-        val totalPages = if (existingTotal > 0) existingTotal else fetchPageCount(task.gid, task.token)
+        val totalPages = if (existingTotal > 0) existingTotal else fetchPageCount(task)
+        if (task.banDetected.get()) {
+            // 保留行里已有的 done（续跑行可能在取页数阶段被封禁打断），不要清零。
+            val done = downloadRepository.findById(task.id).map { it.done }.orElse(0)
+            finishBanned(task, done, totalPages ?: existingTotal)
+            return
+        }
+        if (task.stopRequested.get()) {
+            // fetchPageCount 因暂停短路返回 null：保持暂停态，不能落进下面的「页数获取失败」。
+            finishStopped(task)
+            return
+        }
 
         // 元数据回填（打码边界 2026-10-11 + 元数据补全 2026-12-06）：打码期客户端
         // 只送得到 `#gid` 形态的脱敏标题——add 入口已拒收，但存量行可能残留序列号/
@@ -1125,8 +1303,21 @@ class DownloadService(
                     }
                     if (it.pages <= 0 && detail.pages > 0) it.pages = detail.pages
                 }
-                galleryTagService?.replaceTags(task.gid, detail.simpleTags?.asList())
+                // 标签回填是非关键元数据：GalleryTagService 侧已做有界锁重试，
+                // 最终仍锁失败/中断时只告警，不能让整行下载失败（已下页文件仍在）。
+                try {
+                    galleryTagService?.replaceTags(task.gid, detail.simpleTags?.asList())
+                } catch (e: Exception) {
+                    if (e is InterruptedException) Thread.currentThread().interrupt()
+                    logger.warn("Gallery tag replace failed for gid={}: {}", task.gid, e.message)
+                }
             }
+        }
+
+        if (task.stopRequested.get()) {
+            // 元数据回填（详情/标签）期间被暂停：同上，保持暂停态且不再进入下载阶段。
+            finishStopped(task)
+            return
         }
 
         if (totalPages == null || totalPages <= 0) {
@@ -1138,6 +1329,7 @@ class DownloadService(
                 it.error = "Failed to fetch page count for gallery ${task.gid}"
             }
             publishProgress(task, 4, 0, 0)
+            clearRetryState(task.id)
             return
         }
 
@@ -1164,7 +1356,7 @@ class DownloadService(
 
         val submissions = ArrayList<Future<*>>(totalPages)
         for (page in 1..totalPages) {
-            if (task.stopRequested.get()) break
+            if (isStopped(task)) break
             submissions.add(task.pageExecutor.submit {
                 downloadPage(task, downloadDir, page, done, totalPages, existingPages)
             })
@@ -1190,6 +1382,16 @@ class DownloadService(
         // P-S8 批量：三个终态分支都先 flush 待写进度再写终态行——页 worker 此刻
         // 已全部退出，flush 是该 id「此后再无批量写」的屏障，终态 updateEntity
         // 绝无并发 flush 竞争。
+        if (!isCurrentTask(task)) {
+            // 运行期间被同 id 的新任务取代（暂停后再开始）：旧任务不得覆写新任务的终态。
+            logger.info("Download task superseded; skipping terminal state: id={} gid={}", task.id, task.gid)
+            return
+        }
+        if (task.banDetected.get()) {
+            finishBanned(task, done.get(), totalPages)
+            return
+        }
+
         if (task.stopRequested.get()) {
             progressPersister.flush(task.id)
             updateEntity(task.id) {
@@ -1209,7 +1411,7 @@ class DownloadService(
             }
             publishProgress(task, 3, completed, totalPages)
             // 成功即清零重试计数：下次失败重新从第 1 次算起（额度不跨成功累积）。
-            retryAttempts.remove(task.id)
+            clearRetryState(task.id)
             // 评论随下载完成抓一次（2026-12-06）：刚下载完的作品此前一条评论都不会
             // 有，详情页永远空着。评论是元数据的一部分，但下载路径手里没有详情页，
             // 只能自己补一次——异步独立线程，绝不拖慢收尾。失败无害，巡检会再接住。
@@ -1217,15 +1419,17 @@ class DownloadService(
             scheduleCommentCapture(task.gid, token)
         } else {
             progressPersister.flush(task.id)
+            val error = incompleteErrorMessage(completed, totalPages, task.failedPages)
             updateEntity(task.id) {
                 it.state = 4
                 it.done = completed
-                it.error = "Download incomplete: $completed of $totalPages pages completed"
+                it.error = error
             }
             publishProgress(task, 4, completed, totalPages)
             // 自动续传：失败的页留在磁盘上，下次启动会跳过已有页（collectExistingPages），
             // 所以重跑等于「接着下」。手动重试对几百页的大画廊太痛，这里自动排一次。
-            scheduleAutoRetry(task.id)
+            logger.warn("Download incomplete: id={} gid={} {}", task.id, task.gid, error)
+            scheduleAutoRetry(task.id, completed, totalPages)
         }
     }
 
@@ -1240,34 +1444,79 @@ class DownloadService(
      * 用独立的调度器而不是 workerPool，避免重试排队把正在下载的任务挤掉。
      * 每次重试前重置错误与页计数，并重新扫描目录（新的页会算进 done）。
      */
-    private fun scheduleAutoRetry(id: Long) {
-        val attempt = retryAttempts.merge(id, 1, Int::plus) ?: 1
+    private fun scheduleAutoRetry(id: Long, completedPages: Int, totalPages: Int) {
+        val attempt = nextAutoRetryAttempt(id, completedPages)
         val delay = AutoRetryPolicy.delayFor(attempt)
         if (delay == null) {
-            retryAttempts.remove(id)
-            logger.info("下载 id={} 已达自动重试上限（{} 次），停止", id, AutoRetryPolicy.MAX_RETRIES)
+            clearRetryState(id)
+            logger.info(
+                "Download id={} exhausted auto-retry limit ({} attempts), giving up",
+                id, AutoRetryPolicy.MAX_RETRIES,
+            )
             return
         }
-        logger.info("下载 id={} 失败，{} ms 后自动重试（第 {} 次）", id, delay, attempt)
+        val token = retryScheduleSequence.incrementAndGet()
+        retryScheduleTokens[id] = token
+        logger.info(
+            "Download id={} failed at {}/{} pages; auto-retry #{} scheduled in {} ms",
+            id, completedPages, totalPages, attempt, delay,
+        )
         try {
             delayedScheduler.schedule({
                 try {
-                    // 只在仍是失败态时重跑：用户可能已经手动删除/取消了。
-                    val row = downloadRepository.findById(id).orElse(null)
-                    if (row != null && !row.deleted && row.state == 4) {
-                        if (startDownload(id)) {
-                            logger.info("自动重试已入队 id={}", id)
+                    if (retryScheduleTokens[id] != token) {
+                        // 已有更晚的排定 / 手动开始 / 清理：旧定时器作废，不得重复复活同一 id。
+                        logger.info("Auto-retry superseded id={}", id)
+                    } else {
+                        // 只在仍是「下载不完整」的失败态时重跑：用户可能已经手动删除/取消
+                        // 了（两者也是 state=4，但 error 不再是 Download incomplete 前缀）。
+                        val row = downloadRepository.findById(id).orElse(null)
+                        if (row != null && !row.deleted && row.state == 4 &&
+                            row.error?.startsWith(ERROR_INCOMPLETE_PREFIX) == true
+                        ) {
+                            if (startDownload(id)) {
+                                logger.info("Auto-retry enqueued id={}", id)
+                            } else {
+                                logger.info("Auto-retry could not start id={} (row state changed)", id)
+                            }
                         } else {
-                            logger.info("自动重试未能启动 id={}（行状态已变）", id)
+                            logger.info("Auto-retry skipped id={} (row no longer incomplete)", id)
                         }
                     }
                 } catch (e: Exception) {
-                    logger.warn("自动重试失败 id={}: {}", id, e.message)
+                    logger.warn("Auto-retry failed id={}: {}", id, e.message)
                 }
             }, delay, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            logger.warn("无法排定自动重试 id={}: {}", id, e.message)
+            logger.warn("Unable to schedule auto-retry id={}: {}", id, e.message)
         }
+    }
+
+    /**
+     * 进度感知自动重试计数：记录本次失败尝试的完成页数并返回它应算第几次重试。
+     *
+     * 上次失败时完成 X 页，这次到 Y 页（Y > X）再失败 → 重试确实在往前推，清零
+     * [retryAttempts] 让它从第 1 次（60s）重新排——否则几百页的库每 60/120/180s
+     * 一轮、每轮只补一两页也会耗尽额度停死。无进展（含首次失败）照旧累计次数。
+     * 成功、取消、删除由 [clearRetryState] 清理两份内存状态。
+     */
+    internal fun nextAutoRetryAttempt(id: Long, completedPages: Int): Int {
+        val previousCompleted = lastFailedCompletedPages.put(id, completedPages)
+        if (previousCompleted != null && completedPages > previousCompleted) {
+            retryAttempts.remove(id)
+            logger.info(
+                "Download id={} made progress on retry ({} -> {} pages); resetting auto-retry attempt counter",
+                id, previousCompleted, completedPages,
+            )
+        }
+        return retryAttempts.merge(id, 1, Int::plus) ?: 1
+    }
+
+    /** 清理自动重试内存状态（重试计数 + 上次失败完成页数 + 待触发回调令牌）：成功、取消、删除或额度耗尽时调用。 */
+    internal fun clearRetryState(id: Long) {
+        retryAttempts.remove(id)
+        lastFailedCompletedPages.remove(id)
+        retryScheduleTokens.remove(id)
     }
 
     /**
@@ -1315,7 +1564,7 @@ class DownloadService(
         existingPages: Set<Int>,
     ) {
         try {
-            if (task.stopRequested.get()) return
+            if (isStopped(task)) return
 
             if (page in existingPages) {
                 val current = done.incrementAndGet()
@@ -1326,24 +1575,68 @@ class DownloadService(
             val fileName = "%08d.jpg".format(page)
             val file = File(downloadDir, fileName)
 
-            val imageUrl = fetchImageUrl(task, page) ?: return
-            if (task.stopRequested.get()) return
+            // V 门拒收时同页内再取一次 URL + 字节：新 URL 可能换到另一个
+            // H@H 节点并返回完整页。只在本次页任务内多给一次机会，不改
+            // [AutoRetryPolicy] 的轮级上限；每次重取仍走 fetchImageUrl /
+            // downloadImage 自己的节奏、封禁短路与 4xx 永久失败语义（重取绕过
+            // URL 字节缓存，同一 URL 也要拿新鲜字节）。
+            for (attempt in 0 until V_GATE_PAGE_ATTEMPTS) {
+                val imageUrl = fetchImageUrl(task, page)
+                if (imageUrl == null) {
+                    if (isStopped(task)) return
+                    recordPageFailure(task, page, "image URL unavailable")
+                    return
+                }
+                if (isStopped(task)) return
 
-            val imageData = downloadImage(task.gid, imageUrl) ?: return
-            if (task.stopRequested.get()) return
+                val imageData = downloadImage(task, imageUrl, useCache = attempt == 0)
+                if (imageData == null) {
+                    if (isStopped(task)) return
+                    recordPageFailure(task, page, "image download failed")
+                    return
+                }
+                if (isStopped(task)) return
 
-            // S3 写入钩子（文件完整性 Wave 2）：落盘前过 V 门——拒收 = 该页下载
-            // 失败（不落盘、不计 done、不建基线）；文件缺席让下一次重启/重跑按
-            // 既有断点续传语义自然重试该页。
-            if (!writePageWithBaseline(task.gid, page, file, imageData)) return
-            // 速率按「本次真正写入的图片字节」累计：断点续传跳过的页没有流量，
-            // 不应计入（file.length() 会把历史页也算进来）。
-            task.transfer.record(imageData.size)
-            val current = done.incrementAndGet()
-            imageCacheService.cacheImage(imageUrl, imageData)
-            persistProgress(task, current)
-            publishProgress(task, 2, current, totalPages)
+                // S3 写入钩子（文件完整性 Wave 2）：落盘前过 V 门——拒收 = 该页下载
+                // 失败（不落盘、不计 done、不建基线）；文件缺席让下一次重启/重跑按
+                // 既有断点续传语义自然重试该页。
+                when (val outcome = writePageWithOutcome(task.gid, page, file, imageData)) {
+                    PageWriteOutcome.Written -> {
+                        // 速率按「本次真正写入的图片字节」累计：断点续传跳过的页没有流量，
+                        // 不应计入（file.length() 会把历史页也算进来）。
+                        task.transfer.record(imageData.size)
+                        val current = done.incrementAndGet()
+                        imageCacheService.cacheImage(imageUrl, imageData)
+                        task.failedPages.remove(page)
+                        persistProgress(task, current)
+                        publishProgress(task, 2, current, totalPages)
+                        return
+                    }
+                    is PageWriteOutcome.Rejected -> {
+                        recordPageFailure(task, page, outcome.gate.reason.name)
+                        if (attempt + 1 < V_GATE_PAGE_ATTEMPTS && !isStopped(task)) {
+                            logger.info(
+                                "Page rejected by V gate; refetching once: gid={} page={} reason={} format={}",
+                                task.gid, page, outcome.gate.reason, outcome.gate.format,
+                            )
+                            if (!sleepQuietly(config.download.downloadDelay.toLong())) return
+                            continue
+                        }
+                        return
+                    }
+                    PageWriteOutcome.WriteFailed -> {
+                        recordPageFailure(task, page, "write failed")
+                        return
+                    }
+                }
+            }
         } catch (e: Exception) {
+            if (availability.onDownloadBan(e.message) || isBanActive()) {
+                task.banDetected.set(true)
+                logger.warn("EH banned while downloading gid={} page={}", task.gid, page)
+                return
+            }
+            recordPageFailure(task, page, "error: ${e.message ?: e.javaClass.simpleName}")
             logger.warn("Page download failed for gid={} page={}: {}", task.gid, page, e.message)
         }
     }
@@ -1375,21 +1668,44 @@ class DownloadService(
         file: File,
         bytes: ByteArray,
         writeOrigin: String = ORIGIN_DOWNLOADER,
-    ): Boolean {
+    ): Boolean = writePageWithOutcome(gid, page, file, bytes, writeOrigin) == PageWriteOutcome.Written
+
+    /**
+     * [writePageWithBaseline] 的详细结果版：下载页需要区分 V 门拒收（可换 URL
+     * 重取）与原子写失败（同一次运行不必重取），修复覆写等调用方仍用布尔版。
+     */
+    private fun writePageWithOutcome(
+        gid: Long,
+        page: Int,
+        file: File,
+        bytes: ByteArray,
+        writeOrigin: String = ORIGIN_DOWNLOADER,
+    ): PageWriteOutcome {
         val gate = VGate.check(bytes)
         if (gate is VGateResult.Reject) {
             logger.warn(
                 "V gate rejected page for gid={} page={}: reason={} format={}",
                 gid, page, gate.reason, gate.format
             )
-            return false
+            return PageWriteOutcome.Rejected(gate)
         }
         if (!atomicWrite(file, bytes)) {
             logger.warn("Atomic page write failed for gid={} page={}: target={}", gid, page, file.absolutePath)
-            return false
+            return PageWriteOutcome.WriteFailed
         }
         upsertPageHash(gid, page - 1, file, bytes, writeOrigin)
-        return true
+        return PageWriteOutcome.Written
+    }
+
+    /**
+     * 记录本次任务真正失败的页（1-based 页号 → 简短原因）。
+     *
+     * 只存内存、随任务结束丢弃；incomplete 终态据此生成摘要，之后成功重取的页
+     * 在成功分支移除。用户暂停 / 封禁短路不算页失败，不调用这里。
+     */
+    private fun recordPageFailure(task: DownloadTask, page: Int, reason: String) {
+        task.failedPages[page] = reason
+        logger.info("Page failed for gid={} page={}: {}", task.gid, page, reason)
     }
 
     /**
@@ -1639,8 +1955,9 @@ class DownloadService(
      * 下载器写入口径新建 `%08d.jpg`。
      */
     private fun poolFile(gid: Long, row: DownloadInfoEntity?, page: Int): File {
+        val safeTitle = row?.title?.takeIf { !PrivacyMaskFilter.isMaskedTitle(it) }
         val dir = downloadDirIndex.dirFor(gid)
-            ?: DownloadDirs.resolve(config.download.path, gid, row?.downloadDir, row?.title).apply { mkdirs() }
+            ?: DownloadDirs.resolve(config.download.path, gid, row?.downloadDir, safeTitle).apply { mkdirs() }
         return findPoolFile(gid, dir, page) ?: File(dir, "%08d.jpg".format(page))
     }
 
@@ -1880,7 +2197,7 @@ class DownloadService(
     ): ScheduledFuture<*> = PROGRESS_TICKER.scheduleWithFixedDelay({
         try {
             // 停止后不再上报（终态帧由收尾路径负责，避免竞态覆盖）。
-            if (!task.stopRequested.get()) {
+            if (!task.isAborted()) {
                 publishProgress(task, 2, done.get(), totalPages)
             }
         } catch (e: Exception) {
@@ -1918,19 +2235,38 @@ class DownloadService(
     private fun paceImageRequest(gid: Long, url: String): Boolean =
         governor?.acquireImage(gid, url) ?: true
 
-    /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
+    private fun isBanActive(): Boolean =
+        availability.bannedUntilMs() > System.currentTimeMillis()
+
+    /** 页任务/请求前快速短路：用户暂停、本任务已见封禁或全局封禁期内都不再打上游。 */
+    private fun isStopped(task: DownloadTask): Boolean {
+        if (task.isAborted()) return true
+        if (isBanActive()) {
+            task.banDetected.set(true)
+            return true
+        }
+        return false
+    }
+
     private fun scheduleResumeAfterBan() {
-        if (banResumeScheduled) return
-        banResumeScheduled = true
+        if (!banResumeScheduled.compareAndSet(false, true)) return
         val delay = (availability.bannedUntilMs() - System.currentTimeMillis())
             .coerceIn(15_000L, 24L * 60 * 60 * 1000)
-        delayedScheduler.schedule({
-            banResumeScheduled = false
-            resumeDownloadsAfterBan()
-        }, delay, TimeUnit.MILLISECONDS)
+        try {
+            delayedScheduler.schedule({
+                banResumeScheduled.set(false)
+                resumeDownloadsAfterBan()
+            }, delay, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            // 关停过程中（delayedScheduler 已 shutdown）：复位标志，别让后续封禁再也排不上续跑。
+            banResumeScheduled.set(false)
+            logger.debug("Post-ban resume not scheduled: {}", e.message)
+            return
+        }
         logger.info("EH 封禁：{} ms 后自动续跑排队下载", delay)
     }
 
+    /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
     private fun resumeDownloadsAfterBan() {
         if (availability.isBlocked()) {
             scheduleResumeAfterBan()
@@ -1947,13 +2283,21 @@ class DownloadService(
         }
     }
 
-    private fun fetchPageCount(gid: Long, token: String): Int? {
+    private fun fetchPageCount(task: DownloadTask): Int? {
+        val gid = task.gid
+        val token = task.token
         for (attempt in 0 until 3) {
+            if (isStopped(task)) return null
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
             if (!pacePageRequest("page_count", gid)) return null
             val count = try {
                 galleryLookup.fetchPageCount(gid, token)
             } catch (e: Exception) {
+                if (availability.onDownloadBan(e.message) || isBanActive()) {
+                    task.banDetected.set(true)
+                    logger.warn("EH banned while fetching page count for gid={}", gid)
+                    return null
+                }
                 logger.warn("Failed to fetch page count for gid=$gid (attempt ${attempt + 1})", e)
                 null
             }
@@ -1967,16 +2311,36 @@ class DownloadService(
      * Backs off on Gallery Site 509 rate limiting.
      */
     private fun fetchImageUrl(task: DownloadTask, page: Int): String? {
-        for (attempt in 0 until 3) {
+        var lastError: String? = null
+        for (attempt in 0 until IMAGE_URL_FETCH_ATTEMPTS) {
+            if (isStopped(task)) return null
             if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
             if (!pacePageRequest("page_url", task.gid)) return null
-            return try {
+            val url = try {
                 galleryLookup.fetchImageUrl(task.gid, task.token, page)
             } catch (e: Exception) {
-                logger.warn("Failed to fetch image URL for gid={} page={} (attempt ${attempt + 1})", task.gid, page, e)
-                null
-            } ?: continue
+                if (availability.onDownloadBan(e.message) || isBanActive()) {
+                    task.banDetected.set(true)
+                    logger.warn("EH banned while fetching image URL for gid={} page={}", task.gid, page)
+                    return null
+                }
+                lastError = "${e.javaClass.simpleName}: ${e.message ?: "no message"}"
+                logger.warn(
+                    "Failed to fetch image URL for gid={} page={} (attempt {}/{}): {}",
+                    task.gid, page, attempt + 1, IMAGE_URL_FETCH_ATTEMPTS, lastError,
+                )
+                // 保留异常作为最后一次失败原因，不能被下面的「无 URL」占位覆盖。
+                continue
+            }
+            if (url != null) return url
+            lastError = "galleryLookup returned no URL"
         }
+        // 之前这里静默返回 null：整页丢失且没有页级原因（线上 9223 那种最后
+        // 一页消失无日志）。3 次都失败时必须留下带 gid/page 与最后原因的 WARN。
+        logger.warn(
+            "Failed to fetch image URL for gid={} page={} after {} attempts (last: {})",
+            task.gid, page, IMAGE_URL_FETCH_ATTEMPTS, lastError ?: "unknown error",
+        )
         return null
     }
 
@@ -1984,13 +2348,26 @@ class DownloadService(
      * Downloads image bytes with the shared session client. Honors
      * [SiteCoreConfigProperties.DownloadProperties.downloadTimeout] per request
      * and backs off on 509 responses.
+     *
+     * 瞬时失败（超时/EOF/SSL/socket reset/curl exited 等 IOException、HTTP 429、
+     * 5xx、509、空 body）都走到 [IMAGE_DOWNLOAD_ATTEMPTS] 次；其余 4xx 与封禁
+     * 立即返回 null，绝不把异常抛给上层页任务。每次尝试前仍检查暂停/封禁标志，
+     * 并经过 [paceImageRequest] 节拍。
      */
-    private fun downloadImage(gid: Long, url: String): ByteArray? {
-        val cached = imageCacheService.getCachedImage(url)
-        if (cached != null) return cached
+    private fun downloadImage(task: DownloadTask, url: String, useCache: Boolean = true): ByteArray? {
+        val gid = task.gid
+        if (useCache) {
+            val cached = imageCacheService.getCachedImage(url)
+            if (cached != null) return cached
+        }
 
-        for (attempt in 0 until 3) {
-            if (attempt > 0 && !sleepQuietly(config.download.downloadDelay.toLong())) return null
+        var lastError: String? = null
+        for (attempt in 0 until IMAGE_DOWNLOAD_ATTEMPTS) {
+            if (isStopped(task)) return null
+            if (attempt > 0) {
+                val backoff = maxOf(config.download.downloadDelay.toLong(), IMAGE_RETRY_BACKOFF_MS)
+                if (!sleepQuietly(backoff)) return null
+            }
             // 风控期：每张图片字节流（含重试）都过 10s/张的全局闸。
             if (!paceImageRequest(gid, url)) return null
             try {
@@ -1998,16 +2375,60 @@ class DownloadService(
                 val call = okHttpClient.newCall(request)
                 call.timeout().timeout(config.download.downloadTimeout, TimeUnit.MILLISECONDS)
                 call.execute().use { response ->
-                    if (response.code == 509) continue
-                    if (response.isSuccessful) return response.body?.bytes()
-                    logger.warn("Image download HTTP {} from {}", response.code, url)
+                    if (response.code == 509) {
+                        lastError = "HTTP 509"
+                        logger.warn(
+                            "Image download rate limited HTTP 509 from {} (attempt {}/{})",
+                            url, attempt + 1, IMAGE_DOWNLOAD_ATTEMPTS,
+                        )
+                        continue
+                    }
+                    if (response.isSuccessful) {
+                        val bytes = response.body?.bytes()
+                        // 空响应体在 OkHttp 里是 ByteArray(0) 而不是 null：同样按瞬时失败重试，
+                        // 否则会被 V 门直接拒收（V1_MAGIC）而拿不到下一次重试机会。
+                        if (bytes == null || bytes.isEmpty()) {
+                            lastError = "empty response body (HTTP ${response.code})"
+                            logger.warn(
+                                "Image download from {} had empty body (attempt {}/{})",
+                                url, attempt + 1, IMAGE_DOWNLOAD_ATTEMPTS,
+                            )
+                            return@use
+                        }
+                        return bytes
+                    }
+                    if (response.code == 429 || response.code >= 500) {
+                        lastError = "HTTP ${response.code}"
+                        logger.warn(
+                            "Transient image download HTTP {} from {} (attempt {}/{})",
+                            response.code, url, attempt + 1, IMAGE_DOWNLOAD_ATTEMPTS,
+                        )
+                        return@use
+                    }
+                    // 其余 4xx（403/404 等）是永久错误：同一 URL 原地重试没有意义。
+                    logger.warn("Permanent image download HTTP {} from {}; not retrying", response.code, url)
                     return null
                 }
             } catch (e: Exception) {
-                logger.warn("Failed to download image from $url", e)
-                return null
+                if (availability.onDownloadBan(e.message) || isBanActive()) {
+                    task.banDetected.set(true)
+                    logger.warn("EH banned while downloading image for gid={}", gid)
+                    return null
+                }
+                if (isStopped(task)) return null
+                // 超时 / Socket closed / unexpected EOF / SSL / "curl exited NN"
+                // 等瞬时异常都走完剩余尝试；有界 3 次，绝不向上抛。
+                lastError = "${e.javaClass.simpleName}: ${e.message ?: "no message"}"
+                logger.warn(
+                    "Failed to download image from {} (attempt {}/{}): {}",
+                    url, attempt + 1, IMAGE_DOWNLOAD_ATTEMPTS, lastError, e,
+                )
             }
         }
+        logger.warn(
+            "Failed to download image from {} after {} attempts for gid={} (last: {})",
+            url, IMAGE_DOWNLOAD_ATTEMPTS, gid, lastError ?: "unknown error",
+        )
         return null
     }
 
@@ -2063,6 +2484,63 @@ class DownloadService(
          * 避免把刚取消的行再次提议删除。
          */
         const val ERROR_CANCELLED = "Cancelled"
+
+        /** 下载期 EH 封禁暂停写入的 error 标记（含 "banned"，恢复/续跑据此筛选）。 */
+        const val ERROR_BANNED = "EH temporarily banned; auto-resume after ban"
+
+        /**
+         * 「下载不完整」终态 error 的固定前缀。自动重试的延迟回调只认这个前缀
+         * （state=4 也可能是用户取消 ERROR_CANCELLED，不能被重试复活）。
+         * 无失败页记录时 error 仍是完整旧文案
+         * `Download incomplete: X of Y pages completed`。
+         */
+        internal const val ERROR_INCOMPLETE_PREFIX = "Download incomplete: "
+
+        /** incomplete error 摘要的总长度上限（error 列 1024，留足余量给日志/UI）。 */
+        private const val INCOMPLETE_ERROR_MAX_LENGTH = 200
+
+        /**
+         * 生成 incomplete 终态的 error：始终保持 [ERROR_INCOMPLETE_PREFIX] 旧前缀；
+         * 仅当有页级失败记录时追加 `; failed pages: 1(V2_TAIL), 3(write failed)`。
+         * 失败页按页号排序，整串超过 [INCOMPLETE_ERROR_MAX_LENGTH] 时截断并以
+         * "..." 结尾（避免异常消息过长撑爆 error 列/UI）。
+         */
+        internal fun incompleteErrorMessage(
+            completed: Int,
+            totalPages: Int,
+            failedPages: Map<Int, String>,
+        ): String {
+            val base = "$ERROR_INCOMPLETE_PREFIX$completed of $totalPages pages completed"
+            if (failedPages.isEmpty()) return base
+            val details = failedPages.entries
+                .sortedBy { it.key }
+                .joinToString(", ") { (page, reason) ->
+                    "$page(${reason.replace(Regex("\\s+"), " ").trim()})"
+                }
+            val suffix = "; failed pages: $details"
+            if (base.length + suffix.length <= INCOMPLETE_ERROR_MAX_LENGTH) return base + suffix
+            val budget = INCOMPLETE_ERROR_MAX_LENGTH - base.length - 3
+            if (budget <= "; failed pages: ".length + 3) return base
+            return base + suffix.take(budget).trimEnd() + "..."
+        }
+
+        /** V 门拒收时同页内最多尝试次数（首次 + 换 URL 重取一次）。 */
+        private const val V_GATE_PAGE_ATTEMPTS = 2
+
+        /** 获取页图片 URL 的尝试次数。 */
+        private const val IMAGE_URL_FETCH_ATTEMPTS = 3
+
+        /** 下载单页图片字节的尝试次数（瞬时错误/429/5xx/509）。 */
+        private const val IMAGE_DOWNLOAD_ATTEMPTS = 3
+
+        /** 图片下载两次尝试之间的最小退避（毫秒）；与 download_delay 取较大者。 */
+        private const val IMAGE_RETRY_BACKOFF_MS = 1_000L
+
+        /** 队列优先级：续跑/缺口行（done>0、Download incomplete、banned）优先。 */
+        internal const val PRIORITY_RESUME = 0
+
+        /** 队列优先级：新入队行排在续跑行之后。 */
+        internal const val PRIORITY_NEW = 1
 
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000

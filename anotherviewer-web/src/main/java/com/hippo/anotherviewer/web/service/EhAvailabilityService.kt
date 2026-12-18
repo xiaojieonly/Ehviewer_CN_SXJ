@@ -82,6 +82,9 @@ class EhAvailabilityService(
 
     enum class State { UNKNOWN, UP, DOWN }
 
+    /** 复合状态迁移（封禁/解封/到期清理）的互斥锁；单字段读仍走 @Volatile。 */
+    private val stateLock = Any()
+
     /** Only while DOWN — the whole circuit-breaker contract. */
     @Volatile
     private var state: State = State.UNKNOWN
@@ -107,15 +110,33 @@ class EhAvailabilityService(
         // 封禁到期时把 recordBan 置的 DOWN 一并放行；否则恢复调度会每 15s 重排自己。
         // 真探活失败造成的 DOWN（lastReason 不是封禁文本）不受影响。
         if (bannedUntil in 1L..now) {
-            bannedUntil = 0L
-            if (state == State.DOWN && isBanMessage(lastReason)) {
-                state = State.UP
-                downAt = null
-                lastReason = null
-                logger.info("EH ban expired: availability restored to UP")
-            }
+            expireBanIfDue(now)
         }
         return bannedUntil > now || state == State.DOWN
+    }
+
+    /**
+     * 到期清理（调用方已观测 bannedUntil ∈ [1, now]）：锁内二次检查后再清。
+     * 若不重检，另一线程刚 recordBan 写入的新 bannedUntil 会被旧观测的 0 覆盖、
+     * 新封禁连同 state/lastReason 一起被误放行（丢封禁）。
+     */
+    private fun expireBanIfDue(now: Long) {
+        val restored = synchronized(stateLock) {
+            if (bannedUntil in 1L..now) {
+                bannedUntil = 0L
+                if (state == State.DOWN && isBanMessage(lastReason)) {
+                    state = State.UP
+                    downAt = null
+                    lastReason = null
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if (restored) logger.info("EH ban expired: availability restored to UP")
     }
 
     /** 封禁到期时刻（0 = 当前没有封禁记录）。 */
@@ -123,36 +144,48 @@ class EhAvailabilityService(
 
     /** Marks the site DOWN. Called by probe failures and future external observers. */
     fun recordFailure(reason: String) {
-        state = State.DOWN
-        downAt = System.currentTimeMillis()
-        lastReason = reason
+        synchronized(stateLock) {
+            state = State.DOWN
+            downAt = System.currentTimeMillis()
+            lastReason = reason
+        }
         logger.warn("EH availability changed to DOWN: {}", reason)
     }
 
     /** Marks the site UP; clears downAt/lastReason/封禁记录 (still recorded at the last probe time). */
     fun recordSuccess() {
-        state = State.UP
-        downAt = null
-        lastReason = null
-        bannedUntil = 0L
+        synchronized(stateLock) {
+            state = State.UP
+            downAt = null
+            lastReason = null
+            bannedUntil = 0L
+        }
         logger.info("EH availability changed to UP")
     }
 
     /**
-     * 记录一次 EH IP 封禁：从封禁页文本解析剩余时长（解析不到按 12h 兜底），
-     * 到期前 [isBlocked] 恒为 true，到期后自动恢复可用（下载/追补按此续跑）。
+     * 记录一次 EH IP 封禁：从封禁页文本解析剩余时长（解析不到按 [fallbackMs] 兜底，
+     * 默认 12h），到期前 [isBlocked] 恒为 true，到期后自动恢复可用（下载/追补按此续跑）。
+     * 新算出的到期时刻只延长、不缩短已有 bannedUntil（并发 recordBan 在 [stateLock]
+     * 内取最大值，不会丢更长的封禁）。
      */
-    fun recordBan(message: String?) {
-        val until = System.currentTimeMillis() + parseBanRemainingMs(message)
-        if (until > bannedUntil) {
-            bannedUntil = until
+    fun recordBan(message: String?, fallbackMs: Long = DEFAULT_BAN_MS) {
+        val now = System.currentTimeMillis()
+        val remaining = parseBanRemainingMs(message, fallbackMs)
+        val until = if (remaining > Long.MAX_VALUE - now) Long.MAX_VALUE else now + remaining
+        val reason = message?.take(512)?.ifBlank { null } ?: "EH temporarily banned"
+        val effectiveUntil = synchronized(stateLock) {
+            if (until > bannedUntil) {
+                bannedUntil = until
+            }
+            state = State.DOWN
+            downAt = now
+            lastReason = reason
+            bannedUntil
         }
-        state = State.DOWN
-        downAt = System.currentTimeMillis()
-        lastReason = message?.take(512)?.ifBlank { null } ?: "EH temporarily banned"
         logger.warn(
             "EH temporarily banned: {}; auto-resume after {}",
-            lastReason, java.time.Instant.ofEpochMilli(bannedUntil),
+            reason, java.time.Instant.ofEpochMilli(effectiveUntil),
         )
     }
 
@@ -162,6 +195,21 @@ class EhAvailabilityService(
             return false
         }
         recordBan(message)
+        return true
+    }
+
+    /**
+     * 下载期（页面/图片 URL 获取）捕获到上游异常文本时的封禁入口：先经 [isBanMessage]
+     * 判断，非封禁文本返回 false 且不改任何状态；是封禁文本则记录封禁并返回 true。
+     * 文本带 "ban expires in" 时按解析出的到期时间（可能远长于 10 分钟）；解析不到时
+     * 按下载期短兜底 [DOWNLOAD_BAN_FALLBACK_MS]（10 分钟），而不是 [DEFAULT_BAN_MS] 的
+     * 12 小时，避免把全站停到第二天。与 [recordBan] 一样，只延长不缩短已有 bannedUntil。
+     */
+    fun onDownloadBan(message: String?): Boolean {
+        if (!isBanMessage(message)) {
+            return false
+        }
+        recordBan(message, DOWNLOAD_BAN_FALLBACK_MS)
         return true
     }
 
@@ -199,13 +247,18 @@ class EhAvailabilityService(
         }
     }
 
-    fun status(): AvailabilityStatus = AvailabilityStatus(
-        state = if (isBlocked()) State.DOWN.name else state.name,
-        downAt = downAt,
-        lastReason = lastReason,
-        lastProbeAt = lastProbeAt.takeIf { it > 0 },
-        bannedUntil = bannedUntil.takeIf { it > System.currentTimeMillis() },
-    )
+    fun status(): AvailabilityStatus = synchronized(stateLock) {
+        // isBlocked() 可能触发到期清理（同锁重入）；状态快照在锁内读取，避免
+        // state=DOWN 却已无 bannedUntil 之类的半新半旧组合。
+        val blocked = isBlocked()
+        AvailabilityStatus(
+            state = if (blocked) State.DOWN.name else state.name,
+            downAt = downAt,
+            lastReason = lastReason,
+            lastProbeAt = lastProbeAt.takeIf { it > 0 },
+            bannedUntil = bannedUntil.takeIf { it > System.currentTimeMillis() },
+        )
+    }
 
     /**
      * The real probe: HEAD [probeUrl] (default https://e-hentai.org) through the
@@ -220,11 +273,40 @@ class EhAvailabilityService(
      * deployed box 2026-08-30). This client reuses only the proxy config.
      */
     companion object {
-        /** EH 封禁页特征文本（封禁页本身是 HTTP 200 普通 HTML）。 */
-        private val BAN_MARKERS = listOf("temporarily banned", "excessive pageloads", "ban expires in")
+        /**
+         * EH 封禁页特征文本（封禁页本身是 HTTP 200 普通 HTML）。
+         * 与 core 侧 SiteEngine.throwIfBanned 的识别口径保持超集：SiteEngine 认
+         * `temporarily banned` / `excessive pageloads` / `excessive request rate` /
+         * `ban expires in`，web 侧 probeHttp 对原始响应正文、以及 onUpstreamError /
+         * onDownloadBan 对异常文本都按此表判定，缺一项会把「excessive request rate」
+         * 误当健康响应。
+         */
+        private val BAN_MARKERS = listOf(
+            "temporarily banned",
+            "excessive pageloads",
+            "excessive request rate",
+            "ban expires in",
+        )
 
         /** 解析不到封禁时长时的兜底（宁可多等，不要提前重试再撞 ban）。 */
         private const val DEFAULT_BAN_MS = 12 * 60 * 60 * 1000L
+
+        /**
+         * 下载期封禁（页面/图片 URL 获取）解析不到 "ban expires in" 时的短兜底：10 分钟。
+         * 下载路径捕获的 SiteException 文本可能只有 "temporarily banned" 之类的标记而无
+         * TTL；实测这类封禁约 5 分钟即解，10 分钟在其上留出约 2 倍余量，到点自动恢复，
+         * 避免沿用 [DEFAULT_BAN_MS] 的 12 小时把全站停掉。能解析出 TTL 时仍以解析值为准。
+         */
+        const val DOWNLOAD_BAN_FALLBACK_MS = 10 * 60 * 1000L
+
+        private const val BAN_EXPIRES_IN = "ban expires in"
+
+        /**
+         * 解析只在 "ban expires in" 之后最近 [BAN_TAIL_MAX_CHARS] 字符内找时长片段：
+         * SiteEngine 拼进异常消息的片段上限 80 字符；raw 封禁页正文解析时限长可避免
+         * 把页面远处无关数字（如帖子时间）误当封禁时长累加。
+         */
+        private const val BAN_TAIL_MAX_CHARS = 120
 
         private val BAN_PART = Regex("(\\d+)\\s+(day|hour|minute|second)s?", RegexOption.IGNORE_CASE)
 
@@ -234,24 +316,36 @@ class EhAvailabilityService(
             return BAN_MARKERS.any { lower.contains(it) }
         }
 
-        /** 从封禁页文本解析剩余时长，如 "The ban expires in 8 hours and 58 minutes". */
-        fun parseBanRemainingMs(message: String?): Long {
-            if (message.isNullOrBlank()) return DEFAULT_BAN_MS
+        /**
+         * 从封禁页文本解析剩余时长，如 "The ban expires in 8 hours and 58 minutes"；
+         * 文本为空、没有 "ban expires in" 或解析不出正时长时返回 [fallbackMs]（默认 12h）。
+         *
+         * 统一在小写化后的文本里定位并截取（不混用原文索引：某些字符 lowercase 后
+         * 长度会变，例如 "İ" → 2 个 code point，会用错偏移量）；数值与单位乘法
+         * 走 Long 溢出保护，溢出片段忽略。
+         */
+        fun parseBanRemainingMs(message: String?, fallbackMs: Long = DEFAULT_BAN_MS): Long {
+            if (message.isNullOrBlank()) return fallbackMs
             val lower = message.lowercase()
-            val idx = lower.indexOf("ban expires in")
-            if (idx < 0) return DEFAULT_BAN_MS
-            val tail = message.substring(idx + "ban expires in".length)
+            val idx = lower.indexOf(BAN_EXPIRES_IN)
+            if (idx < 0) return fallbackMs
+            val tail = lower.substring(idx + BAN_EXPIRES_IN.length).take(BAN_TAIL_MAX_CHARS)
             var ms = 0L
             for (m in BAN_PART.findAll(tail)) {
                 val n = m.groupValues[1].toLongOrNull() ?: continue
-                ms += when (m.groupValues[2].lowercase()) {
-                    "day" -> n * 86_400_000L
-                    "hour" -> n * 3_600_000L
-                    "minute" -> n * 60_000L
-                    else -> n * 1_000L
+                if (n <= 0) continue
+                val unitMs = when (m.groupValues[2].lowercase()) {
+                    "day" -> 86_400_000L
+                    "hour" -> 3_600_000L
+                    "minute" -> 60_000L
+                    else -> 1_000L
                 }
+                if (n > Long.MAX_VALUE / unitMs) continue
+                val part = n * unitMs
+                if (ms > Long.MAX_VALUE - part) continue
+                ms += part
             }
-            return if (ms > 0) ms else DEFAULT_BAN_MS
+            return if (ms > 0) ms else fallbackMs
         }
     }
 
