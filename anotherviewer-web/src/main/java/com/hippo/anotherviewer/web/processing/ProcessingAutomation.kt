@@ -12,8 +12,10 @@ import org.slf4j.LoggerFactory
 import org.springframework.context.event.EventListener
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 处理自动化编排（W2 C4，手册 §2/§5/§11 D7/D9）：
@@ -46,6 +48,14 @@ class ProcessingAutomation(
     private val downloadDirIndex: DownloadDirIndex? = null,
 ) {
     private val logger = LoggerFactory.getLogger(ProcessingAutomation::class.java)
+
+    /**
+     * 已因「输入缺失」跳过提交的 gid → 最近一次判定时间。仅在状态变化
+     * （开始跳过/恢复可提交）时打日志，避免每轮扫描重复刷屏；上限
+     * [MAX_MISSING_INPUT_LOG_ENTRIES] 防长期运行无限增长（超限时整体清空重来，
+     * 最坏多打一轮日志，无正确性影响）。
+     */
+    private val missingInputSkippedAt = ConcurrentHashMap<Long, Long>()
 
     /** 启动对账（手册 §5.4）：对账失败只 WARN，不得阻断应用启动。 */
     @PostConstruct
@@ -148,7 +158,22 @@ class ProcessingAutomation(
                 val hasGap = (0 until total).any { page ->
                     page !in done && !Files.exists(enhancedPageFile(gid, page, options.outputFormat))
                 }
-                if (!hasGap) continue
+                if (!hasGap) {
+                    // 全部页已处理：清掉「输入缺失」去重标记（不打 re-enabled 日志，
+                    // 避免无提交的噪声）；以后若再次出现缺口且输入仍缺失，还能再报一次。
+                    missingInputSkippedAt.remove(gid)
+                    continue
+                }
+                // 问题 C：下载行 state=3 并不保证输入页文件还在磁盘上（被清理/从未
+                // 推送成功）。输入不可用却提交，只会生成一个必然立刻失败的 proc 任务
+                // 并持续制造写穿噪声——提交前先确认确有可处理输入。
+                if (!hasProcessableInput(gid, total)) {
+                    noteMissingInputSkipped(gid, total)
+                    continue
+                }
+                if (missingInputSkippedAt.remove(gid) != null) {
+                    logger.info("Processing periodic scan: gallery {} has processable input again; re-enabled", gid)
+                }
                 val taskId = service.submitGallery(
                     galleryId = gid,
                     pages = 0 until total,
@@ -211,6 +236,88 @@ class ProcessingAutomation(
         }
     }
 
+    /**
+     * 输入是否存在守卫（问题 C）。判定：
+     * - [downloadDirIndex] 为 null（未接入索引的旧装配/单测）→ 无从得知磁盘输入，
+     *   按旧行为放行（不误伤）；
+     * - 索引里已有页（`pageCount > 0`）→ 处理输入正是这些推送文件，必有输入；
+     * - 索引未命中页数（0）→ 只有「下载根目录下存在该 gid 目录且其中有
+     *   ≥4 位数字前缀、常见扩展名的页文件」才算有输入。这里覆盖索引尚未刷新
+     *   （例如下载刚完成、索引 TTL 未到）但文件已落盘的正常场景，避免误跳过。
+     * - 另外 [ImageProcessingService.resolveInputImage] 还支持回落到
+     *   `{cachePath}/{gid}/{page}.{ext}`（0-based、无前导零）的缓存原图；这类
+     *   输入也算数，避免「索引为空 + 只有缓存原图」时误跳过。
+     */
+    private fun hasProcessableInput(gid: Long, total: Int): Boolean {
+        val index = downloadDirIndex ?: return true
+        if (index.pageCount(gid) > 0) return true
+        val dir = index.dirFor(gid)
+        if (dir != null && countPushedPageFiles(dir, total) > 0) return true
+        return hasCachedOriginalInput(gid, total)
+    }
+
+    /**
+     * 统计本地下载目录里可被 [ImageProcessingService.resolveInputImage] 识别的
+     * 页文件数（只数不解析内容）：文件名 `^(\\d{4,})\\.(jpg|jpeg|png|gif|webp)$`
+     * （大小写不敏感，与 DownloadDirIndex 的 `^(\\d{4,})\\.(.+)$` + EXT_ORDER 同口径），
+     * 文件名页号是 1-based 且落在本次提交区间 `1..total` 内，且必须是普通文件
+     * （同名子目录不算）；目录不存在/不可读返回 0。
+     */
+    private fun countPushedPageFiles(dir: File, total: Int): Int {
+        if (total <= 0) return 0
+        val names = try {
+            dir.list()
+        } catch (e: SecurityException) {
+            return 0
+        } ?: return 0
+        var count = 0
+        for (name in names) {
+            val pageNo = PUSHED_PAGE_FILE.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            if (pageNo in 1..total && File(dir, name).isFile) count++
+        }
+        return count
+    }
+
+    /**
+     * 缓存原图回落：`{cachePath}/{gid}/{page}.{jpg|jpeg|png|webp|gif}`（与
+     * ImageProcessingService.resolveInputImage 的候选名逐字一致：0-based、无前导零、
+     * 小写扩展名，page ∈ `0 until total`）。
+     *
+     * 目录只 list 一次再按文件名匹配（原逐页 ×5 次 Files.exists 对大画廊会放大成
+     * 上万次 stat；periodic 扫描每条 finished 行都会过这里）。非普通文件（如名为
+     * `0.jpg` 的子目录）不算输入。
+     */
+    private fun hasCachedOriginalInput(gid: Long, total: Int): Boolean {
+        if (total <= 0) return false
+        val cacheDir = Path.of(config.download.cachePath, gid.toString())
+        if (!Files.isDirectory(cacheDir)) return false
+        val names = try {
+            cacheDir.toFile().list()
+        } catch (e: SecurityException) {
+            return false
+        } ?: return false
+        for (name in names) {
+            val match = CACHE_ORIGINAL_FILE.matchEntire(name) ?: continue
+            val page = match.groupValues[1].toIntOrNull() ?: continue
+            if (page in 0 until total && Files.isRegularFile(cacheDir.resolve(name))) return true
+        }
+        return false
+    }
+
+    /** 输入缺失：跳过提交；仅首次（或上限清空后的首轮）打 INFO，后续轮静默。 */
+    private fun noteMissingInputSkipped(gid: Long, total: Int) {
+        if (missingInputSkippedAt.size >= MAX_MISSING_INPUT_LOG_ENTRIES) {
+            missingInputSkippedAt.clear()
+        }
+        if (missingInputSkippedAt.putIfAbsent(gid, System.currentTimeMillis()) == null) {
+            logger.info(
+                "Processing periodic scan: gallery {} skipped — no input image files on disk " +
+                    "(estimated {} page(s); disk download dir empty/missing and no indexed pages)",
+                gid, total,
+            )
+        }
+    }
+
     /** D18 产物路径：`{cachePath}/enhanced/{gid}/{page}.{format}`。 */
     private fun enhancedPageFile(gid: Long, page: Int, format: String): Path =
         Path.of(config.download.cachePath, "enhanced", gid.toString(), "$page.$format")
@@ -237,5 +344,14 @@ class ProcessingAutomation(
 
         /** D9：periodic_interval_minutes 默认值（分钟）。 */
         const val DEFAULT_INTERVAL_MINUTES = 60L
+
+        /** 输入缺失跳过日志的 gid 去重表上限（超过即整体清空，防长期增长）。 */
+        const val MAX_MISSING_INPUT_LOG_ENTRIES = 1024
+
+        /** 可识别的推送页文件名（与 DownloadDirIndex 的页文件命名规则一致）；group 1 = 1-based 页号。 */
+        private val PUSHED_PAGE_FILE = Regex("^(\\d{4,})\\.(jpg|jpeg|png|gif|webp)$", RegexOption.IGNORE_CASE)
+
+        /** 缓存原图候选文件名（与 ImageProcessingService.resolveInputImage 的 `$page.$ext` 一致）。 */
+        private val CACHE_ORIGINAL_FILE = Regex("^(0|[1-9]\\d*)\\.(jpg|jpeg|png|webp|gif)$")
     }
 }

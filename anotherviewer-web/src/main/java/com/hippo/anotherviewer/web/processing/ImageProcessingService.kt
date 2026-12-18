@@ -5,12 +5,14 @@ import com.hippo.anotherviewer.web.processing.ep.EpException
 import com.hippo.anotherviewer.web.processing.providers.ProcessingProviderCatalog
 import com.hippo.anotherviewer.web.service.DownloadDirIndex
 import com.hippo.anotherviewer.web.service.GalleryLookupService
+import com.hippo.anotherviewer.web.service.SqliteLockRetry
 import kotlinx.coroutines.*
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Service
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -566,17 +568,59 @@ class ImageProcessingService(
      * D10 写穿：内存状态迁移同步 upsert 到 store（pagesDone/pagesFailed/donePages/
      * state/startedAt/finishedAt/errorCode/errorMessage 保持最新）。任何失败只
      * WARN，绝不阻断处理——DB 落后由历史端点诚实显示。
+     *
+     * SQLite 写冲突治理（每小时 :00:08 的 SQLITE_BUSY_SNAPSHOT 写穿噪声）：
+     * - **同 JVM 串行**：调度线程的 submitGallery 与协程 worker 的 updateStatus
+     *   会并发写 processing_task；单监视器锁把本人（所有 ImageProcessingService
+     *   实例）的 upsert 串成一条线，消除同进程内的先读后写快照冲突。
+     * - **有界重试 + 每次新事务**：锁仍可能撞上其它连接（下载进度、标签等）的
+     *   写入，CannotAcquireLockException / SQLITE_BUSY* 退避后重来，最多
+     *   [WRITE_THROUGH_MAX_ATTEMPTS] 次尝试。taskStore 是 Spring 代理 bean，
+     *   本方法本身无事务——每次重试的 upsert 都走一遍 @Transactional 代理，
+     *   即各自开启新事务（不能在失败事务里重试）。
+     * - 重试耗尽或非锁异常仍只 WARN 返回，不影响内存任务推进。
      */
     private fun writeThrough(taskId: String) {
         val taskStore = store ?: return
-        try {
-            val status = tasks[taskId] ?: return
-            val meta = recordMeta[taskId] ?: return
-            val record = buildRecord(status, meta)
-            recordMirror[taskId] = record
-            taskStore.upsert(record)
-        } catch (e: Exception) {
-            logger.warn("Processing task write-through failed (D10, non-blocking): taskId={}, cause={}", taskId, e.message)
+        var attempt = 1
+        while (true) {
+            try {
+                synchronized(WRITE_THROUGH_LOCK) {
+                    val status = tasks[taskId] ?: return
+                    val meta = recordMeta[taskId] ?: return
+                    val record = buildRecord(status, meta)
+                    recordMirror[taskId] = record
+                    taskStore.upsert(record)
+                }
+                return
+            } catch (e: Exception) {
+                // 外层事务里重试只会加入同一笔失败事务（且可能已被标 rollback-only），
+                // 无可重试性——直接按非阻断失败处理，交给外层事务语义。
+                val retryable = attempt < WRITE_THROUGH_MAX_ATTEMPTS &&
+                    SqliteLockRetry.isTransient(e) &&
+                    !TransactionSynchronizationManager.isActualTransactionActive()
+                if (!retryable) {
+                    logger.warn(
+                        "Processing task write-through failed (D10, non-blocking): taskId={}, cause={}",
+                        taskId, e.message,
+                    )
+                    return
+                }
+                logger.warn(
+                    "Processing task write-through hit transient SQLite lock; retrying (taskId={}, attempt {}/{}): {}",
+                    taskId, attempt, WRITE_THROUGH_MAX_ATTEMPTS, e.message,
+                )
+                try {
+                    SqliteLockRetry.backoff(attempt, WRITE_THROUGH_RETRY_BACKOFF_MS)
+                } catch (ie: InterruptedException) {
+                    logger.warn(
+                        "Processing task write-through retry interrupted (taskId={}): {}",
+                        taskId, ie.message,
+                    )
+                    return
+                }
+                attempt++
+            }
         }
     }
 
@@ -626,15 +670,28 @@ class ImageProcessingService(
         }
     }
 
-    private companion object {
+    companion object {
         /** D12：error_message 截断 2048 字符（store 层还会再截）。 */
-        const val ERROR_MESSAGE_MAX = 2048
+        private const val ERROR_MESSAGE_MAX = 2048
 
         /** D12：取消终结码（cancelRequests 命中）。 */
-        const val ERROR_CODE_CANCELLED = "EP_CANCELLED"
+        private const val ERROR_CODE_CANCELLED = "EP_CANCELLED"
 
         /** D12：非 EntryPoint 异常的兜底机读码。 */
-        const val ERROR_CODE_PROCESS = "EP_PROCESS_ERROR"
+        private const val ERROR_CODE_PROCESS = "EP_PROCESS_ERROR"
+
+        /**
+         * 写穿串行化锁（同 JVM 所有 ImageProcessingService 实例共用）：processing_task
+         * 的读后写 upsert 一次只允许一个在这里执行，避免同进程两个线程互相制造
+         * SQLITE_BUSY_SNAPSHOT。
+         */
+        private val WRITE_THROUGH_LOCK = Any()
+
+        /** 写穿遇瞬时锁冲突的最多尝试次数（首次 + 2 次重试）。 */
+        internal const val WRITE_THROUGH_MAX_ATTEMPTS = 3
+
+        /** 写穿重试退避基数（毫秒）：第 n 次重试前等待 n × 该值（30/60ms）。 */
+        internal const val WRITE_THROUGH_RETRY_BACKOFF_MS = 30L
     }
 }
 

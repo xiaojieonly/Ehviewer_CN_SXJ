@@ -15,17 +15,22 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
 import org.springframework.context.ApplicationEventPublisher
+import org.springframework.dao.CannotAcquireLockException
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class ImageProcessingServiceTest {
 
     private lateinit var service: ImageProcessingService
     private lateinit var noopProcessor: NoopProcessor
     private lateinit var fakeStore: FakeProcessingTaskStore
-    private val publishedEvents = mutableListOf<Any>()
+    private val publishedEvents = CopyOnWriteArrayList<Any>()
 
     private val testPublisher = ApplicationEventPublisher { event -> publishedEvents.add(event) }
 
@@ -86,6 +91,20 @@ class ImageProcessingServiceTest {
             Thread.sleep(25)
         }
         return target.getTaskStatus(taskId)
+    }
+
+    /**
+     * 等 fake store 落到期望状态：内存 tasks 的状态迁移先于写穿，awaitDone 返回时
+     * 终态 upsert 可能还在另一个线程上执行，直接断言 findByTaskId 会有竞态。
+     */
+    private fun awaitRecordState(taskId: String, state: TaskState, timeoutMs: Long = 3000): TaskState? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val record = fakeStore.findByTaskId(taskId)
+            if (record != null && record.state == state) return record.state
+            Thread.sleep(25)
+        }
+        return fakeStore.findByTaskId(taskId)?.state
     }
 
     // ------------------------------------------------------------------
@@ -239,6 +258,113 @@ class ImageProcessingServiceTest {
         // 至少一次 PENDING 快照和一次终态快照
         assertEquals(TaskState.PENDING, fakeStore.upserts.first().state)
         assertEquals(TaskState.DONE, fakeStore.upserts.last().state)
+    }
+
+    @Test
+    fun `write-through retries a transient SQLite lock and persists the record`() {
+        seedCachePage(44123, 0)
+        fakeStore.transientFailuresRemaining = 1
+
+        val taskId = service.submitGallery(44123, 0..0)
+
+        // 首次 PENDING 写穿被瞬时锁冲突拒绝，退避后第二次尝试落库成功。
+        assertEquals(1, fakeStore.transientFailuresThrown.get())
+        assertEquals(0, fakeStore.transientFailuresRemaining)
+        assertEquals(TaskState.DONE, awaitDone(taskId)!!.state)
+        val record = fakeStore.findByTaskId(taskId)!!
+        assertEquals(TaskState.DONE, record.state)
+        assertEquals(taskId, fakeStore.upserts.first().taskId)
+        assertEquals(TaskState.PENDING, fakeStore.upserts.first().state)
+        assertEquals(1, fakeStore.upserts.first().pagesTotal)
+        assertTrue(
+            fakeStore.upsertAttempts.count { it.taskId == taskId && it.state == TaskState.PENDING } >= 2,
+        )
+    }
+
+    @Test
+    fun `write-through stops after max attempts and stays non-blocking`() {
+        seedCachePage(44124, 0)
+        fakeStore.transientFailuresRemaining = ImageProcessingService.WRITE_THROUGH_MAX_ATTEMPTS
+
+        val taskId = service.submitGallery(44124, 0..0)
+
+        // submit 同步的 PENDING 写穿耗尽首次 + 2 次重试（3 次尝试），不抛出、不阻断开任务。
+        assertEquals(ImageProcessingService.WRITE_THROUGH_MAX_ATTEMPTS, fakeStore.transientFailuresThrown.get())
+        assertEquals(0, fakeStore.transientFailuresRemaining)
+        assertEquals(
+            ImageProcessingService.WRITE_THROUGH_MAX_ATTEMPTS,
+            fakeStore.upsertAttempts.count { it.taskId == taskId && it.state == TaskState.PENDING },
+        )
+        // 后续 worker 的写穿恢复成功：内存任务照常推进到 DONE，并落终态记录。
+        assertEquals(TaskState.DONE, awaitDone(taskId)!!.state)
+        assertEquals(TaskState.DONE, awaitRecordState(taskId, TaskState.DONE))
+    }
+
+    @Test
+    fun `write-through does not retry a non-transient failure and stays non-blocking`() {
+        seedCachePage(44125, 0)
+        fakeStore.nonTransientFailuresRemaining = 1
+
+        val taskId = service.submitGallery(44125, 0..0)
+
+        assertEquals(1, fakeStore.nonTransientFailuresThrown.get())
+        assertEquals(0, fakeStore.transientFailuresThrown.get())
+        assertEquals(1, fakeStore.upsertAttempts.count { it.taskId == taskId && it.state == TaskState.PENDING })
+        assertEquals(TaskState.DONE, awaitDone(taskId)!!.state)
+        assertEquals(TaskState.DONE, awaitRecordState(taskId, TaskState.DONE))
+    }
+
+    @Test
+    fun `write-through does not retry while an outer transaction is active`() {
+        seedCachePage(44126, 0)
+        fakeStore.transientFailuresRemaining = 1
+        TransactionSynchronizationManager.setActualTransactionActive(true)
+        val taskId = try {
+            service.submitGallery(44126, 0..0)
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false)
+        }
+
+        // 外层事务里的失败只记录、不重试（重试仍在同一笔失败事务/rollback-only 里，无意义）。
+        assertEquals(1, fakeStore.transientFailuresThrown.get())
+        assertEquals(1, fakeStore.upsertAttempts.count { it.taskId == taskId && it.state == TaskState.PENDING })
+        // worker 线程不在该 ThreadLocal 事务上下文里，写穿照常成功并推进到 DONE。
+        assertEquals(TaskState.DONE, awaitDone(taskId)!!.state)
+        assertEquals(TaskState.DONE, awaitRecordState(taskId, TaskState.DONE))
+    }
+
+    @Test
+    fun `concurrent write-through calls are serialized by the shared lock`() {
+        seedCachePage(44127, 0)
+        seedCachePage(44128, 0)
+        // upsert 模拟 20ms IO：若没有同 JVM 串行锁，两个提交线程的写穿会重叠。
+        fakeStore.upsertDelayMs = 20L
+        val ready = CountDownLatch(2)
+        val start = CountDownLatch(1)
+        val errors = CopyOnWriteArrayList<Throwable>()
+        val submittedTaskIds = CopyOnWriteArrayList<String>()
+        val threads = listOf(44127L, 44128L).map { gid ->
+            Thread {
+                ready.countDown()
+                try {
+                    start.await()
+                    submittedTaskIds.add(service.submitGallery(gid, 0..0))
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }.also { it.start() }
+        }
+        assertTrue(ready.await(5, TimeUnit.SECONDS), "submit threads did not start")
+        start.countDown()
+        threads.forEach { it.join(10_000) }
+
+        assertTrue(errors.isEmpty(), "unexpected submit failures: $errors")
+        submittedTaskIds.forEach { assertNotNull(awaitDone(it, timeoutMs = 10_000)) }
+        assertEquals(
+            1,
+            fakeStore.maxUpsertsInFlight.get(),
+            "processing_task write-through upserts must never overlap inside one JVM",
+        )
     }
 
     @Test
@@ -561,15 +687,54 @@ class ImageProcessingServiceTest {
     // 测试桩
     // ------------------------------------------------------------------
 
-    /** 收集写穿 upsert 的 fake store（可变 list 供断言）。 */
+    /** 收集写穿 upsert 的 fake store（并发安全，供多线程用例断言）。 */
     private class FakeProcessingTaskStore : ProcessingTaskStore {
-        val upserts = mutableListOf<ProcessingTaskRecord>()
-        val byId = LinkedHashMap<String, ProcessingTaskRecord>()
+        val upserts = CopyOnWriteArrayList<ProcessingTaskRecord>()
+        val byId = ConcurrentHashMap<String, ProcessingTaskRecord>()
+        @Volatile
         var completedPages: Set<Int> = emptySet()
 
+        /** 测试注入：接下来若干次 upsert 抛瞬时 SQLite 写锁冲突（不落库、可重试）。 */
+        @Volatile
+        var transientFailuresRemaining = 0
+        val transientFailuresThrown = AtomicInteger()
+
+        /** 测试注入：接下来若干次 upsert 抛业务异常（不落库、不可重试）。 */
+        @Volatile
+        var nonTransientFailuresRemaining = 0
+        val nonTransientFailuresThrown = AtomicInteger()
+
+        /** 测试注入：每次 upsert 的模拟耗时（并发串行化断言用）。 */
+        @Volatile
+        var upsertDelayMs = 0L
+        val upsertsInFlight = AtomicInteger()
+        val maxUpsertsInFlight = AtomicInteger()
+
+        /** 所有 upsert 尝试（含被锁冲突/业务异常拒绝的），与落库成功的 [upserts] 区分。 */
+        val upsertAttempts = CopyOnWriteArrayList<ProcessingTaskRecord>()
+
         override fun upsert(record: ProcessingTaskRecord) {
-            upserts.add(record)
-            byId[record.taskId] = record
+            val inFlight = upsertsInFlight.incrementAndGet()
+            maxUpsertsInFlight.accumulateAndGet(inFlight) { current, candidate -> maxOf(current, candidate) }
+            try {
+                val delay = upsertDelayMs
+                if (delay > 0) Thread.sleep(delay)
+                upsertAttempts.add(record)
+                if (transientFailuresRemaining > 0) {
+                    transientFailuresRemaining--
+                    transientFailuresThrown.incrementAndGet()
+                    throw CannotAcquireLockException("SQLITE_BUSY_SNAPSHOT")
+                }
+                if (nonTransientFailuresRemaining > 0) {
+                    nonTransientFailuresRemaining--
+                    nonTransientFailuresThrown.incrementAndGet()
+                    throw IllegalStateException("boom")
+                }
+                upserts.add(record)
+                byId[record.taskId] = record
+            } finally {
+                upsertsInFlight.decrementAndGet()
+            }
         }
 
         override fun findByTaskId(taskId: String): ProcessingTaskRecord? = byId[taskId]

@@ -24,6 +24,7 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -316,6 +317,236 @@ class ProcessingAutomationTest {
         verify(service).submitGallery(eq(9L), captureK<IntRange>(pages), any(), any(), anyBoolean())
         assertEquals(0, pages.value.first)
         assertEquals(3, pages.value.last)
+    }
+
+    @Test
+    fun `scheduler skips gallery when index has no pages and download dir is missing`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52001L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52001, pages = 2)))
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52001L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52001L))
+            .thenReturn(File(tempDir.toFile(), "downloads/52001")) // 目录不存在
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        // 输入缺失：整轮不得提交，也不能落到 service 侧去抛 "No pages to process"
+        verify(service, never()).submitGallery(anyLong(), any(), any(), any(), anyBoolean())
+    }
+
+    @Test
+    fun `scheduler skips gallery when download dir has no page-shaped files`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52002L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52002, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52002"))
+        Files.writeString(downloads.resolve("cover.jpg"), "cover")
+        Files.writeString(downloads.resolve("12.jpg"), "too-few-digits")
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52002L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52002L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        verify(service, never()).submitGallery(anyLong(), any(), any(), any(), anyBoolean())
+    }
+
+    @Test
+    fun `scheduler submits gallery when download dir contains pushed page files`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        `when`(service.submitGallery(anyLong(), any(), any(), any(), anyBoolean())).thenReturn("proc-scan5203")
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52003L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52003, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52003"))
+        Files.writeString(downloads.resolve("0001.jpg"), "page1")
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52003L)).thenReturn(0) // 索引未刷新，靠目录扫描认出输入
+        `when`(dirIndex.dirFor(52003L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        val pages = ArgumentCaptor.forClass(IntRange::class.java)
+        verify(service).submitGallery(
+            eq(52003L),
+            captureK<IntRange>(pages),
+            eq(ProcessingOptions(ProcessingType.UPSCALE_2X, outputFormat = "png", quality = 90)),
+            eq(ProcessingTrigger.SCHEDULED),
+            eq(false),
+        )
+        assertEquals(0, pages.value.first)
+        assertEquals(1, pages.value.last)
+    }
+
+    @Test
+    fun `scheduler submits gallery when only a cached original image exists`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        `when`(service.submitGallery(anyLong(), any(), any(), any(), anyBoolean())).thenReturn("proc-scan5204")
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52004L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52004, pages = 2)))
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52004L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52004L)).thenReturn(null) // 没有下载目录，只有缓存原图
+        val cacheDir = Files.createDirectories(tempDir.resolve("52004"))
+        Files.writeString(cacheDir.resolve("0.jpg"), "cached-original")
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        val pages = ArgumentCaptor.forClass(IntRange::class.java)
+        verify(service).submitGallery(
+            eq(52004L),
+            captureK<IntRange>(pages),
+            any(),
+            eq(ProcessingTrigger.SCHEDULED),
+            eq(false),
+        )
+        assertEquals(0, pages.value.first)
+        assertEquals(1, pages.value.last)
+    }
+
+    @Test
+    fun `scheduler skips missing-input gallery without consuming the submit quota`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        `when`(service.submitGallery(anyLong(), any(), any(), any(), anyBoolean())).thenReturn("proc-scan5210")
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52010L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        `when`(store.findCompletedPages(eq(52011L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52010, pages = 2), finishedRow(gid = 52011, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52011"))
+        Files.writeString(downloads.resolve("0001.jpg"), "page1")
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52010L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52010L)).thenReturn(File(tempDir.toFile(), "downloads/52010")) // 不存在
+        `when`(dirIndex.pageCount(52011L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52011L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        // 缺少输入的 52010 被跳过但不占 MAX_SUBMITS_PER_SCAN 名额，后面的 52011 仍能提交。
+        verify(service, never()).submitGallery(eq(52010L), any(), any(), any(), anyBoolean())
+        verify(service).submitGallery(
+            eq(52011L),
+            any(),
+            eq(ProcessingOptions(ProcessingType.UPSCALE_2X, outputFormat = "png", quality = 90)),
+            eq(ProcessingTrigger.SCHEDULED),
+            eq(false),
+        )
+    }
+
+    @Test
+    fun `scheduler ignores cached original pages outside the estimated range`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52012L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52012, pages = 2)))
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52012L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52012L)).thenReturn(null)
+        val cacheDir = Files.createDirectories(tempDir.resolve("52012"))
+        Files.writeString(cacheDir.resolve("5.jpg"), "out-of-range")
+        Files.writeString(cacheDir.resolve("00.jpg"), "leading-zero-not-canonical")
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        verify(service, never()).submitGallery(anyLong(), any(), any(), any(), anyBoolean())
+    }
+
+    @Test
+    fun `scheduler ignores page-shaped directory entries in download dir`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52013L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52013, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52013"))
+        Files.createDirectories(downloads.resolve("0001.jpg")) // 同名子目录不是页文件
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52013L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52013L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        verify(service, never()).submitGallery(anyLong(), any(), any(), any(), anyBoolean())
+    }
+
+    @Test
+    fun `scheduler ignores pushed page files outside the estimated range`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52015L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52015, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52015"))
+        Files.writeString(downloads.resolve("0009.jpg"), "out-of-range page 9")
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52015L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52015L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        verify(service, never()).submitGallery(anyLong(), any(), any(), any(), anyBoolean())
+    }
+
+    @Test
+    fun `scheduler accepts uppercase page extensions in download dir`() {
+        val service = mockService()
+        `when`(service.getActiveTasks()).thenReturn(emptyList())
+        `when`(service.submitGallery(anyLong(), any(), any(), any(), anyBoolean())).thenReturn("proc-scan5214")
+        val store = mock(ProcessingTaskStore::class.java)
+        `when`(store.findCompletedPages(eq(52014L), eq(ProcessingType.UPSCALE_2X))).thenReturn(emptySet())
+        val repo = mock(DownloadInfoRepository::class.java)
+        `when`(repo.findByStateAndDeletedFalse(ProcessingAutomation.DOWNLOAD_STATE_FINISHED))
+            .thenReturn(listOf(finishedRow(gid = 52014, pages = 2)))
+        val downloads = Files.createDirectories(tempDir.resolve("downloads").resolve("52014"))
+        Files.writeString(downloads.resolve("0001.PNG"), "page1")
+        val dirIndex = mock(DownloadDirIndex::class.java)
+        `when`(dirIndex.pageCount(52014L)).thenReturn(0)
+        `when`(dirIndex.dirFor(52014L)).thenReturn(downloads.toFile())
+        val auto = automation(service = service, store = store, repo = repo, dirIndex = dirIndex)
+
+        auto.periodicScan()
+
+        verify(service).submitGallery(
+            eq(52014L),
+            any(),
+            any(),
+            eq(ProcessingTrigger.SCHEDULED),
+            eq(false),
+        )
     }
 
     // ------------------------------------------------------------------
