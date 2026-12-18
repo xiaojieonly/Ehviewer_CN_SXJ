@@ -432,6 +432,8 @@
     <string name="archiver_download_resume">재개</string>
     <string name="archiver_download_paused">일시정지됨</string>
     <string name="archiver_download_restart_no_range">서버가 이어받기를 지원하지 않아 다운로드를 다시 시작합니다</string>
+    <string name="archiver_download_cancel">다운로드 취소</string>
+    <string name="archiver_download_cancel_confirm">취소하면 다운로드된 아카이브 파일이 삭제됩니다. 계속할까요?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, %2$s 남음</string>
     <string name="remember_download_label">다운로드 레이블 기억</string>

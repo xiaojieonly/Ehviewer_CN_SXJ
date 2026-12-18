@@ -364,6 +364,8 @@
     <string name="archiver_download_resume">Fortsetzen</string>
     <string name="archiver_download_paused">Pausiert</string>
     <string name="archiver_download_restart_no_range">Der Server unterstützt kein Fortsetzen; Download wird neu gestartet</string>
+    <string name="archiver_download_cancel">Download abbrechen</string>
+    <string name="archiver_download_cancel_confirm">Beim Abbrechen wird die teilweise heruntergeladene Archivdatei gelöscht. Fortfahren?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, noch %2$s übrig</string>
     <string name="remember_download_label">Download-Etikette merken</string>

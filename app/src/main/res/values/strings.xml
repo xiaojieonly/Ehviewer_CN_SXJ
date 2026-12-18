@@ -500,6 +500,8 @@
     <string name="archiver_download_resume">Resume</string>
     <string name="archiver_download_paused">Paused</string>
     <string name="archiver_download_restart_no_range">Server does not support resume; restarting download</string>
+    <string name="archiver_download_cancel">Cancel download</string>
+    <string name="archiver_download_cancel_confirm">Canceling will delete the partially downloaded archive. Continue?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, %2$s left</string>
     <string name="remember_download_label">Remember download label</string>

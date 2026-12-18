@@ -409,6 +409,8 @@
     <string name="archiver_download_resume">继续</string>
     <string name="archiver_download_paused">已暂停</string>
     <string name="archiver_download_restart_no_range">服务器不支持断点续传，将重新下载</string>
+    <string name="archiver_download_cancel">取消下载</string>
+    <string name="archiver_download_cancel_confirm">取消后将删除已下载的档案文件，确定吗？</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s，剩余 %2$s</string>
     <string name="remember_download_label">记住下载标签</string>

@@ -396,6 +396,8 @@
     <string name="archiver_download_resume">再開</string>
     <string name="archiver_download_paused">一時停止中</string>
     <string name="archiver_download_restart_no_range">サーバーはレジュームに対応していないため、ダウンロードをやり直します</string>
+    <string name="archiver_download_cancel">ダウンロードをキャンセル</string>
+    <string name="archiver_download_cancel_confirm">キャンセルするとダウンロード済みのアーカイブは削除されます。よろしいですか？</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s、残り %2$s</string>
     <string name="remember_download_label">ダウンロードラベルを記憶する</string>

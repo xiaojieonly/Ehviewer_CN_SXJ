@@ -75,6 +75,13 @@ class ArchiverDownloadService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_CANCEL -> {
+                val gid = intent.getLongExtra(EXTRA_GID, -1L)
+                if (gid >= 0) {
+                    ArchiverDownloader.getInstance(this)?.cancel(gid)
+                }
+                return START_NOT_STICKY
+            }
         }
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val gid = intent.getLongExtra(EXTRA_GID, -1L)
@@ -169,6 +176,11 @@ class ArchiverDownloadService : Service() {
                     serviceActionIntent(ACTION_PAUSE, gid, REQUEST_PAUSE)
                 )
             }
+            builder.addAction(
+                R.drawable.ic_close_x24,
+                getString(R.string.archiver_download_cancel),
+                serviceActionIntent(ACTION_CANCEL, gid, REQUEST_CANCEL)
+            )
         }
         if (paused) {
             builder.setContentText(getString(R.string.archiver_download_paused))
@@ -226,6 +238,7 @@ class ArchiverDownloadService : Service() {
         const val ACTION_STOP = "archiver_download_stop"
         const val ACTION_PAUSE = "archiver_download_pause"
         const val ACTION_RESUME = "archiver_download_resume"
+        const val ACTION_CANCEL = "archiver_download_cancel"
 
         const val EXTRA_TITLE = "title"
         const val EXTRA_GID = "gid"
@@ -239,6 +252,7 @@ class ArchiverDownloadService : Service() {
         private const val NOTIFICATION_ID = 0x41524348
         private const val REQUEST_PAUSE = 0x41524349
         private const val REQUEST_RESUME = 0x4152434A
+        private const val REQUEST_CANCEL = 0x4152434B
         private const val PENDING_INTENT_FLAGS =
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 

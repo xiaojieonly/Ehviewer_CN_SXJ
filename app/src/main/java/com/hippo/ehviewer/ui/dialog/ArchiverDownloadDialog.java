@@ -17,20 +17,26 @@ import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 
+import com.hippo.app.ListCheckBoxDialogBuilder;
 import com.hippo.ehviewer.EhApplication;
 import com.hippo.ehviewer.R;
+import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.EhClient;
 import com.hippo.ehviewer.client.EhRequest;
 import com.hippo.ehviewer.client.data.ArchiverData;
 import com.hippo.ehviewer.client.data.GalleryDetail;
 import com.hippo.ehviewer.client.exception.NoHAtHClientException;
+import com.hippo.ehviewer.dao.DownloadLabel;
 import com.hippo.ehviewer.download.ArchiverDownloadCompleter;
 import com.hippo.ehviewer.download.ArchiverDownloader;
+import com.hippo.ehviewer.download.DownloadManager;
 import com.hippo.ehviewer.ui.MainActivity;
 import com.hippo.ehviewer.ui.scene.EhCallback;
 import com.hippo.ehviewer.widget.LimitsCountView;
 import com.hippo.ehviewer.ui.scene.gallery.detail.GalleryDetailScene;
 import com.hippo.scene.SceneFragment;
+
+import java.util.List;
 
 public class ArchiverDownloadDialog implements
         DialogInterface.OnDismissListener, EhClient.Callback<ArchiverData> {
@@ -213,7 +219,7 @@ public class ArchiverDownloadDialog implements
             progressBar.setVisibility(View.INVISIBLE);
             body.setVisibility(View.VISIBLE);
             dialog.dismiss();
-            showTip(R.string.download_archive_started, LENGTH_SHORT);
+
             String fileName = ArchiverDownloadCompleter.createFileName(galleryDetail.title, galleryDetail.gid);
             if (fileName.isEmpty()) {
                 Toast.makeText(context, R.string.download_state_failed, Toast.LENGTH_LONG).show();
@@ -234,8 +240,7 @@ public class ArchiverDownloadDialog implements
                 return;
             }
 
-            downloader.start(context, galleryDetail, downloadUrl, fileName);
-            detailScene.bindArchiverProgress(galleryDetail);
+            chooseLabelThenStart(downloadUrl, fileName, downloader);
         }
 
         @Override
@@ -257,6 +262,75 @@ public class ArchiverDownloadDialog implements
         @Override
         public boolean isInstance(SceneFragment scene) {
             return scene instanceof GalleryDetailScene;
+        }
+    }
+
+    /**
+     * 按档案默认分组记忆决定是否弹窗；选定后启动下载并绑定详情页进度。
+     */
+    private void chooseLabelThenStart(String downloadUrl, String fileName,
+            ArchiverDownloader downloader) {
+        MainActivity activity = detailScene.getActivity2();
+        if (activity == null) {
+            Toast.makeText(context, R.string.download_state_failed, Toast.LENGTH_LONG).show();
+            return;
+        }
+        DownloadManager dm = EhApplication.getDownloadManager(context);
+        boolean justStart = false;
+        String label = null;
+        if (Settings.getHasDefaultArchiverDownloadLabel()) {
+            label = Settings.getDefaultArchiverDownloadLabel();
+            justStart = label == null || dm.containLabel(label);
+        }
+        if (!justStart && dm.getLabelList().isEmpty()) {
+            justStart = true;
+            label = null;
+        }
+        if (justStart) {
+            startArchiverDownload(downloader, downloadUrl, fileName, label);
+            return;
+        }
+        List<DownloadLabel> list = dm.getLabelList();
+        final String[] items = new String[list.size() + 1];
+        items[0] = context.getString(R.string.default_download_label_name);
+        for (int i = 0, n = list.size(); i < n; i++) {
+            items[i + 1] = list.get(i).getLabel();
+        }
+        new ListCheckBoxDialogBuilder(activity, items,
+                (builder, dialog, position) -> {
+                    String selected;
+                    if (position == 0) {
+                        selected = null;
+                    } else {
+                        selected = items[position];
+                        if (!dm.containLabel(selected)) {
+                            selected = null;
+                        }
+                    }
+                    if (builder != null && builder.isChecked()) {
+                        Settings.putHasDefaultArchiverDownloadLabel(true);
+                        Settings.putDefaultArchiverDownloadLabel(selected);
+                    } else {
+                        Settings.putHasDefaultArchiverDownloadLabel(false);
+                    }
+                    startArchiverDownload(downloader, downloadUrl, fileName, selected);
+                }, context.getString(R.string.remember_download_label), false)
+                .setTitle(R.string.dialog_archiver_title)
+                .show();
+    }
+
+    /**
+     * 启动档案下载并提示用户，同时在详情页显示进度条。
+     */
+    private void startArchiverDownload(ArchiverDownloader downloader, String downloadUrl,
+            String fileName, String label) {
+        downloader.start(context, galleryDetail, downloadUrl, fileName, label);
+        detailScene.bindArchiverProgress(galleryDetail);
+        MainActivity activity = detailScene.getActivity2();
+        if (activity != null) {
+            activity.showTip(R.string.download_archive_started, LENGTH_SHORT);
+        } else {
+            Toast.makeText(context, R.string.download_archive_started, Toast.LENGTH_SHORT).show();
         }
     }
 }

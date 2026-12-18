@@ -424,6 +424,8 @@
     <string name="archiver_download_resume">ทำต่อ</string>
     <string name="archiver_download_paused">หยุดชั่วคราวแล้ว</string>
     <string name="archiver_download_restart_no_range">เซิร์ฟเวอร์ไม่รองรับการดาวน์โหลดต่อ จะเริ่มดาวน์โหลดใหม่</string>
+    <string name="archiver_download_cancel">ยกเลิกการดาวน์โหลด</string>
+    <string name="archiver_download_cancel_confirm">การยกเลิกจะลบไฟล์เก็บถาวรที่ดาวน์โหลดไปแล้ว ต้องการดำเนินการต่อหรือไม่?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, เหลือ %2$s</string>
     <string name="remember_download_label">จดจำป้ายชื่อดาวน์โหลด</string>

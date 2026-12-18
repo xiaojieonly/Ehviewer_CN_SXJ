@@ -415,6 +415,8 @@
     <string name="archiver_download_resume">Reanudar</string>
     <string name="archiver_download_paused">En pausa</string>
     <string name="archiver_download_restart_no_range">El servidor no admite reanudar; se reinicia la descarga</string>
+    <string name="archiver_download_cancel">Cancelar descarga</string>
+    <string name="archiver_download_cancel_confirm">Al cancelar se eliminará el archivo parcialmente descargado. ¿Continuar?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, %2$s restantes</string>
     <string name="remember_download_label">Recordar etiqueta de descarga</string>

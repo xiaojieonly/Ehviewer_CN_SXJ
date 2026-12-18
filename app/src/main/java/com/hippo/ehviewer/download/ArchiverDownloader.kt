@@ -92,13 +92,26 @@ class ArchiverDownloader private constructor(appContext: Context) {
         return Progress(task.gid, task.taskId, task.downloaded, task.total, task.speed, task.paused)
     }
 
-    fun start(context: Context, info: GalleryInfo, url: String, fileName: String): Long {
+    /**
+     * 开始档案下载，并将目标下载分组写入任务元数据。
+     *
+     * @param label 下载分组；`null` 表示默认组
+     */
+    @JvmOverloads
+    fun start(
+        context: Context,
+        info: GalleryInfo,
+        url: String,
+        fileName: String,
+        label: String? = null
+    ): Long {
         cancel(info.gid)
         val taskId = taskIdGenerator.incrementAndGet()
         Settings.putArchiverDownloadId(info.gid, taskId)
         Settings.putArchiverDownload(taskId, info)
         Settings.putArchiverDownloadUrl(taskId, url)
         Settings.putArchiverDownloadPaused(taskId, false)
+        Settings.putArchiverDownloadLabel(taskId, label)
         startInternal(info, url, fileName, taskId, false)
         return taskId
     }
@@ -123,13 +136,34 @@ class ArchiverDownloader private constructor(appContext: Context) {
         startInternal(task.galleryInfo, task.url, task.fileName, task.taskId, true)
     }
 
+    /**
+     * 取消指定画廊的档案下载：中断请求、删除部分 zip、清理 Settings，并通知监听方。
+     * 若任务仅存在于 Settings（不在 activeTasks），同样清理磁盘与元数据。
+     */
     fun cancel(gid: Long) {
-        val task = activeTasks.remove(gid) ?: return
-        task.paused = false
-        task.call?.cancel()
-        deleteZipFile(task.zipFile)
-        clearTaskSettings(gid, task.taskId)
-        notifyCancel(gid, task.taskId)
+        val task = activeTasks.remove(gid)
+        if (task != null) {
+            task.paused = false
+            task.call?.cancel()
+            deleteZipFile(task.zipFile)
+            clearTaskSettings(gid, task.taskId)
+            notifyCancel(gid, task.taskId)
+            ArchiverDownloadService.stop(appContext)
+            return
+        }
+        val taskId = Settings.getArchiverDownloadId(gid)
+        if (taskId == -1L) {
+            return
+        }
+        val info = Settings.getArchiverDownload(taskId)
+        if (info != null) {
+            val fileName = ArchiverDownloadCompleter.createFileName(info.title, info.gid)
+            if (fileName.isNotEmpty()) {
+                deleteZipFile(resolveZipFile(fileName))
+            }
+        }
+        clearTaskSettings(gid, taskId)
+        notifyCancel(gid, taskId)
         ArchiverDownloadService.stop(appContext)
     }
 
@@ -389,6 +423,7 @@ class ArchiverDownloader private constructor(appContext: Context) {
         Settings.deleteArchiverDownloadUrl(taskId)
         Settings.deleteArchiverDownloadPaused(taskId)
         Settings.deleteArchiverDownloadTotal(taskId)
+        Settings.deleteArchiverDownloadLabel(taskId)
     }
 
     private fun notifyProgress(
@@ -452,6 +487,7 @@ class ArchiverDownloader private constructor(appContext: Context) {
                     Settings.deleteArchiverDownloadUrl(taskId)
                     Settings.deleteArchiverDownloadPaused(taskId)
                     Settings.deleteArchiverDownloadTotal(taskId)
+                    Settings.deleteArchiverDownloadLabel(taskId)
                     continue
                 }
                 if (downloader.activeTasks.containsKey(info.gid)) {

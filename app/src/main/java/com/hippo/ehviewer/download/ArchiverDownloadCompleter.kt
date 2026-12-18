@@ -94,9 +94,20 @@ class ArchiverDownloadCompleter private constructor(appContext: Context) {
         Settings.deleteArchiverDownloadUrl(taskId)
         Settings.deleteArchiverDownloadPaused(taskId)
         Settings.deleteArchiverDownloadTotal(taskId)
+        Settings.deleteArchiverDownloadLabel(taskId)
         mainHandler.post {
             Toast.makeText(appContext, R.string.download_state_failed, Toast.LENGTH_LONG).show()
         }
+    }
+
+    /**
+     * 解析导入时使用的下载分组：无记录的旧任务回落「档案」标签；空串表示默认组。
+     */
+    private fun resolveImportLabel(taskId: Long): String? {
+        val stored = Settings.getArchiverDownloadLabel(taskId) ?: return appContext.getString(
+            R.string.download_label_archiver
+        )
+        return stored.ifEmpty { null }
     }
 
     private fun postImportFailed(galleryInfo: GalleryInfo?, taskId: Long) {
@@ -183,9 +194,11 @@ class ArchiverDownloadCompleter private constructor(appContext: Context) {
             tempFile.deleteOnExit()
         }
         mainHandler.post {
-            val labelName = appContext.getString(R.string.download_label_archiver)
             val manager = EhApplication.getDownloadManager(appContext)
-            manager.addLabel(labelName)
+            val labelName = resolveImportLabel(taskId)
+            if (labelName != null) {
+                manager.addLabel(labelName)
+            }
             manager.addDownload(galleryInfo, labelName, DownloadInfo.STATE_FINISH)
             Toast.makeText(
                 appContext,
@@ -197,6 +210,7 @@ class ArchiverDownloadCompleter private constructor(appContext: Context) {
             Settings.deleteArchiverDownloadUrl(taskId)
             Settings.deleteArchiverDownloadPaused(taskId)
             Settings.deleteArchiverDownloadTotal(taskId)
+            Settings.deleteArchiverDownloadLabel(taskId)
             endHandling(taskId)
         }
     }

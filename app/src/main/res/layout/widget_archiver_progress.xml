@@ -29,6 +29,15 @@
             android:contentDescription="@string/archiver_download_pause"
             android:padding="6dp"
             app:srcCompat="@drawable/v_pause_x24" />
+
+        <ImageButton
+            android:id="@+id/archiver_cancel"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/archiver_download_cancel"
+            android:padding="6dp"
+            app:srcCompat="@drawable/v_close_x24" />
     </LinearLayout>
 
     <ProgressBar

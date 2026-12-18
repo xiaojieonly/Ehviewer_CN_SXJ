@@ -414,6 +414,8 @@
     <string name="archiver_download_resume">Reprendre</string>
     <string name="archiver_download_paused">En pause</string>
     <string name="archiver_download_restart_no_range">Le serveur ne prend pas en charge la reprise ; le téléchargement redémarre</string>
+    <string name="archiver_download_cancel">Annuler le téléchargement</string>
+    <string name="archiver_download_cancel_confirm">L\'annulation supprimera l\'archive partiellement téléchargée. Continuer ?</string>
     <string name="download_speed_text">%s</string>
     <string name="download_speed_text_2">%1$s, encore %2$s</string>
     <string name="remember_download_label">Enregistrer le label de téléchargement</string>

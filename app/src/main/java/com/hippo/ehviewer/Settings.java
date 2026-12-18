@@ -164,6 +164,30 @@ public class Settings {
         return sArchiverPre.edit().remove(taskId + "Total").commit();
     }
 
+    /**
+     * 读取档案任务目标下载分组。
+     * 键不存在时返回 {@code null}（旧任务）；空串表示默认组；非空为分组名。
+     */
+    @Nullable
+    public static String getArchiverDownloadLabel(long taskId) {
+        String key = taskId + "Label";
+        if (!sArchiverPre.contains(key)) {
+            return null;
+        }
+        return sArchiverPre.getString(key, "");
+    }
+
+    /**
+     * 写入档案任务目标下载分组。{@code null} 与空串均表示默认组。
+     */
+    public static void putArchiverDownloadLabel(long taskId, @Nullable String label) {
+        sArchiverPre.edit().putString(taskId + "Label", label == null ? "" : label).apply();
+    }
+
+    public static boolean deleteArchiverDownloadLabel(long taskId) {
+        return sArchiverPre.edit().remove(taskId + "Label").commit();
+    }
+
     /** 是否存在尚未导入完成的归档下载任务。 */
     public static boolean hasPendingArchiverDownloads() {
         if (sArchiverPre == null) {
@@ -936,6 +960,30 @@ public class Settings {
 
     public static void putDefaultDownloadLabel(String value) {
         putString(KEY_DEFAULT_DOWNLOAD_LABEL, value);
+    }
+
+    private static final String KEY_HAS_DEFAULT_ARCHIVER_DOWNLOAD_LABEL =
+            "has_default_archiver_download_label";
+    private static final boolean DEFAULT_HAS_ARCHIVER_DOWNLOAD_LABEL = false;
+
+    public static boolean getHasDefaultArchiverDownloadLabel() {
+        return getBoolean(KEY_HAS_DEFAULT_ARCHIVER_DOWNLOAD_LABEL, DEFAULT_HAS_ARCHIVER_DOWNLOAD_LABEL);
+    }
+
+    public static void putHasDefaultArchiverDownloadLabel(boolean hasDefault) {
+        putBoolean(KEY_HAS_DEFAULT_ARCHIVER_DOWNLOAD_LABEL, hasDefault);
+    }
+
+    private static final String KEY_DEFAULT_ARCHIVER_DOWNLOAD_LABEL =
+            "default_archiver_download_label";
+
+    @Nullable
+    public static String getDefaultArchiverDownloadLabel() {
+        return getString(KEY_DEFAULT_ARCHIVER_DOWNLOAD_LABEL, null);
+    }
+
+    public static void putDefaultArchiverDownloadLabel(@Nullable String value) {
+        putString(KEY_DEFAULT_ARCHIVER_DOWNLOAD_LABEL, value);
     }
 
     private static final String KEY_MULTI_THREAD_DOWNLOAD = "download_thread";

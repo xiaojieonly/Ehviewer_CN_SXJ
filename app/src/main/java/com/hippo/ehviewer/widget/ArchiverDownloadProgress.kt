@@ -7,6 +7,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.data.GalleryInfo
@@ -19,6 +20,7 @@ class ArchiverDownloadProgress : LinearLayout {
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var pauseResumeButton: ImageButton
+    private lateinit var cancelButton: ImageButton
 
     private var showing = false
     private var paused = false
@@ -55,7 +57,9 @@ class ArchiverDownloadProgress : LinearLayout {
         statusText = findViewById(R.id.archiver_downloading)
         progressBar = findViewById(R.id.archiver_progress)
         pauseResumeButton = findViewById(R.id.archiver_pause_resume)
+        cancelButton = findViewById(R.id.archiver_cancel)
         pauseResumeButton.setOnClickListener { onPauseResumeClicked() }
+        cancelButton.setOnClickListener { onCancelClicked() }
     }
 
     fun initThread(galleryInfo: GalleryInfo?) {
@@ -131,6 +135,23 @@ class ArchiverDownloadProgress : LinearLayout {
         } else {
             downloader.pause(boundGid)
         }
+    }
+
+    /**
+     * 弹出确认后取消当前画廊的档案下载，并删除已下载的部分 zip。
+     */
+    private fun onCancelClicked() {
+        if (boundGid < 0) {
+            return
+        }
+        val gid = boundGid
+        AlertDialog.Builder(context)
+            .setMessage(R.string.archiver_download_cancel_confirm)
+            .setPositiveButton(R.string.yes) { _, _ ->
+                ArchiverDownloader.getInstance(context)?.cancel(gid)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun updateProgressUi(downloaded: Long, total: Long, speed: Long, paused: Boolean) {
