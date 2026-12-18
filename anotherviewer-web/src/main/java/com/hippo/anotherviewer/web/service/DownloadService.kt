@@ -51,6 +51,9 @@ import java.util.regex.PatternSyntaxException
  * - Gallery-level concurrency is capped by [SiteCoreConfigProperties.DownloadProperties.maxConcurrentGalleries]
  *   via a bounded thread pool; page-level concurrency per gallery is capped by
  *   [SiteCoreConfigProperties.DownloadProperties.maxConcurrentImages].
+ * - 长画廊分片让出（公平调度）：一次取得画廊槽位最多跑 [SLICE_PAGE_BUDGET] 页，
+ *   片边界若队列里还有其它等待画廊，则保存 done、把行退回排队（state=1）并以
+ *   [PRIORITY_NEW] + 新序号排到队尾（不置失败、不排自动重试、不动重试计数）。
  * - Pause/cancel/delete use a cooperative stop flag (checked between pages and
  *   immediately before file writes) instead of `Thread.interrupt()`, which
  *   OkHttp ignores.
@@ -238,6 +241,13 @@ class DownloadService(
          * 同页重取成功后移除记录，成功/中断的页不留陈旧失败。
          */
         val failedPages = ConcurrentHashMap<Int, String>()
+
+        /**
+         * 本轮长画廊分片让出槽位的标记：让出后进度节拍器不再补发 state=2 采样帧
+         * （避免把已退回排队 state=1 的行在 UI 上又刷成「下载中」）。让出后的下一
+         * 轮由新 [DownloadTask] 承载，标记自然复位。
+         */
+        val yieldedSlot = AtomicBoolean(false)
 
         fun requestStop() {
             stopRequested.set(true)
@@ -565,7 +575,19 @@ class DownloadService(
         return true
     }
 
-    fun startDownload(id: Long): Boolean {
+    fun startDownload(id: Long): Boolean = startDownloadInternal(id, forcedPriority = null, yieldResume = false)
+
+    /**
+     * [startDownload] 的实现体。
+     *
+     * @param forcedPriority 非空时覆盖 [queuePriority]，分配新入队序号：长画廊分片
+     *   让出后的重入队用 [PRIORITY_NEW]，排到当前所有等待任务之后（续跑优先级 0
+     *   会在单槽池里让 yielded 任务立刻又被选中，等待中的新行永远轮不到）。
+     * @param yieldResume 让出重入队语义：会话过期/EH 暂不可达/队列拒绝时保留行的
+     *   待跑态（state=1）并记日志，绝不置失败或排自动重试；行在让出后被暂停/取消/
+     *   删除（state 不是 1/2 或已墓碑化）则直接跳过不拉起。
+     */
+    private fun startDownloadInternal(id: Long, forcedPriority: Int?, yieldResume: Boolean): Boolean {
         // Expired Gallery Site logins surface as a 401 before any download begins.
         sessionManager.requireValidSession()
 
@@ -580,6 +602,14 @@ class DownloadService(
         if ((entity.state == 1 || entity.state == 2) && live != null && live.finished.count > 0L) {
             return false
         }
+        if (yieldResume && (entity.deleted || (entity.state != 1 && entity.state != 2))) {
+            // 让出后的重入队是内部续跑：行在让出后被暂停(0)/取消(4)/删除则绝不再拉起。
+            logger.info(
+                "Yielded download resume skipped: id={} gid={} state={} deleted={}",
+                id, entity.gid, entity.state, entity.deleted,
+            )
+            return false
+        }
         // 任何一次新的开始（手动/续跑/自动重试/批量）都取代尚未触发的自动重试定时器。
         retryScheduleTokens.remove(id)
 
@@ -587,6 +617,12 @@ class DownloadService(
         // 启动检查——DOWN 时直接置 FAILED（用户手动 start 可重试），绝不静默
         // 挂起在 pending/paused（pending 不自动重试会永远卡住）。
         if (availability.isBlocked()) {
+            if (yieldResume) {
+                // 让出不是失败：EH 暂不可达时保留行的待跑态（state=1），
+                // 不写 FAILED、不排自动重试。
+                logger.warn("Yielded download resume deferred: id={} gid={} EH unavailable", id, entity.gid)
+                return false
+            }
             // 封禁（有明确到期时刻）与普通 DOWN 分开：封禁不是用户操作的结果，
             // 行退回待跑并安排到期自动续跑；普通 DOWN 维持旧语义（转 FAILED，
             // 由用户手动重试），避免永久挂起。
@@ -621,12 +657,22 @@ class DownloadService(
             DownloadDirs.findExisting(config.download.path, entity.gid)?.let { downloadDir = it }
         }
         // 优先级必须按「入队前」的行算：下面的状态写会把 error 清空，续跑/缺口
-        // 标记（done>0 / Download incomplete / banned）会丢失。
-        val priority = queuePriority(entity)
-        updateEntity(id) {
-            it.state = 1
-            it.error = null
-            if (it.downloadDir != downloadDir.path) it.downloadDir = downloadDir.path
+        // 标记（done>0 / Download incomplete / banned）会丢失。让出重入队例外：
+        // forcedPriority 覆盖为 PRIORITY_NEW（+ 新序号）排到所有等待者之后。
+        val priority = forcedPriority ?: queuePriority(entity)
+        if (yieldResume) {
+            // 让出后行可能已被并发暂停(0)/取消(4)/删除：条件写，状态已变则跳过整次保存。
+            updateEntity(id, skipIf = { e -> e.state != 1 && e.state != 2 }) {
+                it.state = 1
+                it.error = null
+                if (it.downloadDir != downloadDir.path) it.downloadDir = downloadDir.path
+            }
+        } else {
+            updateEntity(id) {
+                it.state = 1
+                it.error = null
+                if (it.downloadDir != downloadDir.path) it.downloadDir = downloadDir.path
+            }
         }
 
         val task = DownloadTask(
@@ -643,6 +689,11 @@ class DownloadService(
             workerPool.execute(GalleryTask(id, priority, sequence) { executeDownload(task) })
         } catch (e: RejectedExecutionException) {
             tasks.remove(id, task)
+            if (yieldResume) {
+                // 让出重入队被拒（关停中）：行保持待跑态，不写 FAILED。
+                logger.warn("Yielded download id={} left queued: worker pool rejected the task", id)
+                return false
+            }
             updateEntity(id) {
                 it.state = 4
                 it.error = "Download queue rejected the task"
@@ -771,7 +822,13 @@ class DownloadService(
             downloadRepository.findByStateAndDeletedFalse(0)
                 .filter { it.error?.contains("banned", ignoreCase = true) == true } +
             downloadRepository.findByStateAndDeletedFalse(4)
-                .filter { it.error?.contains("banned", ignoreCase = true) == true }
+                .filter {
+                    it.error?.contains("banned", ignoreCase = true) == true ||
+                        // 「下载不完整」的失败行：重试计数仅内存，重启后本来就要给一次
+                        // 重新计数的机会；不重新入队的话自动重试定时器随进程丢失，
+                        // 这些优先续跑行会永远停在 state=4（9097/9223/9224 类）。
+                        it.error?.startsWith(ERROR_INCOMPLETE_PREFIX) == true
+                }
         if (orphans.isEmpty()) return 0
         // 先按优先级排再逐条入队：workerPool 的前 corePoolSize 个任务由 execute
         // 直接交给新建的核心线程（不经优先队列），若按原始顺序（state=1 长队在前）
@@ -1164,8 +1221,9 @@ class DownloadService(
             task.finished.countDown()
             return
         }
+        var yieldedForRequeue = false
         try {
-            runDownload(task)
+            yieldedForRequeue = runDownload(task)
         } catch (e: Exception) {
             if (!isCurrentTask(task)) {
                 logger.info("Superseded download task failed; skipping terminal state id={}: {}", task.id, e.message)
@@ -1198,7 +1256,62 @@ class DownloadService(
             // 任务终态（完成/失败/取消/暂停）后索引可能过期：失效强制下一次访问重扫。
             downloadDirIndex.invalidate(task.gid)
             audit?.log("gallery_download_end", "gid" to task.gid, "taskId" to task.id)
+            // 让出重入队必须在旧任务从 tasks 摘除之后（startDownload 的 live 守卫
+            // 依赖这一点），且必须在 finished 计数之前：cancel/delete 的
+            // awaitFinished 等完后再写终态/删任务，不会与重入队交错。
+            if (yieldedForRequeue) {
+                try {
+                    reenqueueYielded(task)
+                } catch (e: Exception) {
+                    logger.warn("Yielded download requeue failed id={}: {}", task.id, e.message)
+                }
+            }
             task.finished.countDown()
+        }
+    }
+
+    /**
+     * 队列里是否有其它有效等待任务：过滤陈旧排队项（tasks 里已无活跃任务的
+     * 旧 [GalleryTask]，如已取消/删除但尚未出队的元素），并排除自身。用
+     * [PriorityBlockingQueue.toArray] 的线程安全快照读取。
+     */
+    private fun hasOtherQueuedDownload(task: DownloadTask): Boolean {
+        val queue = workerPool.queue as? PriorityBlockingQueue<*> ?: return false
+        return queue.toArray().any { element ->
+            element is GalleryTask && element.id != task.id && tasks.containsKey(element.id)
+        }
+    }
+
+    /**
+     * 长画廊让出槽位后的重新入队（旧任务已从 [tasks] 摘除后调用）：用
+     * [PRIORITY_NEW] + 新入队序号排到当前所有等待任务之后，避免续跑优先级 0
+     * 在单槽池里让 yielded 任务立刻又被选中而饿死等待中的新行；日后任何普通
+     * [startDownload]/启动恢复仍按 [queuePriority] 算续跑优先级（语义不变）。
+     *
+     * 让出不是失败：行在让出后若已被暂停/取消/删除则不重入队；会话过期、
+     * EH 暂不可达或队列拒绝时保留行在 state=1 待跑态，只记日志、不置失败、
+     * 不排自动重试，也不动 retryAttempts / lastFailedCompletedPages。
+     */
+    private fun reenqueueYielded(task: DownloadTask) {
+        if (task.stopRequested.get() || task.banDetected.get()) return
+        val id = task.id
+        try {
+            val row = downloadRepository.findById(id).orElse(null)
+            if (row == null || row.deleted || (row.state != 1 && row.state != 2)) {
+                logger.info(
+                    "Yielded download id={} not requeued: row state={} deleted={}",
+                    id, row?.state, row?.deleted,
+                )
+                return
+            }
+            val requeued = startDownloadInternal(id, forcedPriority = PRIORITY_NEW, yieldResume = true)
+            if (requeued) {
+                logger.info("Long gallery yielded its slot and was requeued at the tail: id={} gid={}", id, task.gid)
+            }
+        } catch (e: SiteSessionExpiredException) {
+            logger.warn("Yielded download id={} kept queued: site session expired", id)
+        } catch (e: Exception) {
+            logger.warn("Yielded download id={} requeue failed: {}", id, e.message)
         }
     }
 
@@ -1233,14 +1346,28 @@ class DownloadService(
         updateEntity(task.id) { it.state = 0 }
     }
 
-    private fun runDownload(task: DownloadTask) {
+    /**
+     * 运行一轮画廊下载。返回 true 表示本轮在分片边界让出了画廊槽位（行已退回
+     * state=1 待跑），调用方须在旧任务从 [tasks] 摘除后重新入队。
+     */
+    private fun runDownload(task: DownloadTask): Boolean {
+        val entryRow = downloadRepository.findById(task.id).orElse(null)
+        if (entryRow == null || entryRow.deleted || (entryRow.state != 1 && entryRow.state != 2)) {
+            // 排队期间行已被暂停(0)/取消(4)/删除：不再启动下载，也不覆写行状态。
+            logger.info(
+                "Download task skipped before start: id={} gid={} state={} deleted={}",
+                task.id, task.gid, entryRow?.state, entryRow?.deleted,
+            )
+            return false
+        }
+
         val downloadDir = File(task.downloadDir)
         downloadDir.mkdirs()
 
         if (task.stopRequested.get()) {
             // 排队期间已被暂停（或取消/删除）：不排画廊节拍、不取页数/元数据、不写失败。
             finishStopped(task)
-            return
+            return false
         }
 
         // 画廊级节奏：批量下载也要按「一分钟一部」的真人节奏错开开始。
@@ -1250,23 +1377,22 @@ class DownloadService(
                 it.error = "crawl pacing interrupted"
             }
             publishProgress(task, 0, 0, 0)
-            return
+            return false
         }
         audit?.log("gallery_download_start", "gid" to task.gid, "taskId" to task.id)
 
-        val existingTotal = downloadRepository.findById(task.id)
-            .map { it.total }.orElse(0)
+        val existingTotal = entryRow.total
         val totalPages = if (existingTotal > 0) existingTotal else fetchPageCount(task)
         if (task.banDetected.get()) {
             // 保留行里已有的 done（续跑行可能在取页数阶段被封禁打断），不要清零。
             val done = downloadRepository.findById(task.id).map { it.done }.orElse(0)
             finishBanned(task, done, totalPages ?: existingTotal)
-            return
+            return false
         }
         if (task.stopRequested.get()) {
             // fetchPageCount 因暂停短路返回 null：保持暂停态，不能落进下面的「页数获取失败」。
             finishStopped(task)
-            return
+            return false
         }
 
         // 元数据回填（打码边界 2026-10-11 + 元数据补全 2026-12-06）：打码期客户端
@@ -1317,7 +1443,7 @@ class DownloadService(
         if (task.stopRequested.get()) {
             // 元数据回填（详情/标签）期间被暂停：同上，保持暂停态且不再进入下载阶段。
             finishStopped(task)
-            return
+            return false
         }
 
         if (totalPages == null || totalPages <= 0) {
@@ -1330,23 +1456,28 @@ class DownloadService(
             }
             publishProgress(task, 4, 0, 0)
             clearRetryState(task.id)
-            return
+            return false
         }
 
-        updateEntity(task.id) {
-            it.state = 2
-            it.total = totalPages
-            it.done = 0
-            it.error = null
-        }
-        publishProgress(task, 2, 0, totalPages)
-
-        val done = AtomicInteger(0)
         // 断点续传判据：目录一次扫描 → 已有非空页号集合（任意扩展名）。
         // 旧快路径只认 `%08d.jpg` 名——App/站点下载的 `.webp` 页被误判缺失，
         // 「开始/全部下载」会把整册慢速全网重下，并在 .webp 旁写 .jpg 重复体
         // （2026-10-11 线上：1984 页的库已有 1932 个 .webp，done 长时间为 0）。
+        // done 从已有页数起算、只对缺页发起网络请求：让出/重启后的下一轮不会
+        // 先掉回 0，也不会把已有页再放进分片预算（越界页号不计入）。
         val existingPages = collectExistingPages(downloadDir)
+        val initialDone = existingPages.count { it in 1..totalPages }
+        val missingPages = (1..totalPages).filter { it !in existingPages }
+
+        updateEntity(task.id) {
+            it.state = 2
+            it.total = totalPages
+            it.done = initialDone
+            it.error = null
+        }
+        publishProgress(task, 2, initialDone, totalPages)
+
+        val done = AtomicInteger(initialDone)
 
         // 速率要有独立节拍：页进度帧只在**每页完成**时发一次，慢页（或页数很少
         // 的画廊）会让「当前速度」长时间停在旧值甚至显示 Fetching。这里在 worker
@@ -1354,28 +1485,99 @@ class DownloadService(
         // 刷新。节流器仍会合帧，因此不会放大推送量。
         val ticker = scheduleProgressTicker(task, done, totalPages)
 
-        val submissions = ArrayList<Future<*>>(totalPages)
-        for (page in 1..totalPages) {
-            if (isStopped(task)) break
-            submissions.add(task.pageExecutor.submit {
-                downloadPage(task, downloadDir, page, done, totalPages, existingPages)
-            })
-        }
-
-        task.pageExecutor.shutdown()
-        // 等待预算按页数放大：10 秒/张的抓取节拍下单页约 10-20s，固定 10 分钟
-        // 只够约 50 页；几百页的画廊会在收尾前被 shutdownNow 打断，state=4 后
-        // 60s 又重试，形成「每 10 分钟失败一次」的死循环（2026-12-13 线上）。
+        // 分片预算：一次取得画廊槽位最多提交 [SLICE_PAGE_BUDGET] 页并等它们全部
+        // 结束，再在片边界决定继续下一片还是让出槽位（见下方片边界判断）。
+        // pageExecutor 跨片复用、不在片间 shutdown；整轮结束才统一 shutdown/await。
         val waitMinutes = pageExecutorWaitMinutes(totalPages)
+        val waitDeadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(waitMinutes)
+        val roundStartedNanos = System.nanoTime()
+        var wantYield = false
         try {
-            if (!task.pageExecutor.awaitTermination(waitMinutes, TimeUnit.MINUTES)) {
-                task.pageExecutor.shutdownNow()
+            var offset = 0
+            while (offset < missingPages.size) {
+                if (isStopped(task)) break
+                val sliceEnd = minOf(offset + SLICE_PAGE_BUDGET, missingPages.size)
+                val slice = ArrayList<Future<*>>(sliceEnd - offset)
+                var rejected = false
+                for (i in offset until sliceEnd) {
+                    if (isStopped(task)) break
+                    val page = missingPages[i]
+                    try {
+                        slice.add(task.pageExecutor.submit {
+                            downloadPage(task, downloadDir, page, done, totalPages, existingPages)
+                        })
+                    } catch (e: RejectedExecutionException) {
+                        // cancel/delete 的 awaitFinished 会先 shutdown pageExecutor：不再提交，
+                        // 已提交的页任务继续等完（停止标志已置位，它们会尽快退出）。
+                        rejected = true
+                        break
+                    }
+                }
+                offset = sliceEnd
+                var interrupted = false
+                var timedOut = false
+                for (future in slice) {
+                    try {
+                        val remaining = waitDeadlineNanos - System.nanoTime()
+                        if (remaining <= 0L) {
+                            timedOut = true
+                            break
+                        }
+                        future.get(remaining, TimeUnit.NANOSECONDS)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        interrupted = true
+                        break
+                    } catch (e: TimeoutException) {
+                        timedOut = true
+                        break
+                    } catch (e: ExecutionException) {
+                        // 页任务内部（downloadPage）已兜底异常；这里只记录意外抛出，不中断整轮。
+                        logger.warn("Page task failed unexpectedly for gid={}", task.gid, e.cause)
+                    } catch (e: CancellationException) {
+                        interrupted = true
+                        break
+                    }
+                }
+                if (interrupted || timedOut) {
+                    task.pageExecutor.shutdownNow()
+                    break
+                }
+                if (rejected || isStopped(task)) break
+                if (offset >= missingPages.size) break
+                // 片边界：还有未处理页、未停止/未封禁，且队列里确有其它有效等待
+                // 任务时才让出槽位（保存进度、尾部重入队）。没有等待者就继续下一片，
+                // 避免空转重排。本轮一页都没完成（如整片永久失败）时也不让出：
+                // 继续把缺页在本轮内试完，让既有的 incomplete/自动重试策略兜底，
+                // 防止「零进展 → 让出 → 下轮再重试失败页」的无限循环。
+                val elapsedMs = (System.nanoTime() - roundStartedNanos) / 1_000_000L
+                val madeProgress = done.get() > initialDone
+                if (madeProgress &&
+                    (slice.size >= SLICE_PAGE_BUDGET || elapsedMs >= SLICE_TIME_BUDGET_MS) &&
+                    hasOtherQueuedDownload(task)
+                ) {
+                    wantYield = true
+                    break
+                }
             }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            task.pageExecutor.shutdownNow()
         } finally {
-            ticker.cancel(false)
+            task.pageExecutor.shutdown()
+            // 等待预算按页数放大：10 秒/张的抓取节拍下单页约 10-20s，固定 10 分钟
+            // 只够约 50 页；几百页的画廊会在收尾前被 shutdownNow 打断，state=4 后
+            // 60s 又重试，形成「每 10 分钟失败一次」的死循环（2026-12-13 线上）。
+            try {
+                val remaining = waitDeadlineNanos - System.nanoTime()
+                if (remaining <= 0L) {
+                    task.pageExecutor.shutdownNow()
+                } else if (!task.pageExecutor.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+                    task.pageExecutor.shutdownNow()
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                task.pageExecutor.shutdownNow()
+            } finally {
+                ticker.cancel(false)
+            }
         }
 
         // Final state decision — only after every page worker has exited.
@@ -1385,11 +1587,11 @@ class DownloadService(
         if (!isCurrentTask(task)) {
             // 运行期间被同 id 的新任务取代（暂停后再开始）：旧任务不得覆写新任务的终态。
             logger.info("Download task superseded; skipping terminal state: id={} gid={}", task.id, task.gid)
-            return
+            return false
         }
         if (task.banDetected.get()) {
             finishBanned(task, done.get(), totalPages)
-            return
+            return false
         }
 
         if (task.stopRequested.get()) {
@@ -1398,7 +1600,53 @@ class DownloadService(
                 it.state = 0
                 it.done = done.get()
             }
-            return
+            return false
+        }
+
+        if (wantYield && done.get() < totalPages) {
+            // 分片让出：保存进度、行退回待跑（state=1；不置失败、不清/不排自动重试、
+            // 不动 retryAttempts）。与 pauseDownload 共用 persister 锁并在锁内复核
+            // 停止/封禁：并发暂停的 state=0 写绝不会被这里的 state=1 覆盖。
+            val yielded = progressPersister.locked {
+                if (isCurrentTask(task) && !isStopped(task)) {
+                    progressPersister.flush(task.id)
+                    val snapshot = done.get()
+                    task.yieldedSlot.set(true)
+                    updateEntity(task.id) {
+                        it.state = 1
+                        it.done = snapshot
+                        it.error = null
+                    }
+                    publishProgress(task, 1, snapshot, totalPages)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (yielded) {
+                logger.info(
+                    "Long gallery yields gallery slot after {}/{} pages: id={} gid={}",
+                    done.get(), totalPages, task.id, task.gid,
+                )
+                return true
+            }
+            // 锁内复核发现停止/封禁/被取代：落回对应的收尾分支。
+            if (!isCurrentTask(task)) {
+                logger.info("Download task superseded before yield; skipping: id={} gid={}", task.id, task.gid)
+                return false
+            }
+            if (task.banDetected.get()) {
+                finishBanned(task, done.get(), totalPages)
+                return false
+            }
+            if (task.stopRequested.get()) {
+                progressPersister.flush(task.id)
+                updateEntity(task.id) {
+                    it.state = 0
+                    it.done = done.get()
+                }
+                return false
+            }
         }
 
         val completed = done.get()
@@ -1431,6 +1679,7 @@ class DownloadService(
             logger.warn("Download incomplete: id={} gid={} {}", task.id, task.gid, error)
             scheduleAutoRetry(task.id, completed, totalPages)
         }
+        return false
     }
 
     /**
@@ -1553,7 +1802,8 @@ class DownloadService(
      * never writes additional files.
      *
      * [existingPages]：任务启动时一次性扫描的已有非空页号集合（任意扩展名）
-     * ——断点续传快路径的 O(1) 判据。
+     * ——断点续传快路径的 O(1) 判据。已有页的 done 起点已在 runDownload 的
+     * initialDone 里计入，缺页列表也已把它们排除，绝不再提交或重复计数。
      */
     private fun downloadPage(
         task: DownloadTask,
@@ -1566,11 +1816,8 @@ class DownloadService(
         try {
             if (isStopped(task)) return
 
-            if (page in existingPages) {
-                val current = done.incrementAndGet()
-                persistProgress(task, current)
-                return
-            }
+            // 防御分支：已有页不参与提交，命中也不得再 increment（否则 done 双计）。
+            if (page in existingPages) return
 
             val fileName = "%08d.jpg".format(page)
             val file = File(downloadDir, fileName)
@@ -2056,8 +2303,15 @@ class DownloadService(
      * A7-1 worker 规则（§3.4）：墓碑行（deleted=true）一律跳过（含 cancelDownload
      * 的终态写——状态写不得复活墓碑）；worker 线程无 SecurityContext，只 bump
      * lastModified（state/error 是同步可见字段），绝不写 username。
+     *
+     * [skipIf]：条件写守卫（对最新加载的行求值，命中则整次跳过保存）。让出后的
+     * 重入队用它防「已暂停(0)/取消(4)的行被重新写成待跑(1)」的并发覆盖。
      */
-    private fun updateEntity(id: Long, transform: (DownloadInfoEntity) -> Unit) {
+    private fun updateEntity(
+        id: Long,
+        skipIf: (DownloadInfoEntity) -> Boolean = { false },
+        transform: (DownloadInfoEntity) -> Unit,
+    ) {
         // SQLITE_BUSY_SNAPSHOT 重试：WAL 下只允许一个写者，读事务快照升级为写事务
         // 时另一连接已经写过就立即失败——busy_timeout 只等纯写锁，对这类冲突无效。
         // 并发写场景（启动恢复批量入队、进度落库、EH 探测写配置、定时任务）里这
@@ -2068,7 +2322,7 @@ class DownloadService(
         while (true) {
             try {
                 downloadRepository.findById(id).ifPresent { e ->
-                    if (e.deleted) return@ifPresent
+                    if (e.deleted || skipIf(e)) return@ifPresent
                     transform(e)
                     // v4：worker 线程无 SyncClock 依赖问题（clock 是进程级单例、线程安全），
                     // 水位一律走服务器打戳。
@@ -2196,8 +2450,8 @@ class DownloadService(
         totalPages: Int,
     ): ScheduledFuture<*> = PROGRESS_TICKER.scheduleWithFixedDelay({
         try {
-            // 停止后不再上报（终态帧由收尾路径负责，避免竞态覆盖）。
-            if (!task.isAborted()) {
+            // 停止/让出后不再上报（终态与让出进度帧由收尾路径负责，避免竞态覆盖）。
+            if (!task.isAborted() && !task.yieldedSlot.get()) {
                 publishProgress(task, 2, done.get(), totalPages)
             }
         } catch (e: Exception) {
@@ -2541,6 +2795,20 @@ class DownloadService(
 
         /** 队列优先级：新入队行排在续跑行之后。 */
         internal const val PRIORITY_NEW = 1
+
+        /**
+         * 长画廊分片页数预算：一次取得画廊槽位最多提交并等待这么多页，片内任务
+         * 全部完成后才在片边界决定继续下一片还是让出槽位（让出条件、状态机见
+         * [runDownload]）。20 页在「一张约 10s」的节拍下约 1 分钟量级，长画廊因此
+         * 不会独占唯一画廊槽数小时。
+         */
+        internal const val SLICE_PAGE_BUDGET = 20
+
+        /**
+         * 长画廊分片时长预算（毫秒）：片边界检查的后备上限，与页数预算取先到者
+         * （典型节拍下页数预算先生效；慢页场景下由本上限约束单轮占用时长）。
+         */
+        internal const val SLICE_TIME_BUDGET_MS = 180_000L
 
         /** 跨页全选/批量单次解析的全集上限（9000+ 级规模安全；超限取前 N 条）。 */
         const val MAX_BATCH_IDS = 100_000

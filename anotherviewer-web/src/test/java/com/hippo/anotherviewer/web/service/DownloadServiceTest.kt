@@ -6,6 +6,7 @@ import com.hippo.anotherviewer.web.captureK
 import com.hippo.anotherviewer.web.eq
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.DownloadAddRequest
+import com.hippo.anotherviewer.web.dto.DownloadProgress
 import com.hippo.anotherviewer.web.entity.DownloadInfoEntity
 import com.hippo.anotherviewer.web.entity.PageFileHashEntity
 import com.hippo.anotherviewer.web.entity.PageFileHashId
@@ -42,6 +43,9 @@ import org.springframework.data.domain.Sort
 import org.springframework.dao.CannotAcquireLockException
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 /**
  * Pins the G4 metrics fixes and the EH-DOWN download-start semantics
  * (plan-2026-08-30 §3.2/§3.3): state counts via COUNT SQL (countByState,
@@ -1372,6 +1376,31 @@ class DownloadServiceTest {
     }
 
     @Test
+    fun `startup recovery resumes incomplete failed rows but not cancelled ones`() {
+        // 「下载不完整」的 state=4 行（error 带固定前缀）：重启后自动重试定时器没了，
+        // 必须由启动恢复重新入队（重试计数是内存态，重启即重新计数）；用户主动取消
+        // 的 state=4 行（ERROR_CANCELLED）不得被复活。
+        val incomplete = DownloadInfoEntity().apply {
+            id = 51L; gid = 7014L; state = 4; done = 3; total = 10
+            error = "Download incomplete: 3 of 10 pages completed"
+        }
+        val cancelled = DownloadInfoEntity().apply {
+            id = 52L; gid = 7015L; state = 4
+            error = DownloadService.ERROR_CANCELLED
+        }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(listOf(incomplete, cancelled))
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        assertEquals(1, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(51L)
+        verify(spied, never()).startDownload(52L)
+    }
+
+    @Test
     fun `startup recovery submits resume and banned rows before fresh queued rows`() {
         // workerPool 的前 corePoolSize 个任务会直接交给新建核心线程、不经优先队列，
         // 所以恢复顺序本身必须让续跑/封禁行先提交——否则重启后先跑的仍是新行。
@@ -1823,6 +1852,526 @@ class DownloadServiceTest {
         } finally {
             blockerLatch.countDown()
             awaitUntil { blockers.all { it.state == 4 } }
+        }
+    }
+
+    // ── 长画廊分片让出（公平调度） ─────────────────────────────
+
+    @Test
+    fun `long gallery yields its slot between slices so a waiting gallery runs`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val budget = DownloadService.SLICE_PAGE_BUDGET
+        val total = budget * 2 + 5
+        val longDir = java.io.File(java.io.File(tempDir, "downloads"), "901")
+        val shortDir = java.io.File(java.io.File(tempDir, "downloads"), "902")
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; this.total = total
+            downloadDir = longDir.absolutePath
+        }
+        val shortRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokS"; title = "T"; state = 0; this.total = 1
+            downloadDir = shortDir.absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(shortRow))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val waitersReady = CountDownLatch(1)
+        val events = CopyOnWriteArrayList<String>()
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            val page = inv.getArgument<Int>(2)
+            waitersReady.await(5, TimeUnit.SECONDS)
+            events.add("long:$page")
+            server.url("/long/$page.jpg").toString()
+        }
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokS"), anyInt())).thenAnswer { inv ->
+            events.add("short")
+            server.url("/short/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            waitersReady.countDown()
+            awaitUntil(30_000) { longRow.state == 3 && shortRow.state == 3 }
+
+            assertEquals(3, longRow.state)
+            assertEquals(total, longRow.done)
+            assertNull(longRow.error)
+            assertEquals(3, shortRow.state)
+            assertEquals(1, shortRow.done)
+            (1..total).forEach { page ->
+                assertTrue(java.io.File(longDir, "%08d.jpg".format(page)).isFile, "missing page $page")
+                verify(galleryLookup, times(1)).fetchImageUrl(901L, "tokL", page)
+            }
+            // 让出：等待中的第二画廊在长画廊第一片（前 budget 页）之后、下一片之前运行。
+            val shortIndex = events.indexOf("short")
+            assertTrue(shortIndex >= 0, "waiting gallery never ran: $events")
+            val nextSliceIndex = events.indexOf("long:${budget + 1}")
+            assertTrue(nextSliceIndex > shortIndex, "long gallery resumed before the waiting gallery: $events")
+            assertEquals(total + 1, server.requestCount)
+        } finally {
+            waitersReady.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 3 || longRow.state == 4) && (shortRow.state == 3 || shortRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `yielded gallery requeues behind resume and newer waiting rows`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val budget = DownloadService.SLICE_PAGE_BUDGET
+        val longTotal = budget * 2 + 5
+        val longDir = java.io.File(java.io.File(tempDir, "downloads"), "901")
+        val resumeDir = java.io.File(java.io.File(tempDir, "downloads"), "902").apply { mkdirs() }
+        (1..5).forEach { p -> java.io.File(resumeDir, "%08d.webp".format(p)).writeBytes(ByteArray(16) { 3 }) }
+        val newDir = java.io.File(java.io.File(tempDir, "downloads"), "903")
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; total = longTotal
+            downloadDir = longDir.absolutePath
+        }
+        val resumeRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokR"; title = "T"; state = 0; total = 10; done = 5
+            downloadDir = resumeDir.absolutePath
+        }
+        val newRow = DownloadInfoEntity().apply {
+            id = 3L; gid = 903L; token = "tokN"; title = "T"; state = 0; total = 1
+            downloadDir = newDir.absolutePath
+        }
+        assertEquals(DownloadService.PRIORITY_NEW, service.queuePriority(longRow))
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(resumeRow))
+        assertEquals(DownloadService.PRIORITY_NEW, service.queuePriority(newRow))
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(resumeRow))
+        `when`(downloadRepository.findById(3L)).thenReturn(Optional.of(newRow))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val waitersReady = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            waitersReady.await(5, TimeUnit.SECONDS)
+            server.url("/long/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        val resumeHolding = CountDownLatch(1)
+        val releaseResume = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokR"), anyInt())).thenAnswer { inv ->
+            resumeHolding.countDown()
+            releaseResume.await(15, TimeUnit.SECONDS)
+            server.url("/resume/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(galleryLookup.fetchImageUrl(eq(903L), eq("tokN"), anyInt())).thenAnswer { inv ->
+            server.url("/new/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            assertTrue(service.startDownload(3L))
+            waitersReady.countDown()
+            assertTrue(resumeHolding.await(15, TimeUnit.SECONDS))
+
+            // 让出的长画廊（id=1）已重新入队并排在新行（id=3）之后；续跑行（id=2）按优先级 0 先被取走。
+            awaitUntil(5_000) { service.queuedDownloadIdsInOrder() == listOf(3L, 1L) }
+            assertEquals(listOf(3L, 1L), service.queuedDownloadIdsInOrder())
+            assertEquals(1, longRow.state)
+            assertEquals(budget, longRow.done)
+            assertNull(longRow.error)
+
+            releaseResume.countDown()
+            awaitUntil(30_000) { longRow.state == 3 && resumeRow.state == 3 && newRow.state == 3 }
+            assertEquals(3, longRow.state)
+            assertEquals(longTotal, longRow.done)
+            assertEquals(3, resumeRow.state)
+            assertEquals(10, resumeRow.done)
+            assertEquals(3, newRow.state)
+            assertEquals(1, newRow.done)
+            assertEquals(longTotal + 5 + 1, server.requestCount)
+            // 让出进度帧符合契约：state=1（排队/等待）、done 保持已完成页数、不闪失败。
+            verify(eventPublisher, times(1)).publishEvent(argThatK<Any> { event ->
+                event is DownloadProgress && event.gid == 901L && event.state == 1 &&
+                    event.downloaded == budget && event.total == longTotal && event.speed == 0L
+            })
+            verify(eventPublisher, never()).publishEvent(argThatK<Any> { event ->
+                event is DownloadProgress && event.gid == 901L && event.state == 4
+            })
+        } finally {
+            waitersReady.countDown()
+            releaseResume.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 3 || longRow.state == 4) &&
+                    (resumeRow.state == 3 || resumeRow.state == 4) &&
+                    (newRow.state == 3 || newRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `pausing a long gallery mid slice keeps it paused without requeue or retry`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val total = DownloadService.SLICE_PAGE_BUDGET * 2 + 5
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; this.total = total
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "901").absolutePath
+        }
+        val otherRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokS"; title = "T"; state = 0; this.total = 1
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "902").absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(otherRow))
+        val saves = CopyOnWriteArrayList<SaveSnap>()
+        recordSaves(saves)
+        val pageEntered = CountDownLatch(3)
+        val pageRelease = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            pageEntered.countDown()
+            pageRelease.await(15, TimeUnit.SECONDS)
+            server.url("/long/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokS"), anyInt())).thenAnswer { inv ->
+            server.url("/short/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            assertTrue(pageEntered.await(15, TimeUnit.SECONDS))
+            assertTrue(service.pauseDownload(1L))
+            assertEquals(0, longRow.state)
+            pageRelease.countDown()
+            awaitUntil(30_000) { otherRow.state == 3 }
+            awaitUntil(5_000) { service.queuedDownloadIdsInOrder().isEmpty() }
+            Thread.sleep(200)
+
+            assertEquals(0, longRow.state)
+            assertNull(longRow.error)
+            assertEquals(0, longRow.done)
+            assertEquals(3, otherRow.state)
+            val rowSaves = saves.filter { it.id == 1L }
+            assertTrue(rowSaves.none { it.state == 4 }, "pause must never write FAILED: ${rowSaves.map { it.state }}")
+            assertTrue(rowSaves.map { it.done }.zipWithNext().all { (a, b) -> b >= a }, "done must not regress")
+            // 暂停后不再提交第二片（页 budget+1..total）。
+            ((DownloadService.SLICE_PAGE_BUDGET + 1)..total).forEach { p ->
+                verify(galleryLookup, never()).fetchImageUrl(901L, "tokL", p)
+            }
+            // 无自动重试：若排过 scheduleAutoRetry，重试计数已不是第 1 次。
+            assertEquals(1, service.nextAutoRetryAttempt(1L, 0))
+        } finally {
+            pageRelease.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 0 || longRow.state == 3 || longRow.state == 4) &&
+                    (otherRow.state == 3 || otherRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `ban detected in a long gallery slice pauses it without yielding or retrying`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val total = DownloadService.SLICE_PAGE_BUDGET * 2 + 5
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; this.total = total
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "901").absolutePath
+        }
+        val otherRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokS"; title = "T"; state = 0; this.total = 1
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "902").absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(otherRow))
+        val saves = CopyOnWriteArrayList<SaveSnap>()
+        recordSaves(saves)
+        val waitersReady = CountDownLatch(1)
+        org.mockito.Mockito.doAnswer {
+            waitersReady.await(5, TimeUnit.SECONDS)
+            throw com.hippo.anotherviewer.client.exception.SiteException(
+                "Your IP address has been temporarily banned for excessive request rate"
+            )
+        }.`when`(galleryLookup).fetchImageUrl(eq(901L), eq("tokL"), anyInt())
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokS"), anyInt())).thenAnswer { inv ->
+            server.url("/short/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(availability.onDownloadBan(argThatK<String> { it != null && it.contains("banned") })).thenReturn(true)
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            waitersReady.countDown()
+            awaitUntil(30_000) { longRow.error == DownloadService.ERROR_BANNED && otherRow.state == 3 }
+            awaitUntil(5_000) { service.queuedDownloadIdsInOrder().isEmpty() }
+            Thread.sleep(200)
+
+            assertEquals(0, longRow.state)
+            assertEquals(DownloadService.ERROR_BANNED, longRow.error)
+            assertEquals(0, longRow.done)
+            assertEquals(3, otherRow.state)
+            val rowSaves = saves.filter { it.id == 1L }
+            assertTrue(rowSaves.none { it.state == 4 }, "ban must not write FAILED: ${rowSaves.map { it.state }}")
+            assertEquals(1, rowSaves.count { it.state == 1 }, "ban path must not write a yield state=1: ${rowSaves.map { it.state }}")
+            ((DownloadService.SLICE_PAGE_BUDGET + 1)..total).forEach { p ->
+                verify(galleryLookup, never()).fetchImageUrl(901L, "tokL", p)
+            }
+            // 无自动重试：若排过 scheduleAutoRetry，重试计数已不是第 1 次。
+            assertEquals(1, service.nextAutoRetryAttempt(1L, 0))
+        } finally {
+            waitersReady.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 0 || longRow.state == 4) && (otherRow.state == 3 || otherRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `resume counts existing pages from the start and yields only missing pages`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val budget = DownloadService.SLICE_PAGE_BUDGET
+        val total = budget + 10
+        val existing = 5
+        val longDir = java.io.File(java.io.File(tempDir, "downloads"), "901").apply { mkdirs() }
+        (1..existing).forEach { p -> java.io.File(longDir, "%08d.webp".format(p)).writeBytes(ByteArray(16) { 7 }) }
+        val otherRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokS"; title = "T"; state = 0; this.total = 1
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "902").absolutePath
+        }
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; this.total = total
+            downloadDir = longDir.absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(otherRow))
+        val saves = CopyOnWriteArrayList<SaveSnap>()
+        recordSaves(saves)
+        val waitersReady = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            waitersReady.await(5, TimeUnit.SECONDS)
+            server.url("/long/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokS"), anyInt())).thenAnswer { inv ->
+            server.url("/short/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            waitersReady.countDown()
+            awaitUntil(30_000) { longRow.state == 3 && otherRow.state == 3 }
+
+            assertEquals(3, longRow.state)
+            assertEquals(total, longRow.done)
+            assertNull(longRow.error)
+            val rowSaves = saves.filter { it.id == 1L }
+            assertEquals(
+                existing,
+                rowSaves.first { it.state == 2 }.done,
+                "initial done must start from existing pages, not 0",
+            )
+            assertTrue(
+                rowSaves.filter { it.state == 1 }.any { it.done == existing + budget && it.done < total },
+                "expected a mid-way yielded state=1 with existing+budget done: ${rowSaves.map { it.state to it.done }}",
+            )
+            assertTrue(
+                rowSaves.map { it.done }.zipWithNext().all { (a, b) -> b >= a },
+                "done must never regress: ${rowSaves.map { it.done }}",
+            )
+            assertTrue(rowSaves.none { it.state == 4 })
+            assertTrue(rowSaves.all { it.error == null })
+            (1..existing).forEach { p ->
+                verify(galleryLookup, never()).fetchImageUrl(901L, "tokL", p)
+                assertTrue(java.io.File(longDir, "%08d.webp".format(p)).isFile)
+                assertFalse(java.io.File(longDir, "%08d.jpg".format(p)).exists())
+            }
+            ((existing + 1)..total).forEach { p ->
+                verify(galleryLookup, times(1)).fetchImageUrl(901L, "tokL", p)
+                assertTrue(java.io.File(longDir, "%08d.jpg".format(p)).isFile)
+            }
+            assertEquals(total - existing + 1, server.requestCount)
+        } finally {
+            waitersReady.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 3 || longRow.state == 4) && (otherRow.state == 3 || otherRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `long gallery with no waiting tasks runs in one round without yielding`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val total = DownloadService.SLICE_PAGE_BUDGET * 2 + 5
+        val dir = java.io.File(java.io.File(tempDir, "downloads"), "901")
+        val row = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; this.total = total
+            downloadDir = dir.absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(row))
+        val saves = CopyOnWriteArrayList<SaveSnap>()
+        recordSaves(saves)
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            server.url("/long/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            awaitUntil(30_000) { row.state == 3 }
+            assertEquals(3, row.state)
+            assertEquals(total, row.done)
+            assertNull(row.error)
+            val states = saves.filter { it.id == 1L }.map { it.state }
+            // 唯一一次 state=1 写是 startDownload 的入队写；没有等待者时不得再写让出态。
+            assertEquals(1, states.count { it == 1 }, "no yield state=1 write without waiters: $states")
+            assertTrue(states.none { it == 4 })
+            (1..total).forEach { p -> assertTrue(java.io.File(dir, "%08d.jpg".format(p)).isFile) }
+            assertEquals(total, server.requestCount)
+            // 无等待者不让出：不发 state=1 进度帧，也不发失败帧。
+            verify(eventPublisher, never()).publishEvent(argThatK<Any> { event ->
+                event is DownloadProgress && event.gid == 901L && event.state == 1
+            })
+            verify(eventPublisher, never()).publishEvent(argThatK<Any> { event ->
+                event is DownloadProgress && event.gid == 901L && event.state == 4
+            })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `yielding a long gallery does not bump its auto retry counter`() {
+        service.applyGalleryConcurrency(1)
+        `when`(availability.isBlocked()).thenReturn(false)
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        val budget = DownloadService.SLICE_PAGE_BUDGET
+        val longTotal = budget * 2 + 5
+        val longRow = DownloadInfoEntity().apply {
+            id = 1L; gid = 901L; token = "tokL"; title = "T"; state = 0; total = longTotal
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "901").absolutePath
+        }
+        val blockerRow = DownloadInfoEntity().apply {
+            id = 2L; gid = 902L; token = "tokB"; title = "T"; state = 0; total = 1
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "902").absolutePath
+        }
+        `when`(downloadRepository.findById(1L)).thenReturn(Optional.of(longRow))
+        `when`(downloadRepository.findById(2L)).thenReturn(Optional.of(blockerRow))
+        val saves = CopyOnWriteArrayList<SaveSnap>()
+        recordSaves(saves)
+        val waitersReady = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(901L), eq("tokL"), anyInt())).thenAnswer { inv ->
+            waitersReady.await(5, TimeUnit.SECONDS)
+            server.url("/long/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        val blockerHolding = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        `when`(galleryLookup.fetchImageUrl(eq(902L), eq("tokB"), anyInt())).thenAnswer { inv ->
+            blockerHolding.countDown()
+            releaseBlocker.await(15, TimeUnit.SECONDS)
+            server.url("/blocker/${inv.getArgument<Int>(2)}.jpg").toString()
+        }
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+        try {
+            assertTrue(service.startDownload(1L))
+            assertTrue(service.startDownload(2L))
+            waitersReady.countDown()
+            assertTrue(blockerHolding.await(15, TimeUnit.SECONDS))
+
+            awaitUntil(5_000) { service.queuedDownloadIdsInOrder() == listOf(1L) }
+            assertEquals(1, longRow.state)
+            assertEquals(budget, longRow.done)
+            assertNull(longRow.error)
+            assertTrue(saves.filter { it.id == 1L }.none { it.state == 4 })
+            // 让出不递增重试计数：若让出排过 scheduleAutoRetry，这里会拿到第 2 次。
+            assertEquals(1, service.nextAutoRetryAttempt(1L, budget))
+            Thread.sleep(250)
+            // 让出后无自动重试回调整改待跑行。
+            assertEquals(1, longRow.state)
+            assertNull(longRow.error)
+
+            releaseBlocker.countDown()
+            awaitUntil(30_000) { longRow.state == 3 && blockerRow.state == 3 }
+            assertEquals(3, longRow.state)
+            assertEquals(longTotal, longRow.done)
+            assertEquals(3, blockerRow.state)
+            assertEquals(1, blockerRow.done)
+        } finally {
+            waitersReady.countDown()
+            releaseBlocker.countDown()
+            awaitUntil(30_000) {
+                (longRow.state == 3 || longRow.state == 4) && (blockerRow.state == 3 || blockerRow.state == 4)
+            }
+            server.shutdown()
+        }
+    }
+
+    /** 一次 save 落库时的字段快照（行对象随后仍会被继续改写，不能只存引用）。 */
+    private data class SaveSnap(val id: Long, val state: Int, val done: Int, val error: String?)
+
+    /** 记录每次 save 落库的字段快照（写来自 worker/persister 线程，用线程安全列表）。 */
+    private fun recordSaves(sink: CopyOnWriteArrayList<SaveSnap>) {
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { inv ->
+            val e = inv.getArgument<DownloadInfoEntity>(0)
+            sink.add(SaveSnap(e.id, e.state, e.done, e.error))
+            e
         }
     }
 
