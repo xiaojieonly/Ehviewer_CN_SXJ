@@ -17,6 +17,7 @@
 package com.hippo.anotherviewer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import android.database.Cursor;
@@ -287,6 +288,57 @@ public class SiteDbSchemaV8Test {
         assertEquals(2, loaded.spanGroupIndex);
         assertEquals(4, loaded.favoriteSlot);
         assertEquals("favName", loaded.favoriteName);
+    }
+
+    @Test
+    public void testDownloadAutoColumnRoundTrip() {
+        SQLiteDatabase db = newDb();
+        DaoMaster.createAllTables(new StandardDatabase(db), false);
+        DaoSession session = new DaoMaster(new StandardDatabase(db)).newSession();
+
+        // true = server-side subscription auto-enqueue (only produced internally).
+        DownloadInfo auto = new DownloadInfo();
+        auto.gid = 1001;
+        auto.title = "auto-enqueued";
+        auto.state = DownloadInfo.STATE_WAIT;
+        auto.time = 1000;
+        auto.setAuto(true);
+        session.getDownloadsDao().insert(auto);
+
+        // false = manual / device-initiated / legacy row default.
+        DownloadInfo manual = new DownloadInfo();
+        manual.gid = 1002;
+        manual.title = "manual";
+        manual.state = DownloadInfo.STATE_WAIT;
+        manual.time = 1001;
+        manual.setAuto(false);
+        session.getDownloadsDao().insert(manual);
+
+        // load() goes through the single-entity cursor read (all-args constructor path).
+        assertTrue(session.getDownloadsDao().load(1001L).getAuto());
+        assertFalse(session.getDownloadsDao().load(1002L).getAuto());
+
+        // queryBuilder().list() goes through the cursor-offset read path; both map AUTO.
+        List<DownloadInfo> all = session.getDownloadsDao().queryBuilder().list();
+        assertEquals(2, all.size());
+        boolean sawAuto = false;
+        boolean sawManual = false;
+        for (DownloadInfo d : all) {
+            if (d.getGid() == 1001L) {
+                assertTrue(d.getAuto());
+                sawAuto = true;
+            } else if (d.getGid() == 1002L) {
+                assertFalse(d.getAuto());
+                sawManual = true;
+            }
+        }
+        assertTrue(sawAuto && sawManual);
+
+        // update() re-binds AUTO through the same insert/update statement binding.
+        DownloadInfo loadedAuto = session.getDownloadsDao().load(1001L);
+        loadedAuto.setAuto(false);
+        session.getDownloadsDao().update(loadedAuto);
+        assertFalse(session.getDownloadsDao().load(1001L).getAuto());
     }
 
     @Test
