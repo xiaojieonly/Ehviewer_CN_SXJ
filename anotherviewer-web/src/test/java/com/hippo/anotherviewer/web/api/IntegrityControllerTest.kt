@@ -26,6 +26,7 @@ import com.hippo.anotherviewer.web.service.storage.StorageProfileService
 import com.hippo.anotherviewer.web.service.storage.StorageTuning
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -51,6 +52,7 @@ import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 
 /**
@@ -194,6 +196,17 @@ class IntegrityControllerTest {
 
     private fun walkTopDownDelete(path: Path) {
         Files.walk(path).sorted(java.util.Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
+
+    /** 兜底清理：即使某用例失败，也不把活跃 REVERIFY 任务泄漏给共享单例 JobService 的后续用例。 */
+    @AfterEach
+    fun awaitReverifyIdle() {
+        if (jobService.activeJob(JobType.REVERIFY) == null) return
+        postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
+        val deadline = System.currentTimeMillis() + 12_000
+        while (jobService.activeJob(JobType.REVERIFY) != null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        val lingering = jobService.activeJob(JobType.REVERIFY)
+        if (lingering != null) error("REVERIFY 活跃任务未在时限内释放: jobId=${lingering.jobId}")
     }
 
     // ── fixtures ─────────────────────────────────────────────────
@@ -623,10 +636,11 @@ class IntegrityControllerTest {
 
     /**
      * P2-1 回归（并发压力钉）：活跃任务运行期间的每一轮并发 409 冲突提交，
-     * 都不得让随后（及同时）打向活跃任务的中断旗标丢失——修复后的提交路径
+     * 都不得让随后打向活跃任务的中断旗标丢失——修复后的提交路径
      * 完全不触碰旗标槽（槽由 submit 的同步 prep 在护栏确认活跃之后占据）。
-     * 断言：无论冲突提交与中断如何交错，任务必须以 interrupted=true 收场
-     * （若旗标被孤儿化，任务会跑满 10s 兜底并返回 interrupted=false）。
+     * 断言：冲突提交全部 409 CONFLICT（不吞断言），且任务必须以
+     * interrupted=true 收场（若旗标被孤儿化，任务会跑满 10s 兜底并返回
+     * interrupted=false）。
      */
     @Test
     fun `concurrent conflicting submits never orphan the active task interrupt flag`() {
@@ -644,21 +658,31 @@ class IntegrityControllerTest {
                 .andReturn()
             val jobId = ObjectMapper().readTree(submit.response.contentAsString).get("jobId").asText()
 
-            // 冲突提交（409）与中断同时开火。
-            val conflicts = (1..6).map {
-                Thread {
-                    runCatching {
+            // 活跃任务运行期间（stub 正等 cancel）并发 6 个冲突提交；先 join 全部线程
+            // 确保 409 都落在旧任务仍活跃时，再投递中断。失败写入线程安全集合，不吞。
+            val failures = CopyOnWriteArrayList<Throwable>()
+            val conflicts = (1..6).map { index ->
+                Thread({
+                    try {
                         postJson("/api/v1/integrity/reverify/$gid", null)
                             .andExpect(status().isConflict)
                             .andExpect(jsonPath("$.error.code").value("CONFLICT"))
+                    } catch (t: Throwable) {
+                        failures.add(AssertionError("${Thread.currentThread().name}: ${t.message}", t))
                     }
-                }
+                }, "conflict-$round-$index")
             }
             conflicts.forEach { it.start() }
+            conflicts.forEach { it.join() }
+            assertTrue(
+                failures.isEmpty(),
+                "round $round: 冲突提交应全部 409 CONFLICT，实际失败: " +
+                    failures.joinToString("; ") { it.message ?: it.javaClass.simpleName },
+            )
+
             postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
                 .andExpect(status().isAccepted)
                 .andExpect(jsonPath("$.jobId").value(jobId))
-            conflicts.forEach { it.join() }
 
             val job = awaitJobCompleted(jobId)
             assertEquals(
@@ -683,12 +707,14 @@ class IntegrityControllerTest {
             val first = postJson("/api/v1/integrity/reverify/6205", null)
                 .andExpect(status().isAccepted)
                 .andReturn()
-            val jobId = ObjectMapper().readTree(first.response.contentAsString).get("jobId").asText()
-            awaitJobCompleted(jobId)
+            val firstId = ObjectMapper().readTree(first.response.contentAsString).get("jobId").asText()
+            awaitJobCompleted(firstId)
             // 一点不歇：COMPLETED 已经可见，下一次提交必须立刻能进。
-            postJson("/api/v1/integrity/reverify/6205", null)
+            val second = postJson("/api/v1/integrity/reverify/6205", null)
                 .andExpect(status().isAccepted)
                 .andReturn()
+            val secondId = ObjectMapper().readTree(second.response.contentAsString).get("jobId").asText()
+            awaitJobCompleted(secondId)
         }
     }
 
