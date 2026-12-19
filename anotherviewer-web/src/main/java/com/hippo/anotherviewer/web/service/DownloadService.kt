@@ -8,10 +8,12 @@ import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.*
 import com.hippo.anotherviewer.web.entity.DownloadInfoEntity
 import com.hippo.anotherviewer.web.entity.DownloadLabelEntity
+import com.hippo.anotherviewer.web.entity.SubscriptionMetaEntity
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository.TitleProjection
 import com.hippo.anotherviewer.web.repository.DownloadLabelRepository
 import com.hippo.anotherviewer.web.repository.PageFileHashRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionMetaRepository
 import com.hippo.anotherviewer.web.service.integrity.PageHashWriter
 import com.hippo.anotherviewer.web.service.integrity.RepairLogService
 import com.hippo.anotherviewer.web.service.integrity.RepairResult
@@ -107,6 +109,9 @@ class DownloadService(
     private val governor: com.hippo.anotherviewer.web.crawler.EhTrafficGovernor? = null,
     // 本地抓取审计流水（JSONL）：下载开始/结束事件，供事后 review。
     private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
+    // 订阅元数据缓存：入队时把 subscription_meta 已知的分类/标题等补进下载行，
+    // 避免排队/失败行长期 category=0。可空仅为既有直构测试兼容；Spring 注入真实 bean。
+    private val subscriptionMetaRepository: SubscriptionMetaRepository? = null,
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(DownloadService::class.java)
 
@@ -660,18 +665,27 @@ class DownloadService(
         // 标记（done>0 / Download incomplete / banned）会丢失。让出重入队例外：
         // forcedPriority 覆盖为 PRIORITY_NEW（+ 新序号）排到所有等待者之后。
         val priority = forcedPriority ?: queuePriority(entity)
+        // 入队即把订阅缓存里已知的元数据带进下载行（排队/失败行不再长期 category=0）。
+        // 只读本地 subscription_meta、不发网络；查询失败或无缓存均不影响入队。
+        val subMeta = if (subscriptionMetaRepository != null && needsSubscriptionMeta(entity)) {
+            runCatching { subscriptionMetaRepository?.findByGid(entity.gid) }.getOrNull()
+        } else {
+            null
+        }
         if (yieldResume) {
             // 让出后行可能已被并发暂停(0)/取消(4)/删除：条件写，状态已变则跳过整次保存。
             updateEntity(id, skipIf = { e -> e.state != 1 && e.state != 2 }) {
                 it.state = 1
                 it.error = null
                 if (it.downloadDir != downloadDir.path) it.downloadDir = downloadDir.path
+                if (subMeta != null) applySubscriptionMeta(it, subMeta)
             }
         } else {
             updateEntity(id) {
                 it.state = 1
                 it.error = null
                 if (it.downloadDir != downloadDir.path) it.downloadDir = downloadDir.path
+                if (subMeta != null) applySubscriptionMeta(it, subMeta)
             }
         }
 
@@ -701,6 +715,33 @@ class DownloadService(
             return false
         }
         return true
+    }
+
+    private fun needsSubscriptionMeta(e: DownloadInfoEntity): Boolean =
+        e.category == 0 || e.title.isNullOrBlank() || e.titleJpn.isNullOrBlank() ||
+            e.thumb.isNullOrBlank() || e.uploader.isNullOrBlank() || e.posted.isNullOrBlank() ||
+            e.simpleLanguage.isNullOrBlank() || e.simpleTags.isNullOrBlank() ||
+            e.pages <= 0 || e.rating == 0f || e.token.isNullOrBlank()
+
+    /**
+     * 入队即用订阅缓存 [meta] 补齐下载行缺失元数据：只补空位/0，不覆盖已有真值；
+     * 标题遵守打码不落库口径。下载详情页回填（runDownload 的 needsMeta 分支）
+     * 仍是更权威的全量来源，这里只保证排队/失败行在排查整理时已有分类等信息。
+     */
+    private fun applySubscriptionMeta(target: DownloadInfoEntity, meta: SubscriptionMetaEntity) {
+        meta.token?.takeIf { it.isNotBlank() }?.let { if (target.token.isNullOrBlank()) target.token = it }
+        meta.title?.takeIf { it.isNotBlank() && !PrivacyMaskFilter.isMaskedTitle(it) }?.let { t ->
+            if (target.title.isNullOrBlank() || PrivacyMaskFilter.isMaskedTitle(target.title)) target.title = t
+        }
+        meta.titleJpn?.takeIf { it.isNotBlank() }?.let { if (target.titleJpn.isNullOrBlank()) target.titleJpn = it }
+        meta.thumb?.takeIf { it.isNotBlank() }?.let { if (target.thumb.isNullOrBlank()) target.thumb = it }
+        meta.uploader?.takeIf { it.isNotBlank() }?.let { if (target.uploader.isNullOrBlank()) target.uploader = it }
+        meta.posted?.takeIf { it.isNotBlank() }?.let { if (target.posted.isNullOrBlank()) target.posted = it }
+        meta.simpleLanguage?.takeIf { it.isNotBlank() }?.let { if (target.simpleLanguage.isNullOrBlank()) target.simpleLanguage = it }
+        meta.simpleTags?.takeIf { it.isNotBlank() }?.let { if (target.simpleTags.isNullOrBlank()) target.simpleTags = it }
+        if (target.category == 0 && meta.category != 0) target.category = meta.category
+        if (target.rating == 0f && meta.rating != 0f) target.rating = meta.rating
+        if (target.pages <= 0 && meta.pages > 0) target.pages = meta.pages
     }
 
     fun pauseDownload(id: Long): Boolean {

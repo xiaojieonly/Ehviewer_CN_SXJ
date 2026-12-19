@@ -10,9 +10,11 @@ import com.hippo.anotherviewer.web.dto.DownloadProgress
 import com.hippo.anotherviewer.web.entity.DownloadInfoEntity
 import com.hippo.anotherviewer.web.entity.PageFileHashEntity
 import com.hippo.anotherviewer.web.entity.PageFileHashId
+import com.hippo.anotherviewer.web.entity.SubscriptionMetaEntity
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.DownloadLabelRepository
 import com.hippo.anotherviewer.web.repository.PageFileHashRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionMetaRepository
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -68,6 +70,7 @@ class DownloadServiceTest {
     private lateinit var downloadDirIndex: DownloadDirIndex
     private lateinit var historyRepository: com.hippo.anotherviewer.web.repository.HistoryInfoRepository
     private lateinit var pageFileHashRepository: PageFileHashRepository
+    private lateinit var subscriptionMetaRepository: SubscriptionMetaRepository
     private lateinit var galleryLookup: GalleryLookupService
     private lateinit var sessionManager: SiteSessionManager
     private lateinit var hashStore: ConcurrentHashMap<PageFileHashId, PageFileHashEntity>
@@ -94,6 +97,7 @@ class DownloadServiceTest {
                 e
             }
         }
+        subscriptionMetaRepository = mock(SubscriptionMetaRepository::class.java)
         galleryLookup = mock(GalleryLookupService::class.java)
         sessionManager = mock(SiteSessionManager::class.java)
         // v4（WP3）：回收站根 = {dataDir}/trash——dataDir 指到 @TempDir，删除路径的事件
@@ -117,6 +121,7 @@ class DownloadServiceTest {
             historyRepository,
             stubProvider("test-user"),
             pageFileHashRepository,
+            subscriptionMetaRepository = subscriptionMetaRepository,
         )
     }
 
@@ -1269,6 +1274,52 @@ class DownloadServiceTest {
     }
 
     // ── 启动恢复：部署/重启后 DB 里残留的僵尸排队行（2026-12-10 线上实测） ──
+
+    @Test
+    fun `startDownload enqueues with subscription meta metadata before download runs`() {
+        val gid = 7001L
+        val row = DownloadInfoEntity().apply {
+            id = 71L
+            this.gid = gid
+            token = "tok"
+            title = "Existing"
+            state = 0
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), gid.toString()).absolutePath
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(71L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val meta = SubscriptionMetaEntity().apply {
+            this.gid = gid
+            token = "tok"
+            title = "Meta Title"
+            titleJpn = "JPN"
+            thumb = "th"
+            uploader = "up"
+            posted = "2026-12-19"
+            rating = 4.5f
+            pages = 123
+            simpleTags = "x:y"
+            category = 7
+            simpleLanguage = "zh"
+        }
+        `when`(subscriptionMetaRepository.findByGid(gid)).thenReturn(meta)
+
+        assertTrue(service.startDownload(71L))
+
+        // 入队写库（state=1）同一事务里即从订阅缓存补齐元数据，排队/失败行不再 category=0。
+        assertEquals(7, row.category)
+        assertEquals("up", row.uploader)
+        assertEquals("2026-12-19", row.posted)
+        assertEquals(123, row.pages)
+        assertEquals(4.5f, row.rating)
+        assertEquals("x:y", row.simpleTags)
+        assertEquals("JPN", row.titleJpn)
+        assertEquals("th", row.thumb)
+        assertEquals("zh", row.simpleLanguage)
+        // 已有真实标题不被订阅缓存覆盖（只补空位/0）。
+        assertEquals("Existing", row.title)
+    }
 
     @Test
     fun `startup recovery re-enqueues rows stuck in queued state`() {
