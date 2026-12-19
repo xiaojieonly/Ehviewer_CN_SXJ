@@ -1294,6 +1294,16 @@ class DownloadService(
                     val done = downloadRepository.findById(task.id).map { it.done }.orElse(0)
                     publishProgress(task, 0, done, 0)
                     scheduleResumeAfterBan()
+                } else if (task.shutdownRequested.get()) {
+                    // 关停中断逃逸到兜底异常（如 sleep/IO 中断）：按关停暂停落标记而非失败，
+                    // 重启由启动恢复自动续跑，不能写成 state=4 导致恢复筛选漏掉。
+                    progressPersister.flush(task.id)
+                    updateEntity(task.id) {
+                        it.state = 0
+                        it.error = ERROR_SHUTDOWN_PAUSED
+                    }
+                    val done = downloadRepository.findById(task.id).map { it.done }.orElse(0)
+                    publishProgress(task, 0, done, 0)
                 } else {
                     updateEntity(task.id) {
                         it.state = 4
@@ -1428,9 +1438,13 @@ class DownloadService(
 
         // 画廊级节奏：批量下载也要按「一分钟一部」的真人节奏错开开始。
         if (governor?.acquireGallery(task.gid) == false) {
+            // 关停时 workerPool.shutdownNow 会中断节奏等待：按关停暂停落标记，重启自动续跑；
+            // 普通中断保留旧文案（用户暂停语义，启动恢复不自动拉起）。
+            val shutdown = task.shutdownRequested.get()
+            progressPersister.flush(task.id)
             updateEntity(task.id) {
                 it.state = 0
-                it.error = "crawl pacing interrupted"
+                it.error = if (shutdown) ERROR_SHUTDOWN_PAUSED else "crawl pacing interrupted"
             }
             publishProgress(task, 0, 0, 0)
             return false

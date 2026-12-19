@@ -36,7 +36,9 @@ class DownloadController(
 
     @PostMapping("/add")
     fun addDownload(@Valid @RequestBody request: DownloadAddRequest): ResponseEntity<Boolean> {
-        return ResponseEntity.ok(downloadService.addDownload(request))
+        // HTTP 交互入口恒为用户手动：auto 只允许由服务端订阅自动入队路径（Subscription*Service）
+        // 在服务内部显式置 true，不信任客户端请求体里的 auto，避免持 token 客户端自标订阅来源。
+        return ResponseEntity.ok(downloadService.addDownload(request.copy(auto = false)))
     }
 
     @PostMapping("/start/{id}")
