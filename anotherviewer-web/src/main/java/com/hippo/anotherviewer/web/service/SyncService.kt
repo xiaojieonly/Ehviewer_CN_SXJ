@@ -1164,6 +1164,8 @@ class SyncService(
         entity.pages = dto.pages
         entity.state = dto.state
         entity.legacy = dto.legacy
+        // 旧 App/历史行不带 auto（null）：保留服务端已判定的来源，不用 false 覆盖订阅自动标记。
+        dto.auto?.let { entity.auto = it }
         entity.total = dto.total
         entity.done = dto.finished
         entity.time = dto.time
@@ -1312,7 +1314,7 @@ class SyncService(
         simpleTags = simpleTags, thumbWidth = thumbWidth, thumbHeight = thumbHeight,
         spanSize = spanSize, spanIndex = spanIndex, spanGroupIndex = spanGroupIndex,
         favoriteSlot = favoriteSlot, favoriteName = favoriteName, pages = pages,
-        state = state, legacy = legacy, total = total, finished = done,
+        state = state, legacy = legacy, auto = auto, total = total, finished = done,
         label = labelNames[label], time = time, lastModified = lastModified, deviceId = writerDeviceId,
         deleted = deleted,
     )

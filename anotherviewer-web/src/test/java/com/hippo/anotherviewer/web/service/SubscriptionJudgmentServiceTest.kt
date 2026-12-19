@@ -143,6 +143,7 @@ class SubscriptionJudgmentServiceTest {
             posted = null,
             uploader = null,
             rating = 0f,
+            auto = true,
         )
         `when`(downloadService.addDownload(request)).thenReturn(true)
         val downloadRow = DownloadInfoEntity().apply { id = 42; gid = 4400001 }

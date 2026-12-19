@@ -391,6 +391,7 @@ class SubscriptionBackfillService(
                 title = info.title,
                 thumb = info.thumb,
                 label = rule.label,
+                auto = true,
             ),
         )
         val rowId: Long = (

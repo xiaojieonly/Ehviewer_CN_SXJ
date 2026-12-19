@@ -249,6 +249,7 @@ class SubscriptionMetaCacheService(
                 title = info.title,
                 thumb = info.thumb,
                 label = rule.label,
+                auto = true,
             ),
         )
         val rowId: Long = (

@@ -124,6 +124,8 @@ data class SyncDownloadDto(
     val pages: Int = 0,
     val state: Int = 0,
     val legacy: Int = 0,
+    /** 入队来源：true=订阅/服务端自动，false=手动；旧 App/历史缺省 null，服务端保留原值不覆盖。 */
+    val auto: Boolean? = null,
     val time: Long = 0,
     val label: String? = null,
     val total: Int = 0,

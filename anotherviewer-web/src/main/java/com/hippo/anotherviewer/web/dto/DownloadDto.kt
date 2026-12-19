@@ -71,7 +71,12 @@ data class DownloadAddRequest(
     @field:Size(max = 256, message = "uploader must be at most 256 characters")
     val uploader: String? = null,
     @field:Min(0, message = "rating must be non-negative")
-    val rating: Float = 0f
+    val rating: Float = 0f,
+    /**
+     * 入队来源：true=订阅/规则自动下载；false=用户手动。旧客户端/历史请求不带该字段，
+     * 缺省 null，服务端按手动（false）落库；订阅自动入队由服务端调用方显式传 true。
+     */
+    val auto: Boolean? = null
 )
 
 data class DownloadLabelRequest(

@@ -559,6 +559,7 @@ class DownloadService(
                 total = 0
                 done = 0
                 label = request.label
+                auto = request.auto ?: false
                 downloadDir = downloadPath.absolutePath
                 time = now
                 // A7-1 stamping：新行当场落属主与同步水位（请求线程才有 SecurityContext，
@@ -571,6 +572,7 @@ class DownloadService(
                 title = safeTitle
                 thumb = request.thumb
                 label = request.label
+                auto = request.auto ?: false
                 state = 0
                 total = 0
                 done = 0

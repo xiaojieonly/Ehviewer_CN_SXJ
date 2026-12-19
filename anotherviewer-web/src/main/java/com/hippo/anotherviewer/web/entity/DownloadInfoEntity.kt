@@ -54,4 +54,12 @@ class DownloadInfoEntity : GalleryInfoBase() {
 
     @Column(length = 1024)
     var downloadDir: String? = null
+
+    /**
+     * 入队来源：true=订阅/服务端规则自动下载；false=用户手动、App/设备推送、导入或历史行。
+     * 仅由服务端按调用路径写入（HTTP 交互添加/订阅自动入队/同步合并）；旧端与历史数据
+     * 缺省 false（手动）。列名 is_auto，SQLite NOT NULL 带默认值以兼容 ddl-auto=update 加列。
+     */
+    @Column(name = "is_auto", nullable = false, columnDefinition = "integer default 0")
+    var auto: Boolean = false
 }

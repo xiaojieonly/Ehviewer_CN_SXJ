@@ -305,6 +305,7 @@ class SubscriptionRefreshService(
             title = info.title,
             thumb = info.thumb,
             label = rule.label,
+            auto = true,
         )
         val added = downloadService.addDownload(request)
         // addDownload 对活行返回 false（gid 幂等）：行已存在则直接取其 id。

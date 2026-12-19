@@ -211,6 +211,7 @@ class SubscriptionJudgmentService(
                 posted = null,
                 uploader = null,
                 rating = row.rating,
+                auto = true,
             )
             val added = runCatching { downloadService.addDownload(request) }.getOrDefault(false)
             val existing = downloadInfoRepository.findByGid(row.gid)
