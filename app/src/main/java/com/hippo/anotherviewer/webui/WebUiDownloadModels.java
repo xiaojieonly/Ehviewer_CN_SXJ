@@ -36,6 +36,8 @@ public final class WebUiDownloadModels {
         @Nullable
         public String thumb;
         public int label;
+        /** 入队来源：App 远程下载为用户手动，恒 false；订阅自动只发生在服务端。 */
+        public boolean auto = false;
     }
 
     /** Item of GET /api/v1/download/list. Only fields the client consumes. */

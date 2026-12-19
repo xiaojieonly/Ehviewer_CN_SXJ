@@ -48,6 +48,8 @@ public final class WebUiUploadModels {
         public int pages;
         public int label;
         public boolean force;
+        /** 入队来源：设备推送的下载为用户手动，恒 false；订阅自动只发生在服务端。 */
+        public boolean auto = false;
     }
 
     /** PUT /api/v1/download/upload/{gid} response; existingPages drive resume. */

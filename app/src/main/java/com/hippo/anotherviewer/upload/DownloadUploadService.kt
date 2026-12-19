@@ -321,6 +321,8 @@ class DownloadUploadService : Service() {
             simpleTags = info.simpleTags?.joinToString(", ")
             pages = spiderInfo.pages
             force = false
+            // 设备侧推送上传属于用户手动下载；订阅自动入队只发生在服务端。
+            auto = false
         }
 
         val initResponse = try {
