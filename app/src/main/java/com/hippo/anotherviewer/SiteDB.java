@@ -356,6 +356,8 @@ public class SiteDB {
                 addColumn(db, "HISTORY", "PAGE", "INTEGER NOT NULL DEFAULT 0");
             case 9: // 9 to 10, add page_file_hash side table (file-integrity baseline, plan 2026-09-19 A1)
                 createPageFileHash(db);
+            case 10: // 10 to 11, add AUTO source column to DOWNLOADS (subscription auto vs manual; default 0=manual/legacy)
+                addColumn(db, "DOWNLOADS", "AUTO", "INTEGER NOT NULL DEFAULT 0");
         }
     }
 

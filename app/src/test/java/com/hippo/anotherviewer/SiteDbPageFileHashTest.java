@@ -55,8 +55,9 @@ import java.util.Locale;
  *   <li>{@link PageHashStore} runs the full chain on an upgraded database:
  *       upsert → query → verify/bad marking → overwrite reset → delete;</li>
  *   <li>both real open paths get it: a fresh install (DBOpenHelper.onCreate)
- *       and an existing v9 database file upgraded through the new helper
- *       version, with pre-existing rows and the user_version bump surviving.</li>
+ *       and an existing v10 database file upgraded through the new helper
+ *       version (v10→v11 adds DOWNLOADS.AUTO), with pre-existing rows and the
+ *       user_version bump surviving.</li>
  * </ul>
  */
 // application 强制为朴素 Application：二进制资源模式下 manifest 的
@@ -84,6 +85,32 @@ public class SiteDbPageFileHashTest {
                     "\"SIMPLE_LANGUAGE\" TEXT," +
                     "\"MODE\" INTEGER NOT NULL ," +
                     "\"TIME\" INTEGER NOT NULL );";
+
+    /** Minimal pre-AUTO DOWNLOADS (SiteDB v10 / greenDAO v9): case 10 ALTERs it. */
+    private static final String V10_DOWNLOADS =
+            "CREATE TABLE \"DOWNLOADS\" (" +
+                    "\"GID\" INTEGER PRIMARY KEY NOT NULL ," +
+                    "\"TITLE\" TEXT," +
+                    "\"CATEGORY\" INTEGER NOT NULL ," +
+                    "\"RATING\" REAL NOT NULL ," +
+                    "\"STATE\" INTEGER NOT NULL ," +
+                    "\"LEGACY\" INTEGER NOT NULL ," +
+                    "\"TIME\" INTEGER NOT NULL );";
+
+    /** page_file_hash side table DDL (mirrors SiteDB.createPageFileHash). */
+    private static final String PAGE_FILE_HASH_DDL =
+            "CREATE TABLE IF NOT EXISTS \"page_file_hash\" (" +
+                    "\"gid\" INTEGER NOT NULL ," +
+                    "\"page\" INTEGER NOT NULL ," +
+                    "\"ext\" TEXT NOT NULL DEFAULT '' ," +
+                    "\"size\" INTEGER NOT NULL DEFAULT 0 ," +
+                    "\"hash\" TEXT NOT NULL DEFAULT '' ," +
+                    "\"algo\" TEXT NOT NULL DEFAULT 'sha256' ," +
+                    "\"origin\" TEXT NOT NULL DEFAULT 'downloader' ," +
+                    "\"created_at\" INTEGER NOT NULL DEFAULT 0 ," +
+                    "\"last_verified_at\" INTEGER ," +
+                    "\"verdict\" TEXT," +
+                    "PRIMARY KEY (\"gid\", \"page\"));";
 
     private static final List<String> PAGE_FILE_HASH_COLUMNS = Arrays.asList(
             "gid", "page", "ext", "size", "hash", "algo", "origin",
@@ -319,25 +346,34 @@ public class SiteDbPageFileHashTest {
     }
 
     @Test
-    public void testExistingV9FileUpgradesThroughOpenHelper() {
+    public void testExistingV10FileUpgradesThroughOpenHelper() {
         Context context = RuntimeEnvironment.application;
         // The database file survives between test methods in this JVM; clear
-        // any leftover so the old v9 helper below does not see a downgrade.
+        // any leftover so the v10 fixture below does not see a downgrade.
         context.deleteDatabase("eh.db");
 
-        // Simulate the pre-side-table install: a greenDAO-only v9 database
-        // file, declared at SCHEMA_VERSION by the old helper.
-        DaoMaster.OpenHelper oldHelper = new DaoMaster.OpenHelper(context, "eh.db", null) {
-        };
-        SQLiteDatabase oldDb = oldHelper.getWritableDatabase();
-        assertEquals(DaoMaster.SCHEMA_VERSION, oldDb.getVersion());
-        oldDb.execSQL("INSERT INTO \"QUICK_SEARCH\" " +
-                "(NAME, MODE, CATEGORY, KEYWORD, ADVANCE_SEARCH, MIN_RATING, PAGE_FROM, PAGE_TO, TIME) " +
-                "VALUES ('kw', 0, 1, 'tag', 0, 0, -1, -1, 1000)");
-        oldHelper.close();
+        // Simulate the previous released SiteDB file (user_version 10): the
+        // greenDAO v9 schema plus the page_file_hash side table, but before
+        // the DOWNLOADS.AUTO source column. The fixture is minimal because
+        // DBOpenHelper.onUpgrade(10 -> 11) only migrates DOWNLOADS and
+        // SiteDB.initialize does not read user tables.
+        String dbPath = context.getDatabasePath("eh.db").getPath();
+        context.getDatabasePath("eh.db").getParentFile().mkdirs();
+        SQLiteDatabase oldDb = SQLiteDatabase.openOrCreateDatabase(dbPath, null);
+        try {
+            oldDb.execSQL(V10_DOWNLOADS);
+            oldDb.execSQL(PAGE_FILE_HASH_DDL);
+            oldDb.execSQL("INSERT INTO \"DOWNLOADS\" " +
+                    "(GID, TITLE, CATEGORY, RATING, STATE, LEGACY, TIME) " +
+                    "VALUES (42, 'old', 0, 3.5, 3, 0, 1000)");
+            oldDb.setVersion(10);
+        } finally {
+            oldDb.close();
+        }
 
-        // The new helper declares DB_VERSION: opening the same file must run
-        // upgradeDB(9) and land at v10 with the side table ready.
+        // Opening through the real DBOpenHelper runs upgradeDB(10): case 10
+        // adds DOWNLOADS.AUTO, legacy rows default to manual (0), the side
+        // table and existing data survive, and user_version lands on DB_VERSION.
         SiteDB.initialize(context);
 
         String hash = hexHash('9', 'e');
@@ -345,19 +381,19 @@ public class SiteDbPageFileHashTest {
         assertNotNull(PageHashStore.queryPage(21, 0));
 
         SQLiteDatabase reopened = SQLiteDatabase.openDatabase(
-                context.getDatabasePath("eh.db").getPath(), null,
-                SQLiteDatabase.NO_LOCALIZED_COLLATORS);
+                dbPath, null, SQLiteDatabase.NO_LOCALIZED_COLLATORS);
         try {
             try (Cursor cursor = reopened.rawQuery("PRAGMA user_version", null)) {
                 assertTrue(cursor.moveToFirst());
                 assertEquals(SiteDB.DB_VERSION, cursor.getInt(0));
             }
-            // Pre-existing rows survive the upgrade untouched.
+            assertTrue(columns(reopened, "DOWNLOADS").contains("AUTO"));
+            // Pre-existing download rows survive and default to manual source.
             try (Cursor cursor = reopened.rawQuery(
-                    "SELECT NAME, TIME FROM \"QUICK_SEARCH\"", null)) {
+                    "SELECT TITLE, AUTO FROM \"DOWNLOADS\" WHERE GID=42", null)) {
                 assertTrue(cursor.moveToFirst());
-                assertEquals("kw", cursor.getString(0));
-                assertEquals(1000, cursor.getLong(1));
+                assertEquals("old", cursor.getString(0));
+                assertEquals(0, cursor.getInt(1));
             }
             assertTableExists(reopened, PageHashStore.TABLE);
         } finally {

@@ -45,6 +45,8 @@ public class DownloadInfo extends GalleryInfo {
 	public long speed;
 	public long remaining;
 	public int downloaded;
+	/** 入队来源：true=订阅/服务端自动，false=用户手动/设备推送/历史行。greenDAO 列 AUTO。 */
+	public boolean auto;
 
 
 	@Generated
@@ -60,7 +62,7 @@ public class DownloadInfo extends GalleryInfo {
 			String posted, String uploader, float rating, String simpleLanguage, int state, int legacy, long time,
 			String label, String archiveUri, int finished, int total, long fileSize, long lastModified,
 			boolean rated, String[] simpleTags, int pages, int thumbWidth, int thumbHeight, int spanSize,
-			int spanIndex, int spanGroupIndex, int favoriteSlot, String favoriteName) {
+			int spanIndex, int spanGroupIndex, int favoriteSlot, String favoriteName, boolean auto) {
 		this.gid = gid;
 		this.token = token;
 		this.title = title;
@@ -90,6 +92,7 @@ public class DownloadInfo extends GalleryInfo {
 		this.spanGroupIndex = spanGroupIndex;
 		this.favoriteSlot = favoriteSlot;
 		this.favoriteName = favoriteName;
+		this.auto = auto;
 	}
 
 	public long getGid() {
@@ -250,6 +253,14 @@ public class DownloadInfo extends GalleryInfo {
 
 	public void setRated(boolean rated) {
 		this.rated = rated;
+	}
+
+	public boolean getAuto() {
+		return auto;
+	}
+
+	public void setAuto(boolean auto) {
+		this.auto = auto;
 	}
 
 	public String[] getSimpleTags() {

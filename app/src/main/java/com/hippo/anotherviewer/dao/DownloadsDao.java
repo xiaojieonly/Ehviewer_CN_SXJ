@@ -62,7 +62,8 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
                 "\"SPAN_INDEX\" INTEGER NOT NULL ," + // 25: spanIndex
                 "\"SPAN_GROUP_INDEX\" INTEGER NOT NULL ," + // 26: spanGroupIndex
                 "\"FAVORITE_SLOT\" INTEGER NOT NULL ," + // 27: favoriteSlot
-                "\"FAVORITE_NAME\" TEXT);"); // 28: favoriteName
+                "\"FAVORITE_NAME\" TEXT," + // 28: favoriteName
+                "\"AUTO\" INTEGER NOT NULL DEFAULT 0);"); // 29: auto
     }
 
     /**
@@ -149,6 +150,7 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
         if (favoriteName != null) {
             stmt.bindString(29, favoriteName);
         }
+        stmt.bindLong(30, entity.getAuto() ? 1L : 0L);
     }
 
     @Override
@@ -227,6 +229,7 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
         if (favoriteName != null) {
             stmt.bindString(29, favoriteName);
         }
+        stmt.bindLong(30, entity.getAuto() ? 1L : 0L);
     }
 
     @Override
@@ -260,7 +263,8 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
             cursor.getInt(offset + 25), // spanIndex
             cursor.getInt(offset + 26), // spanGroupIndex
             cursor.getInt(offset + 27), // favoriteSlot
-            cursor.isNull(offset + 28) ? null : cursor.getString(offset + 28) // favoriteName
+            cursor.isNull(offset + 28) ? null : cursor.getString(offset + 28), // favoriteName
+            cursor.getInt(offset + 29) != 0 // auto
         );
         return entity;
     }
@@ -304,6 +308,7 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
         public final static Property SpanGroupIndex = new Property(26, int.class, "spanGroupIndex", false, "SPAN_GROUP_INDEX");
         public final static Property FavoriteSlot = new Property(27, int.class, "favoriteSlot", false, "FAVORITE_SLOT");
         public final static Property FavoriteName = new Property(28, String.class, "favoriteName", false, "FAVORITE_NAME");
+        public final static Property Auto = new Property(29, boolean.class, "auto", false, "AUTO");
     }
      
     @Override
@@ -337,6 +342,7 @@ public class DownloadsDao extends AbstractDao<DownloadInfo, Long> {
         entity.setSpanGroupIndex(cursor.getInt(offset + 26));
         entity.setFavoriteSlot(cursor.getInt(offset + 27));
         entity.setFavoriteName(cursor.isNull(offset + 28) ? null : cursor.getString(offset + 28));
+        entity.setAuto(cursor.getInt(offset + 29) != 0);
      }
     
     @Override
