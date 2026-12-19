@@ -579,6 +579,25 @@ class SyncServiceTest {
         assertEquals(1, response.conflicts)
     }
 
+    @Test
+    fun `download push with null auto preserves the server-side auto flag`() {
+        // 服务端已把该行判定为订阅自动（is_auto=true）。旧 App / 历史同步包不带 auto
+        // （dl() 工厂的 SyncDownloadDto.auto 缺省为 null）：合并时 null 不得覆盖服务端
+        // 权威来源标记，其余字段仍按 LWW 正常合并。
+        seedDownload(gid = 7, lastModified = 1_000, state = 1, title = "Old")
+        val seeded = downloadRepo.findByGid(7)!!
+        seeded.auto = true
+        downloadRepo.save(seeded)
+
+        val response = push("A", downloads = listOf(dl(7, lastModified = 6_001, state = 3, title = "New")))
+
+        val stored = downloadRepo.findByGid(7)!!
+        assertEquals(3, stored.state)
+        assertEquals("New", stored.title)
+        assertTrue(stored.auto, "null auto from an old client must not clobber server is_auto")
+        assertEquals(1, response.conflicts)
+    }
+
     // ==================== mergeFilter ====================
 
     @Test

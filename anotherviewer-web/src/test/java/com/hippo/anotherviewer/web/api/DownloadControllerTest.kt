@@ -125,6 +125,24 @@ class DownloadControllerTest {
     }
 
     @Test
+    fun `add always forces auto false even when client sends auto true`() {
+        `when`(downloadRepository.findByGid(124L)).thenReturn(null)
+
+        mockMvc.perform(
+            post("/api/v1/download/add")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"gid":124,"token":"a1b2c3d4e5","title":"T","thumb":null,"auto":true}""")
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$").value(true))
+        // HTTP 交互入口恒为用户手动：请求体里的 auto=true 不得透传到落库实体，
+        // 订阅自动来源只能由服务端内部入队路径产生。
+        verify(downloadRepository).save(
+            argThatK { it.gid == 124L && it.auto == false }
+        )
+    }
+
+    @Test
     fun `add rejects blank token with 400 envelope`() {
         mockMvc.perform(
             post("/api/v1/download/add")
