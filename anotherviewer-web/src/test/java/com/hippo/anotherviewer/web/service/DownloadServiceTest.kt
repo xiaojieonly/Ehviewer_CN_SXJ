@@ -1319,6 +1319,9 @@ class DownloadServiceTest {
         assertEquals("zh", row.simpleLanguage)
         // 已有真实标题不被订阅缓存覆盖（只补空位/0）。
         assertEquals("Existing", row.title)
+
+        // 等待后台 worker 走到终态（无页数 → state=4），避免线程/文件残留与 @TempDir 清理竞争。
+        awaitUntil { row.state == 4 }
     }
 
     @Test
@@ -1449,6 +1452,39 @@ class DownloadServiceTest {
         assertEquals(1, spied.recoverOrphanedDownloads())
         verify(spied).startDownload(51L)
         verify(spied, never()).startDownload(52L)
+    }
+
+    @Test
+    fun `startup recovery resumes service-shutdown paused rows but not user paused rows`() {
+        // 优雅关停（destroy）中断在跑任务会写 ERROR_SHUTDOWN_PAUSED 暂停标记；
+        // 它与封禁一样是系统触发、不是用户操作，重启必须自动续跑；普通 state=0 用户暂停不动。
+        val shutdownPaused = DownloadInfoEntity().apply {
+            id = 53L; gid = 7016L; state = 0; done = 7; total = 18
+            error = DownloadService.ERROR_SHUTDOWN_PAUSED
+        }
+        val userPaused = DownloadInfoEntity().apply { id = 54L; gid = 7017L; state = 0 }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(listOf(shutdownPaused, userPaused))
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(emptyList())
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        assertEquals(1, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(53L)
+        verify(spied, never()).startDownload(54L)
+    }
+
+    @Test
+    fun `queue priority treats shutdown-paused rows as resume even with no progress`() {
+        val shutdownPaused = DownloadInfoEntity().apply {
+            id = 1L; gid = 1L; state = 0; done = 0
+            error = DownloadService.ERROR_SHUTDOWN_PAUSED
+        }
+        val untouchedPaused = DownloadInfoEntity().apply { id = 2L; gid = 2L; state = 0; done = 0 }
+        // 关停中断的画廊即使一页都没来得及落盘，也按续跑优先级入队；普通空暂停行不享受。
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(shutdownPaused))
+        assertEquals(DownloadService.PRIORITY_NEW, service.queuePriority(untouchedPaused))
     }
 
     @Test

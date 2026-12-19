@@ -229,6 +229,12 @@ class DownloadService(
          * 同时让其余页 worker 快速短路，不再继续打上游。
          */
         val banDetected = AtomicBoolean(false)
+        /**
+         * 服务优雅关停（destroy/SIGTERM/重启部署）中断：与用户手动暂停区分。
+         * 停止收尾据此写 [ERROR_SHUTDOWN_PAUSED] 标记，启动恢复自动续跑；
+         * 用户暂停/取消/删除路径不置位。
+         */
+        val shutdownRequested = AtomicBoolean(false)
         val finished = CountDownLatch(1)
         val pageExecutor: ExecutorService = Executors.newFixedThreadPool(maxConcurrentImages)
 
@@ -309,7 +315,8 @@ class DownloadService(
         val error = entity.error.orEmpty()
         val resume = entity.done > 0 ||
             error.contains("Download incomplete", ignoreCase = true) ||
-            error.contains("banned", ignoreCase = true)
+            error.contains("banned", ignoreCase = true) ||
+            error.contains(ERROR_SHUTDOWN_PAUSED)
         return if (resume) PRIORITY_RESUME else PRIORITY_NEW
     }
 
@@ -857,11 +864,14 @@ class DownloadService(
         // A7-2：仅存活行；墓碑行不参与恢复。
         val orphans = downloadRepository.findByStateAndDeletedFalse(1) +
             downloadRepository.findByStateAndDeletedFalse(2) +
-            // 下载期封禁写入的残留行（state=0/4 + error 含 banned）：封禁不是
-            // 用户操作，重启后必须继续恢复，否则封禁到期也没人接上。
-            // 只取带 banned 标记的行——普通 state=0 是用户主动暂停，不能动。
+            // state=0 通常是用户主动暂停（不能自动续）；例外是系统触发的暂停：
+            // 下载期封禁（ERROR_BANNED）与服务优雅关停中断（ERROR_SHUTDOWN_PAUSED），
+            // 二者都不是用户操作，重启后必须自动接回，否则在跑画廊会停在普通暂停态。
             downloadRepository.findByStateAndDeletedFalse(0)
-                .filter { it.error?.contains("banned", ignoreCase = true) == true } +
+                .filter {
+                    val e = it.error.orEmpty()
+                    e.contains("banned", ignoreCase = true) || e.contains(ERROR_SHUTDOWN_PAUSED)
+                } +
             downloadRepository.findByStateAndDeletedFalse(4)
                 .filter {
                     it.error?.contains("banned", ignoreCase = true) == true ||
@@ -1384,7 +1394,10 @@ class DownloadService(
     private fun finishStopped(task: DownloadTask) {
         if (!isCurrentTask(task)) return
         progressPersister.flush(task.id)
-        updateEntity(task.id) { it.state = 0 }
+        updateEntity(task.id) {
+            it.state = 0
+            if (task.shutdownRequested.get()) it.error = ERROR_SHUTDOWN_PAUSED
+        }
     }
 
     /**
@@ -1640,6 +1653,7 @@ class DownloadService(
             updateEntity(task.id) {
                 it.state = 0
                 it.done = done.get()
+                if (task.shutdownRequested.get()) it.error = ERROR_SHUTDOWN_PAUSED
             }
             return false
         }
@@ -1685,6 +1699,7 @@ class DownloadService(
                 updateEntity(task.id) {
                     it.state = 0
                     it.done = done.get()
+                    if (task.shutdownRequested.get()) it.error = ERROR_SHUTDOWN_PAUSED
                 }
                 return false
             }
@@ -2760,6 +2775,8 @@ class DownloadService(
     )
 
     override fun destroy() {
+        // 先标记系统关停：停止收尾把 state=0 写成可自动恢复的关停暂停，与用户手动暂停区分。
+        tasks.values.forEach { it.shutdownRequested.set(true) }
         tasks.values.forEach { it.requestStop() }
         workerPool.shutdownNow()
         // 停掉延迟动作（自动重试/启动恢复）：关停后不该再有任务被排进来。
@@ -2782,6 +2799,12 @@ class DownloadService(
 
         /** 下载期 EH 封禁暂停写入的 error 标记（含 "banned"，恢复/续跑据此筛选）。 */
         const val ERROR_BANNED = "EH temporarily banned; auto-resume after ban"
+
+        /**
+         * 服务优雅关停（SIGTERM/systemctl stop/重启部署）中断在跑任务时写入的暂停标记；
+         * 启动恢复据此自动续跑。用户手动暂停（pauseDownload）不写 error、不带此标记。
+         */
+        const val ERROR_SHUTDOWN_PAUSED = "EH_SHUTDOWN_PAUSED: service stopping; auto-resume on restart"
 
         /**
          * 「下载不完整」终态 error 的固定前缀。自动重试的延迟回调只认这个前缀
