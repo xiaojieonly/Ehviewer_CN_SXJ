@@ -1801,9 +1801,12 @@ public final class GalleryListScene extends BaseScene
             int newMode = oldMode == ListUrlBuilder.MODE_SUBSCRIPTION
                     ? ListUrlBuilder.MODE_SUBSCRIPTION
                     : ListUrlBuilder.MODE_NORMAL;
+            // reset() 会清空分类，先保存再恢复，连续搜索时保留分类过滤
+            int oldCategory = mUrlBuilder.getCategory();
             mUrlBuilder.reset();
             mUrlBuilder.setMode(newMode);
             mUrlBuilder.setKeyword(query);
+            mUrlBuilder.setCategory(oldCategory);
         }
         onUpdateUrlBuilder();
         mHelper.refresh();
