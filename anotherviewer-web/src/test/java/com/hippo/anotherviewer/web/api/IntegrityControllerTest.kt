@@ -54,6 +54,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 契约测试 for [IntegrityController]（文件完整性 Wave 2 / S5 + Wave 3 / S6）。
@@ -175,6 +176,8 @@ class IntegrityControllerTest {
 
     private lateinit var mockMvc: MockMvc
 
+    private var scrubPause: CountDownLatch? = null
+
     @BeforeEach
     fun setUp() {
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
@@ -189,8 +192,10 @@ class IntegrityControllerTest {
         stub.verifyBehavior = { _, _ -> ReverifyStats(0, 0, 0, 0, interrupted = false) }
         storageIntegrityService.testPause = null
         storageIntegrityService.testStopAfterRows = null
-        Files.list(downloadsDir).forEach { path ->
-            if (Files.isDirectory(path)) walkTopDownDelete(path) else Files.deleteIfExists(path)
+        Files.list(downloadsDir).use { stream ->
+            stream.forEach { path ->
+                if (Files.isDirectory(path)) walkTopDownDelete(path) else Files.deleteIfExists(path)
+            }
         }
     }
 
@@ -198,15 +203,24 @@ class IntegrityControllerTest {
         Files.walk(path).sorted(java.util.Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
     }
 
-    /** 兜底清理：即使某用例失败，也不把活跃 REVERIFY 任务泄漏给共享单例 JobService 的后续用例。 */
+    /**
+     * 兜底清理：即使某用例失败，也不把后台任务泄漏给共享单例（JobService /
+     * StorageIntegrityService）的后续用例。先放行并等待 scrub 巡检退出，再中断
+     * 可能残留的 REVERIFY 任务。
+     */
     @AfterEach
-    fun awaitReverifyIdle() {
-        if (jobService.activeJob(JobType.REVERIFY) == null) return
-        postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
-        val deadline = System.currentTimeMillis() + 12_000
-        while (jobService.activeJob(JobType.REVERIFY) != null && System.currentTimeMillis() < deadline) Thread.sleep(20)
-        val lingering = jobService.activeJob(JobType.REVERIFY)
-        if (lingering != null) error("REVERIFY 活跃任务未在时限内释放: jobId=${lingering.jobId}")
+    fun awaitAsyncIdle() {
+        scrubPause?.countDown()
+        scrubPause = null
+        awaitScrubIdle()
+
+        if (jobService.activeJob(JobType.REVERIFY) != null) {
+            postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
+            val deadline = System.currentTimeMillis() + 12_000
+            while (jobService.activeJob(JobType.REVERIFY) != null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            val lingering = jobService.activeJob(JobType.REVERIFY)
+            if (lingering != null) error("REVERIFY 活跃任务未在时限内释放: jobId=${lingering.jobId}")
+        }
     }
 
     // ── fixtures ─────────────────────────────────────────────────
@@ -304,18 +318,29 @@ class IntegrityControllerTest {
             }
         )
 
-    private fun awaitJobCompleted(jobId: String, timeoutMs: Long = 10_000): Job {
+    private fun awaitJobCompleted(jobId: String, timeoutMs: Long = 12_000): Job {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            jobService.getJob(jobId)?.takeIf { it.state == JobState.COMPLETED }?.let { return it }
+            val job = jobService.getJob(jobId)
+            if (job != null) {
+                when (job.state) {
+                    JobState.COMPLETED -> return job
+                    JobState.FAILED -> error("job $jobId FAILED: ${job.error}")
+                    else -> {}
+                }
+            }
             Thread.sleep(20)
         }
-        error("job $jobId 未在时限内完成")
+        val last = jobService.getJob(jobId)
+        error("job $jobId 未在时限内完成 (state=${last?.state}, error=${last?.error})")
     }
 
     private fun awaitScrubIdle(timeoutMs: Long = 10_000) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (storageIntegrityService.isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        if (storageIntegrityService.isRunning()) {
+            error("scrub 未在 ${timeoutMs}ms 内停止（testPause 未释放或巡检线程卡住）")
+        }
     }
 
     // ── 合法上送（S5 原有行为回归） ───────────────────────────────
@@ -587,7 +612,7 @@ class IntegrityControllerTest {
         seedDownload(gid = 6202)
         stub.verifyBehavior = { _, cancel ->
             // 卡在第一页直到中断旗标置位（模拟长跑复验）。
-            val deadline = System.currentTimeMillis() + 10_000
+            val deadline = System.currentTimeMillis() + 2_000
             while (!cancel() && System.currentTimeMillis() < deadline) Thread.sleep(10)
             ReverifyStats(1, 0, 1, 0, interrupted = true)
         }
@@ -615,7 +640,7 @@ class IntegrityControllerTest {
     fun `reverify double submit conflicts 409 CONFLICT`() {
         seedDownload(gid = 6203)
         stub.verifyBehavior = { _, cancel ->
-            val deadline = System.currentTimeMillis() + 10_000
+            val deadline = System.currentTimeMillis() + 2_000
             while (!cancel() && System.currentTimeMillis() < deadline) Thread.sleep(10)
             ReverifyStats(1, 0, 0, 0, interrupted = true)
         }
@@ -647,9 +672,14 @@ class IntegrityControllerTest {
         repeat(20) { round ->
             val gid = 6600L + round
             seedDownload(gid)
+            // interrupt 到达后仍保持任务活跃，等主线程确认冲突提交全部 409 再放行：
+            // 既保留 interrupt 与在途冲突提交的并发重叠（P2-1 回归窗口），又避免旧任务
+            // 提前完成后在途请求合法拿到 202 而创建孤儿 REVERIFY 任务。
+            val gate = CountDownLatch(1)
             stub.verifyBehavior = { _, cancel ->
-                val deadline = System.currentTimeMillis() + 10_000
+                val deadline = System.currentTimeMillis() + 2_000
                 while (!cancel() && System.currentTimeMillis() < deadline) Thread.sleep(5)
+                if (cancel()) gate.await(10, TimeUnit.SECONDS)
                 ReverifyStats(1, 0, 1, 0, interrupted = cancel())
             }
 
@@ -673,16 +703,22 @@ class IntegrityControllerTest {
                 }, "conflict-$round-$index")
             }
             conflicts.forEach { it.start() }
-            conflicts.forEach { it.join() }
-            assertTrue(
-                failures.isEmpty(),
-                "round $round: 冲突提交应全部 409 CONFLICT，实际失败: " +
-                    failures.joinToString("; ") { it.message ?: it.javaClass.simpleName },
-            )
+            try {
+                // 与在途冲突提交并发投递中断（P2-1 回归窗口）；gate 保证旧任务仍活跃，
+                // 冲突请求全部撞上单飞槽返回 409，不会在释放后合法建出新任务。
+                postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
+                    .andExpect(status().isAccepted)
+                    .andExpect(jsonPath("$.jobId").value(jobId))
 
-            postJson("/api/v1/integrity/reverify/9999", """{"interrupt":true}""")
-                .andExpect(status().isAccepted)
-                .andExpect(jsonPath("$.jobId").value(jobId))
+                conflicts.forEach { it.join() }
+                assertTrue(
+                    failures.isEmpty(),
+                    "round $round: 冲突提交应全部 409 CONFLICT，实际失败: " +
+                        failures.joinToString("; ") { it.message ?: it.javaClass.simpleName },
+                )
+            } finally {
+                gate.countDown()
+            }
 
             val job = awaitJobCompleted(jobId)
             assertEquals(
@@ -789,18 +825,22 @@ class IntegrityControllerTest {
     @Test
     fun `scrub trigger accepted 202 then conflict 409 while running`() {
         val pause = CountDownLatch(1)
+        scrubPause = pause
         storageIntegrityService.testPause = pause
+        try {
+            postJson("/api/v1/integrity/scrub", null)
+                .andExpect(status().isAccepted)
+                .andExpect(jsonPath("$.accepted").value(true))
 
-        postJson("/api/v1/integrity/scrub", null)
-            .andExpect(status().isAccepted)
-            .andExpect(jsonPath("$.accepted").value(true))
-
-        postJson("/api/v1/integrity/scrub", null)
-            .andExpect(status().isConflict)
-            .andExpect(jsonPath("$.error.code").value("CONFLICT"))
-
-        pause.countDown()
+            postJson("/api/v1/integrity/scrub", null)
+                .andExpect(status().isConflict)
+                .andExpect(jsonPath("$.error.code").value("CONFLICT"))
+        } finally {
+            // 断言提前失败也必须放行后台巡检，避免 testPause 挂住 scrub 线程跨用例写库。
+            pause.countDown()
+        }
         awaitScrubIdle()
+        scrubPause = null
         val run = scrubRunRepository.findFirstByOrderByIdDesc()
         assertTrue(run != null && run.status == ScrubRunEntity.STATUS_COMPLETED, "后台巡检应跑完并落 scrub_run")
     }
