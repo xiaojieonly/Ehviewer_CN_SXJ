@@ -1455,6 +1455,150 @@ class DownloadServiceTest {
     }
 
     @Test
+    fun `startup recovery resumes page-count-failed rows but not cancelled ones`() {
+        // 12-20 封禁窗口的 6055/8794/8996 类：页数抓取失败写
+        // "Failed to fetch page count for gallery N"（total=0/done=0，从未进入
+        // 下载阶段），进程内没有任何重试定时器——旧过滤只认 banned/Download
+        // incomplete 前缀，这类行永远停在 state=4。重启必须重新入队，由
+        // runDownload 重抓页数；用户取消的 state=4 行（ERROR_CANCELLED）不得复活。
+        val pageCountFailed = DownloadInfoEntity().apply {
+            id = 55L; gid = 3120261L; state = 4; done = 0; total = 0
+            error = "Failed to fetch page count for gallery 3120261"
+        }
+        val cancelled = DownloadInfoEntity().apply {
+            id = 56L; gid = 3120262L; state = 4
+            error = DownloadService.ERROR_CANCELLED
+        }
+        `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(listOf(pageCountFailed, cancelled))
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        assertEquals(1, spied.recoverOrphanedDownloads())
+        verify(spied).startDownload(55L)
+        verify(spied, never()).startDownload(56L)
+    }
+
+    @Test
+    fun `ban expiry resumes page-count-failed rows alongside banned rows`() {
+        // 封禁解除的时刻是封禁窗口内页数抓取失败孤儿行的天然重试点：
+        // resumeDownloadsAfterBan 必须把它们与带封禁标记的行一起重新入队；
+        // 用户取消的行不碰。
+        val bannedFailed = DownloadInfoEntity().apply {
+            id = 57L; gid = 3120263L; state = 4; error = DownloadService.ERROR_BANNED
+        }
+        val pageCountFailed = DownloadInfoEntity().apply {
+            id = 58L; gid = 3852759L; state = 4; done = 0; total = 0
+            error = "Failed to fetch page count for gallery 3852759"
+        }
+        val cancelled = DownloadInfoEntity().apply {
+            id = 59L; gid = 4395447L; state = 4; error = DownloadService.ERROR_CANCELLED
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(emptyList())
+        `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(listOf(bannedFailed, pageCountFailed, cancelled))
+        val spied = org.mockito.Mockito.spy(service)
+        org.mockito.Mockito.doReturn(true).`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
+
+        spied.resumeDownloadsAfterBan()
+
+        verify(spied).startDownload(57L)
+        verify(spied).startDownload(58L)
+        verify(spied, never()).startDownload(59L)
+    }
+
+    @Test
+    fun `queue priority grades page-count-failed rows with progress as resume`() {
+        // 页数失败路径只清 total 不清 done：已有部分页落盘的孤儿行（done>0）
+        // 仍按 done>0 定级 RESUME——与「error 标记或 done>0」的定级口径一致；
+        // error 被清但 done>0 的行同理。零完成度的页数失败行按 NEW 定级，
+        // 与全新行同档，不享受续跑优先。
+        val partialPageCountFailed = DownloadInfoEntity().apply {
+            id = 64L; gid = 7018L; state = 4; done = 5; total = 0
+            error = "Failed to fetch page count for gallery 7018"
+        }
+        val clearedErrorPartial = DownloadInfoEntity().apply {
+            id = 65L; gid = 7019L; state = 1; done = 5; total = 10
+        }
+        val freshPageCountFailed = DownloadInfoEntity().apply {
+            id = 66L; gid = 7020L; state = 4; done = 0; total = 0
+            error = "Failed to fetch page count for gallery 7020"
+        }
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(partialPageCountFailed))
+        assertEquals(DownloadService.PRIORITY_RESUME, service.queuePriority(clearedErrorPartial))
+        assertEquals(DownloadService.PRIORITY_NEW, service.queuePriority(freshPageCountFailed))
+    }
+
+    @Test
+    fun `page-count failure during ban window recovers after restart and re-fetches page count`() {
+        // P2-d 验收全链路：封禁窗口内页数抓取 3 次尝试全失败 → 行落 state=4
+        // （孤儿签名 "Failed to fetch page count for gallery N"，total=0/done=0）；
+        // 模拟重启：启动恢复按新口径重新入队 → runDownload 重抓页数（这次成功）
+        // → 进入下载阶段并跑完（state=3、error 清空、页文件落盘）。存量
+        // 6055/8794/8996 三行走的就是这条路。
+        val row = DownloadInfoEntity().apply {
+            id = 60L
+            gid = 4395447L
+            token = "tok"
+            title = "T"
+            state = 0
+            downloadDir = java.io.File(java.io.File(tempDir, "downloads"), "4395447").absolutePath
+        }
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(downloadRepository.findById(60L)).thenReturn(Optional.of(row))
+        `when`(downloadRepository.save(any(DownloadInfoEntity::class.java))).thenAnswer { it.getArgument(0) }
+        val valid = fixture("valid.jpg")
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(valid))
+            }
+            start()
+        }
+        var pageCountCalls = 0
+        `when`(galleryLookup.fetchPageCount(4395447L, "tok")).thenAnswer {
+            pageCountCalls++
+            // 封禁窗口内 3 次尝试全失败；「重启」恢复后的第 4 次调用成功。
+            if (pageCountCalls <= 3) {
+                throw com.hippo.anotherviewer.client.exception.SiteException("connection reset (ban window)")
+            }
+            1
+        }
+        `when`(galleryLookup.fetchImageUrl(4395447L, "tok", 1)).thenReturn(server.url("/1.jpg").toString())
+        `when`(sessionManager.okHttpClient).thenReturn(OkHttpClient())
+
+        try {
+            // 阶段一：封禁窗口内下载 → 页数抓取失败 → 孤儿行落 state=4。
+            assertTrue(service.startDownload(60L))
+            awaitUntil { row.state == 4 }
+            assertEquals("Failed to fetch page count for gallery 4395447", row.error)
+            assertEquals(0, row.total)
+            // 等 worker 收尾（tasks 摘除 + 索引失效）：恢复的防重复入队守卫
+            // 依赖任务已从 tasks 摘除。
+            Thread.sleep(300)
+
+            // 阶段二：模拟重启——启动恢复按新口径把孤儿行重新入队。
+            `when`(downloadRepository.findByStateAndDeletedFalse(1)).thenReturn(emptyList())
+            `when`(downloadRepository.findByStateAndDeletedFalse(2)).thenReturn(emptyList())
+            `when`(downloadRepository.findByStateAndDeletedFalse(0)).thenReturn(emptyList())
+            `when`(downloadRepository.findByStateAndDeletedFalse(4)).thenReturn(listOf(row))
+
+            assertEquals(1, service.recoverOrphanedDownloads())
+            awaitUntil { row.state == 3 }
+
+            // 阶段三：重抓页数成功 → 下载阶段跑完 → 终态干净。
+            assertEquals(3, row.state)
+            assertEquals(1, row.done)
+            assertNull(row.error)
+            assertTrue(java.io.File(row.downloadDir, "00000001.jpg").isFile)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun `startup recovery resumes service-shutdown paused rows but not user paused rows`() {
         // 优雅关停（destroy）中断在跑任务会写 ERROR_SHUTDOWN_PAUSED 暂停标记；
         // 它与封禁一样是系统触发、不是用户操作，重启必须自动续跑；普通 state=0 用户暂停不动。
