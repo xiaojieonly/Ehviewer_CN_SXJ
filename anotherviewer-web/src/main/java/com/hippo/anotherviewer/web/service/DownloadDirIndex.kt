@@ -55,6 +55,12 @@ data class PageRef(
  *   既有 per-gid 自愈（查询时 mtime 自验 + 生命周期 invalidate）消化。
  * - **快照**：每次 rebuild 成功后原子覆写（temp+rename）；写失败静默降级，下
  *   次重建再写。显式 [refresh]（全部下载前重扫）保持同步全量，语义不变。
+ * - **P2-b（重复页日志聚合 + 同 gid 多目录确定性解析）**：同 (gid,page) 多候选
+ *   文件不再逐页 WARN——每次扫描按 gid 聚合为一条（重复页数 + 候选文件数 +
+ *   至多 3 个示例，完整清单走 DEBUG）。同 gid 多目录（`{gid}` / `{gid}-{title}` /
+ *   `-1` 后缀变体都解析出同一 gid）在 rebuild 时按 [pickNewestDir] 确定性解析
+ *   （mtime 最新者胜、平局按目录名）——与 [findDir] 同一规则，索引条目与按需
+ *   回落恒指向同一目录。[reResolveDir] 为外部强制重解析入口。
  *
  * Shared concurrently; safe for the WebUI single-user model.
  */
@@ -91,6 +97,22 @@ class DownloadDirIndex(
     ) {
         val pageCount: Int get() = pageFiles.size
     }
+
+    /**
+     * P2-b：同 (gid,page) 的重复候选文件报告——聚合素材。[candidates] 按文件名
+     * 升序（聚合文本可复现），[chosen] 为 [selectPageFile] 选出的胜者文件名。
+     */
+    internal class DuplicatePage(
+        val page: Int,
+        val candidates: List<String>,
+        val chosen: String,
+    )
+
+    /** P2-b：scanDirToEntry 的返回值——索引条目（null = 目录不存在）+ 该 gid 的重复页报告清单（页号升序）。 */
+    private class ScanOutcome(
+        val entry: DirEntry?,
+        val duplicates: List<DuplicatePage>,
+    )
 
     /**
      * P-S3：整表 copy-on-write。读方只做 volatile 读（持到的引用要么全旧要么
@@ -246,22 +268,56 @@ class DownloadDirIndex(
         val fingerprint = dirs.map { it.name }.toSet()
         val previous = indexRef
         // 顺序敏感不必要——以指纹丢失/新增判断即可（名称级）。
-        val next = HashMap<Long, DirEntry>(dirs.size)
+        // P2-b：先按 gid 分组——`{gid}`、`{gid}-{title}`、`{gid}-{title}-1` 都解析出
+        // 同一 gid。同 gid 多目录按 findDir 语义确定性解析（[pickNewestDir]：mtime
+        // 最新者胜、平局按目录名），索引条目与按需回落路径恒指向同一目录；多目录
+        // 并存/解析变化时给一条诊断 INFO（稳态静默）。
+        val dirsByGid = LinkedHashMap<Long, MutableList<File>>()
+        for (dir in dirs) {
+            val gid = DownloadDirs.parseGid(dir.name) ?: continue
+            dirsByGid.getOrPut(gid) { mutableListOf() }.add(dir)
+        }
+        val next = HashMap<Long, DirEntry>(dirsByGid.size)
         var indexed = 0
         var files = 0
         var reused = 0
-        for (dir in dirs) {
-            val gid = DownloadDirs.parseGid(dir.name) ?: continue
+        for ((gid, group) in dirsByGid) {
+            val dir = pickNewestDir(group) ?: continue
+            val previousEntry = previous[gid]
+            val interesting = if (group.size > 1) {
+                previousEntry == null || previousEntry.dir.path != dir.path
+            } else {
+                previousEntry != null && previousEntry.dir.path != dir.path
+            }
+            if (interesting) {
+                logger.info(
+                    "DownloadDirIndex: gid={} directory resolution: {} candidate(s) {} — indexing '{}' (newest mtime; previous index entry: {})",
+                    gid, group.size,
+                    group.map { it.name }.sorted().joinToString(", ", "[", "]") { "'$it'" },
+                    dir.name,
+                    previousEntry?.let { "'${it.dir.name}'" } ?: "none",
+                )
+            }
             // 增量：路径相同 + 目录 mtime 未变 → 复用旧条目（零重扫）。
             val cached = if (incremental) {
-                previous[gid]?.takeIf { it.dir.path == dir.path && it.dirMtime == dir.lastModified() }
+                previousEntry?.takeIf { it.dir.path == dir.path && it.dirMtime == dir.lastModified() }
             } else {
                 null
             }
-            val entry = cached ?: scanDirToEntry(gid, dir) ?: continue
+            if (cached != null) {
+                next[gid] = cached
+                indexed++
+                reused++
+                continue
+            }
+            val outcome = scanDirToEntry(gid, dir)
+            val entry = outcome.entry ?: continue
             next[gid] = entry
             indexed++
-            if (cached != null) reused++ else files += entry.pageCount
+            files += entry.pageCount
+            // P2-b：本轮该 gid 的重复页聚合为一条 WARN（原逐页一条——12-19 单日
+            // 29917 条、每条信息量相同）。
+            logDuplicateSummary(gid, dir, outcome.duplicates)
         }
         synchronized(indexLock) { indexRef = next }
         lastDirFingerprint = fingerprint
@@ -413,15 +469,17 @@ class DownloadDirIndex(
 
     /**
      * 纯扫描单目录为条目（不触碰索引表）：目录不存在 → null；命中页文件按
-     * [selectPageFile] 决定唯一胜者（P2-5）。[dirScanCount] seam 在此计数。
+     * [selectPageFile] 决定唯一胜者（P2-5）。P2-b：重复页报告不再逐页打日志——
+     * 随结果返回（[ScanOutcome.duplicates]，页号升序、候选按名升序），由调用方
+     * 经 [logDuplicateSummary] 聚合为一条 WARN。[dirScanCount] seam 在此计数。
      */
-    private fun scanDirToEntry(gid: Long, dir: File): DirEntry? {
-        if (!dir.isDirectory) return null
+    private fun scanDirToEntry(gid: Long, dir: File): ScanOutcome {
+        if (!dir.isDirectory) return ScanOutcome(null, emptyList())
         dirScanCounter.incrementAndGet()
         val mtime = dir.lastModified()
         // Group same-page candidates first, then pick the deterministic winner
-        // (P2-5): duplicates (4- and 8-digit twins of one page) are warned and
-        // resolved by selectPageFile instead of "first found wins".
+        // (P2-5): duplicates (4- and 8-digit twins of one page) are aggregated
+        // and resolved by selectPageFile instead of "first found wins".
         val candidates = HashMap<Int, MutableList<File>>()
         dir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
@@ -432,14 +490,17 @@ class DownloadDirIndex(
             candidates.getOrPut(pageNo) { mutableListOf() }.add(file)
         }
         val pages = HashMap<Int, PageRef>()
-        for ((pageNo, files) in candidates) {
+        val duplicates = ArrayList<DuplicatePage>()
+        // 页号升序：聚合 WARN/DEBUG 文本可复现，不依赖 HashMap 迭代顺序。
+        for ((pageNo, files) in candidates.toSortedMap()) {
+            val chosen = selectPageFile(files) ?: continue
             if (files.size > 1) {
-                logger.warn(
-                    "DownloadDirIndex: duplicate page files for gid={} page={}: {} (using {})",
-                    gid, pageNo, files.map { it.name }, selectPageFile(files)?.name,
+                duplicates += DuplicatePage(
+                    page = pageNo,
+                    candidates = files.map { it.name }.sorted(),
+                    chosen = chosen.name,
                 )
             }
-            val chosen = selectPageFile(files) ?: continue
             pages[pageNo] = PageRef(
                 gid = gid,
                 page = pageNo,
@@ -448,7 +509,26 @@ class DownloadDirIndex(
                 fileName = chosen.name,
             )
         }
-        return DirEntry(gid = gid, dir = dir, dirMtime = mtime, pageFiles = pages)
+        return ScanOutcome(
+            DirEntry(gid = gid, dir = dir, dirMtime = mtime, pageFiles = pages),
+            duplicates,
+        )
+    }
+
+    /**
+     * P2-b：一次扫描一个 gid 的全部重复页报告聚合为一条 WARN（重复页数 + 候选
+     * 文件数 + 至多 [DUPLICATE_EXAMPLE_LIMIT] 个示例）；示例截断时完整清单走
+     * DEBUG。消灭逐页日志风暴（12-20 单日 9160 条、每条信息量相同）。
+     */
+    private fun logDuplicateSummary(gid: Long, dir: File, duplicates: List<DuplicatePage>) {
+        if (duplicates.isEmpty()) return
+        logger.warn(formatDuplicateSummary(gid, dir.name, duplicates))
+        if (duplicates.size > DUPLICATE_EXAMPLE_LIMIT && logger.isDebugEnabled) {
+            logger.debug(
+                "DownloadDirIndex: full duplicate page list for gid={} in '{}': {}",
+                gid, dir.name, duplicates.joinToString("; ") { formatDuplicatePage(it) },
+            )
+        }
     }
 
     /** copy-on-write 单条替换/摘除（自愈路径），串行化避免并发丢更新。 */
@@ -471,7 +551,10 @@ class DownloadDirIndex(
      * [findDir] + [scanDirToEntry]: rename/delete self-healing re-locates the
      * directory by parsing the leading gid and rebuilds the entry (copy-on-write
      * swap, P-S3). Directory naming is `{gid}` (legacy) or `{gid}-{title}`
-     * (Android-aligned, 2026-08-30); both resolve through the same path.
+     * (Android-aligned, 2026-08-30) or `-1` suffix variants; all resolve through
+     * the same path, same-gid multiples via [pickNewestDir]. P2-b：自愈解析结果
+     * 与前一索引条目不同时补一条诊断 INFO——区分「前一目录已消失」与「前一目录
+     * 仍存在但被更新者取代」两种根因。
      */
     private fun lookup(gid: Long): DirEntry? {
         // 索引命中零磁盘遍历：直接自验缓存的 dir，不走 findDir()（其根
@@ -481,9 +564,21 @@ class DownloadDirIndex(
         }
         // miss 或自验失败：重找目录（rename → 新路径；删除 → {gid} 占位，
         // 由摘除逻辑清索引）并按需重扫。
-        val rescanned = scanDirToEntry(gid, findDir(gid))
-        replaceEntry(gid, rescanned)
-        return rescanned
+        val dir = findDir(gid)
+        val outcome = scanDirToEntry(gid, dir)
+        val previous = indexRef[gid]
+        val resolved = outcome.entry
+        if (previous != null && (resolved == null || previous.dir.path != resolved.dir.path)) {
+            logger.info(
+                "DownloadDirIndex: gid={} index re-located on self-heal — previous '{}' ({}), resolved '{}' ({} indexed pages)",
+                gid, previous.dir.name,
+                if (previous.dir.isDirectory) "still existed" else "had vanished",
+                resolved?.dir?.name ?: "<none>", resolved?.pageCount ?: 0,
+            )
+        }
+        replaceEntry(gid, resolved)
+        logDuplicateSummary(gid, dir, outcome.duplicates)
+        return resolved
     }
 
     /** Locate the directory for [gid] under the root (legacy `{gid}` or `{gid}-{title}`). */
@@ -491,18 +586,59 @@ class DownloadDirIndex(
         ensureFresh()
         // 索引直读：命中直接返回缓存 dir（零 findDir/根 listFiles）；miss
         // 或目录已消失才回落 findDir。null = 目录不存在，语义不变。
+        // P2-b：rebuild 缓存的目录已按与 findDir 同一 [pickNewestDir] 规则解析
+        // ——两路恒指向同一目录。
         return indexRef[gid]?.dir?.takeIf { it.isDirectory }
             ?: findDir(gid).takeIf { it.isDirectory }
     }
 
-    /** Locate the directory for [gid] under the root (legacy `{gid}` or `{gid}-{title}`). */
+    /**
+     * Locate the directory for [gid] under the root. parseGid 的前缀匹配同样接受
+     * `{gid}-{title}-1` 之类的 `-1` 后缀变体；同 gid 多目录并存时按
+     * [pickNewestDir] 确定性解析（mtime 最新者胜、平局按目录名）——与
+     * rebuildRoot 的分组路径同一规则。
+     */
     private fun findDir(gid: Long): File {
         if (!root.isDirectory) return File(root, gid.toString())
         root.listFiles()
             ?.filter { it.isDirectory && DownloadDirs.parseGid(it.name) == gid }
-            ?.maxByOrNull { it.lastModified() }
-            ?.let { return it }
+            ?.let { matches -> return pickNewestDir(matches) ?: File(root, gid.toString()) }
         return File(root, gid.toString())
+    }
+
+    /**
+     * P2-b：公共重解析入口（供外部联动——如 P2-a 处理扫描发现索引指向 stale
+     * 目录时调用）。绕开索引命中自验，强制按 [findDir] 语义重新定位 [gid] 目录
+     * 并重扫条目（[replaceEntry] copy-on-write 交换）。返回重解析后的索引页数
+     * （0 = 根下无目录/无页文件，条目被摘除）。
+     *
+     * 每次调用发一条 INFO 诊断，区分两种根因：
+     * - 「目录存在但索引陈旧」：前一条目的目录仍存在、但被更新的同 gid 目录取代
+     *   → 切换；
+     * - 「索引指向已消失目录」：前一条目的目录已不存在 → 按 findDir 重解析。
+     * 重解析后仍指向原目录则说明 findDir 语义已满足——剩余陈旧属数据层问题
+     * （如 stale 目录只含部分页文件，见 handoff §1 的 623947/643346）。
+     */
+    fun reResolveDir(gid: Long): Int {
+        val previous = indexRef[gid]
+        val dir = findDir(gid)
+        val outcome = scanDirToEntry(gid, dir)
+        replaceEntry(gid, outcome.entry)
+        logDuplicateSummary(gid, dir, outcome.duplicates)
+        val pageCount = outcome.entry?.pageCount ?: 0
+        val cause = when {
+            previous == null ->
+                if (dir.isDirectory) "no previous index entry"
+                else "no previous index entry and no directory under root"
+            !previous.dir.isDirectory -> "indexed directory '${previous.dir.name}' had vanished"
+            previous.dir.path == dir.path -> "indexed directory '${previous.dir.name}' is still the newest match"
+            else -> "indexed directory '${previous.dir.name}' still exists but '${dir.name}' is newer"
+        }
+        logger.info(
+            "DownloadDirIndex: re-resolve gid={}: {}; resolved '{}' ({} indexed pages)",
+            gid, cause, if (dir.isDirectory) dir.name else "<none>", pageCount,
+        )
+        return pageCount
     }
 
     companion object {
@@ -535,5 +671,33 @@ class DownloadDirIndex(
 
         /** Only above this tree size does the startup scan log a hint. */
         const val LARGE_TREE_THRESHOLD = 5000
+
+        /** P2-b：聚合 WARN 的示例条数上限；其余重复页走 DEBUG 完整清单。 */
+        internal const val DUPLICATE_EXAMPLE_LIMIT = 3
+
+        /** 单个重复页的一行文本（WARN 示例与 DEBUG 完整清单共用）。 */
+        internal fun formatDuplicatePage(d: DuplicatePage): String =
+            "page=${d.page}: ${d.candidates.joinToString(", ", "[", "]")} using ${d.chosen}"
+
+        /**
+         * P2-b：聚合 WARN 文本——每 gid 每次重建一条：重复页总数 + 候选文件总数 +
+         * 至多 [DUPLICATE_EXAMPLE_LIMIT] 个示例（页号升序）；截断时注明余量走
+         * DEBUG。纯函数（聚合逻辑的测试锚点）。
+         */
+        internal fun formatDuplicateSummary(gid: Long, dirName: String, duplicates: List<DuplicatePage>): String {
+            val shown = duplicates.take(DUPLICATE_EXAMPLE_LIMIT)
+            val suffix = if (duplicates.size > shown.size) " (+${duplicates.size - shown.size} more at DEBUG)" else ""
+            return "DownloadDirIndex: duplicate page files for gid=$gid in '$dirName': " +
+                "${duplicates.size} pages, ${duplicates.sumOf { it.candidates.size }} candidate files — " +
+                shown.joinToString("; ") { formatDuplicatePage(it) } + suffix
+        }
+
+        /**
+         * P2-b：同 gid 多目录的确定性解析——[DownloadDirIndex.findDir] 与
+         * rebuildRoot 分组路径共用：mtime 最新的目录胜；平局按目录名升序，绝不
+         * 依赖 listFiles 枚举顺序。保证索引条目与按需回落恒指向同一目录。
+         */
+        internal fun pickNewestDir(candidates: List<File>): File? =
+            candidates.maxWithOrNull(compareBy({ f: File -> f.lastModified() }, { f: File -> f.name }))
     }
 }
