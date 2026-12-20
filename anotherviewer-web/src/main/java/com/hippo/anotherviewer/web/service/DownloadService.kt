@@ -880,7 +880,13 @@ class DownloadService(
                         // 「下载不完整」的失败行：重试计数仅内存，重启后本来就要给一次
                         // 重新计数的机会；不重新入队的话自动重试定时器随进程丢失，
                         // 这些优先续跑行会永远停在 state=4（9097/9223/9224 类）。
-                        it.error?.startsWith(ERROR_INCOMPLETE_PREFIX) == true
+                        it.error?.startsWith(ERROR_INCOMPLETE_PREFIX) == true ||
+                        // 「页数抓取失败」孤儿行：封禁窗口/上游瞬时故障导致页数抓取
+                        // 失败（12-20 的 6055/8794/8996 类），进程内没有任何重试定时器，
+                        // 旧口径下永远停在 state=4。启动时重新入队，由 runDownload
+                        // 重试抓页数——成功则进入下载阶段；再失败则落回同前缀 state=4，
+                        // 等下次重启或封禁解除后的自动续跑。
+                        it.error?.startsWith(ERROR_PAGE_COUNT_PREFIX) == true
                 }
         if (orphans.isEmpty()) return 0
         // 先按优先级排再逐条入队：workerPool 的前 corePoolSize 个任务由 execute
@@ -1522,7 +1528,7 @@ class DownloadService(
             updateEntity(task.id) {
                 it.state = 4
                 it.total = 0
-                it.error = "Failed to fetch page count for gallery ${task.gid}"
+                it.error = "$ERROR_PAGE_COUNT_PREFIX for gallery ${task.gid}"
             }
             publishProgress(task, 4, 0, 0)
             clearRetryState(task.id)
@@ -2592,17 +2598,26 @@ class DownloadService(
         logger.info("EH 封禁：{} ms 后自动续跑排队下载", delay)
     }
 
-    /** 封禁到期后自动续跑：只重启带封禁标记的行，不碰用户手动暂停的行。 */
-    private fun resumeDownloadsAfterBan() {
+    /**
+     * 封禁到期后自动续跑：重启带封禁标记的行与页数抓取失败的孤儿行，
+     * 不碰用户手动暂停/取消的行。internal 供单测直接调用。
+     */
+    internal fun resumeDownloadsAfterBan() {
         if (availability.isBlocked()) {
             scheduleResumeAfterBan()
             return
         }
         val rows = (downloadRepository.findByStateAndDeletedFalse(0) +
             downloadRepository.findByStateAndDeletedFalse(4))
-            .filter { it.error?.contains("banned", ignoreCase = true) == true }
+            .filter {
+                it.error?.contains("banned", ignoreCase = true) == true ||
+                    // 页数抓取失败的孤儿行：失败若发生在封禁窗口内，封禁解除的
+                    // 时刻就是天然重试点——与带封禁标记的行一起重抓页数。再失败
+                    // 则落回同前缀 state=4；定时器每次封禁到期只触发一次，不成环。
+                    it.error?.startsWith(ERROR_PAGE_COUNT_PREFIX) == true
+            }
         if (rows.isEmpty()) return
-        logger.info("EH 封禁解除：自动续跑 {} 个因封禁中断的下载", rows.size)
+        logger.info("EH 封禁解除：自动续跑 {} 个下载（封禁中断或页数抓取失败）", rows.size)
         for (row in rows) {
             runCatching { startDownload(row.id) }
                 .onFailure { logger.warn("自动续跑下载 {} 失败：{}", row.id, it.message) }
@@ -2829,6 +2844,19 @@ class DownloadService(
          * `Download incomplete: X of Y pages completed`。
          */
         internal const val ERROR_INCOMPLETE_PREFIX = "Download incomplete: "
+
+        /**
+         * 「页数抓取失败」终态 error 的固定前缀。下载期页数抓取失败（封禁窗口/
+         * 超时等上游瞬时故障）时 runDownload 写入 `此前缀 + " for gallery " + gid`。
+         * 启动恢复（[recoverOrphanedDownloads]）与封禁解除自动续跑
+         * （[resumeDownloadsAfterBan]）都按这个前缀认定该行可重新入队、恢复时
+         * 重抓页数。
+         *
+         * 与 [ERROR_INCOMPLETE_PREFIX] 系的区分：页数失败行 total=0/done=0、
+         * 从未进入下载阶段（页数本身未知），无法用「Download incomplete: X of
+         * Y pages completed」表达；两类失败保持各自签名，各走各的恢复路径。
+         */
+        internal const val ERROR_PAGE_COUNT_PREFIX = "Failed to fetch page count"
 
         /** incomplete error 摘要的总长度上限（error 列 1024，留足余量给日志/UI）。 */
         private const val INCOMPLETE_ERROR_MAX_LENGTH = 200
