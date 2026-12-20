@@ -1,7 +1,11 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -321,5 +325,216 @@ class DownloadDirIndexTest {
 
         assertEquals(2, index.pageCount(9L))
         assertEquals("0002.gif", index.findPage(9L, 1)!!.fileName)
+    }
+
+    // ---- P2-b：重复页 WARN 聚合（每 gid 每次重建 ≤1 条）----
+
+    private fun captureIndexLogs(): Pair<ch.qos.logback.classic.Logger, ListAppender<ILoggingEvent>> {
+        val logger = org.slf4j.LoggerFactory.getLogger(DownloadDirIndex::class.java) as ch.qos.logback.classic.Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        return logger to appender
+    }
+
+    @Test
+    fun `duplicate pages aggregate into one WARN per gid per rebuild (P2-b)`() {
+        // 3 个重复页（各 2 文件）+ 1 个正常页；另一个 gid 也有重复——各得一条汇总，
+        // 互不混杂、不再逐页刷（线上 12-19 单日 29917 条、每条信息量相同）。
+        pushFile(101L, "0001.jpg"); pushFile(101L, "00000001.jpg")
+        pushFile(101L, "0002.webp"); pushFile(101L, "00000002.jpg")
+        pushFile(101L, "0003.png"); pushFile(101L, "0003.webp")
+        pushFile(101L, "0004.jpg")
+        pushFile(102L, "0001.jpg"); pushFile(102L, "00000001.webp")
+
+        val (logger, appender) = captureIndexLogs()
+        try {
+            index.loadAll()
+
+            val warns = appender.list
+                .filter { it.level == Level.WARN && it.formattedMessage.contains("duplicate page files") }
+            assertEquals(2, warns.size, "每 gid 恰好一条汇总")
+
+            val gid101 = warns.first { it.formattedMessage.contains("gid=101 ") }
+            assertTrue(
+                gid101.formattedMessage.contains("3 pages, 6 candidate files"),
+                "汇总含重复页数与候选文件总数",
+            )
+            assertTrue(
+                gid101.formattedMessage.contains("page=1: [00000001.jpg, 0001.jpg] using 00000001.jpg"),
+                "示例含胜者与候选清单（候选按名升序、8 位前缀胜出）",
+            )
+            assertTrue(
+                gid101.formattedMessage.contains("page=3: [0003.png, 0003.webp] using 0003.png"),
+                "扩展名优先级在示例里依旧成立",
+            )
+            val gid102 = warns.first { it.formattedMessage.contains("gid=102 ") }
+            assertTrue(gid102.formattedMessage.contains("1 pages, 2 candidate files"))
+            assertFalse(gid102.formattedMessage.contains("gid=101"), "两个 gid 互不混杂")
+
+            // 选择规则不变：索引胜者与 selectPageFile 一致（三路一致性锚点）。
+            assertEquals(4, index.pageCount(101L))
+            assertEquals("00000001.jpg", index.findPage(101L, 0)!!.fileName)
+            assertEquals("00000002.jpg", index.findPage(101L, 1)!!.fileName)
+            assertEquals("0003.png", index.findPage(101L, 2)!!.fileName)
+        } finally {
+            logger.detachAppender(appender)
+        }
+    }
+
+    @Test
+    fun `duplicate summary caps examples and defers the full list to DEBUG (P2-b)`() {
+        for (page in 1..5) {
+            pushFile(103L, "%04d.jpg".format(page))
+            pushFile(103L, "%08d.webp".format(page))
+        }
+        val (logger, appender) = captureIndexLogs()
+        val previousLevel = logger.level
+        logger.level = Level.DEBUG // 显式开 DEBUG：不依赖运行环境的 logback 缺省级别
+        try {
+            index.loadAll()
+            val warn = appender.list.single {
+                it.level == Level.WARN && it.formattedMessage.contains("duplicate page files")
+            }
+            assertTrue(warn.formattedMessage.contains("5 pages, 10 candidate files"))
+            assertTrue(warn.formattedMessage.contains("(+2 more at DEBUG)"), "截断注明余量去向")
+            assertFalse(warn.formattedMessage.contains("page=4:"), "被截断的示例不泄进 WARN")
+            val debug = appender.list.single {
+                it.level == Level.DEBUG && it.formattedMessage.contains("full duplicate page list")
+            }
+            assertTrue(debug.formattedMessage.contains("page=1:"))
+            assertTrue(debug.formattedMessage.contains("page=5:"), "DEBUG 完整清单含全部 5 页")
+        } finally {
+            logger.level = previousLevel
+            logger.detachAppender(appender)
+        }
+    }
+
+    // ---- P2-b：同 gid 多目录——findDir 语义确定性解析 ----
+
+    @Test
+    fun `same-gid multiple directories index the newest per findDir semantics (P2-b)`() {
+        val legacy = gidDir(501L) // {gid}
+        pushFile(501L, "0001.jpg")
+        val titled = File(tempDir, "501-Cool Title").apply { mkdirs() }
+        File(titled, "0002.png").writeBytes(byteArrayOf(1, 2, 3))
+        legacy.setLastModified(1_000_000)
+        titled.setLastModified(2_000_000) // titled 更新
+
+        index = newIndex(60_000) // 节流指纹检查：解析只能来自 loadAll 重建
+        val (logger, appender) = captureIndexLogs()
+        try {
+            index.loadAll()
+
+            // 一条诊断 INFO：多目录并存，列全部候选、指明选中者与旧条目。
+            val info = appender.list.single {
+                it.level == Level.INFO && it.formattedMessage.contains("directory resolution")
+            }
+            assertTrue(info.formattedMessage.contains("2 candidate(s)"))
+            assertTrue(info.formattedMessage.contains("'501'"))
+            assertTrue(info.formattedMessage.contains("'501-Cool Title'"))
+            assertTrue(info.formattedMessage.contains("indexing '501-Cool Title'"))
+            assertTrue(info.formattedMessage.contains("previous index entry: none"))
+
+            assertEquals(1, index.pageCount(501L), "只索引最新目录；败者的页不合并")
+            assertEquals("0002.png", index.findPage(501L, 1)!!.fileName)
+            assertNull(index.findPage(501L, 0))
+            assertEquals(titled.absolutePath, index.dirFor(501L)!!.absolutePath)
+        } finally {
+            logger.detachAppender(appender)
+        }
+
+        // findDir 回落路径（索引 miss）与索引条目一致：invalidate 后查询。
+        index.invalidate(501L)
+        assertEquals(titled.absolutePath, index.dirFor(501L)!!.absolutePath)
+        assertEquals(1, index.pageCount(501L))
+    }
+
+    @Test
+    fun `rebuild follows mtime not listing order for same-gid directories (P2-b)`() {
+        // legacy 目录更新、titled 目录陈旧：胜者由 mtime 语义决定，绝不由
+        // listFiles 枚举顺序（改前是「枚举序最后一个覆盖」）碰运气。
+        val legacy = gidDir(503L)
+        pushFile(503L, "0001.jpg")
+        legacy.setLastModified(9_000_000)
+        val titled = File(tempDir, "503-Older Title").apply { mkdirs() }
+        File(titled, "0002.png").writeBytes(byteArrayOf(1, 2, 3))
+        titled.setLastModified(1_000_000)
+
+        index.loadAll()
+
+        assertEquals(1, index.pageCount(503L))
+        assertEquals(legacy.absolutePath, index.dirFor(503L)!!.absolutePath)
+        assertEquals("0001.jpg", index.findPage(503L, 0)!!.fileName)
+    }
+
+    @Test
+    fun `pickNewestDir breaks mtime ties by directory name deterministically (P2-b)`() {
+        val a = File(tempDir, "502-a").apply { mkdirs(); setLastModified(5_000) }
+        val b = File(tempDir, "502-b").apply { mkdirs(); setLastModified(5_000) }
+        assertEquals(b, DownloadDirIndex.pickNewestDir(listOf(a, b)), "平局 → 目录名升序")
+        assertEquals(b, DownloadDirIndex.pickNewestDir(listOf(b, a)), "与输入顺序无关")
+        a.setLastModified(9_000)
+        assertEquals(a, DownloadDirIndex.pickNewestDir(listOf(a, b)), "mtime 最新者胜")
+    }
+
+    // ---- P2-b：公共重解析入口 reResolveDir（根因区分诊断）----
+
+    @Test
+    fun `reResolveDir switches a stale-but-existing index entry to the newer directory (P2-b)`() {
+        val stale = File(tempDir, "505-Stale").apply { mkdirs() }
+        File(stale, "0001.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        stale.setLastModified(1_000_000)
+        index = newIndex(60_000)
+        index.loadAll()
+        assertEquals(1, index.pageCount(505L))
+        assertEquals(stale.absolutePath, index.dirFor(505L)!!.absolutePath)
+
+        // 外部出现更新的同 gid 目录；旧目录仍存在但不再最新——「目录存在但索引陈旧」。
+        val current = File(tempDir, "505-Current").apply { mkdirs() }
+        File(current, "0001.jpg").writeBytes(byteArrayOf(1, 2, 3))
+        File(current, "0002.png").writeBytes(byteArrayOf(1, 2, 3))
+        current.setLastModified(9_000_000)
+
+        val (logger, appender) = captureIndexLogs()
+        try {
+            assertEquals(2, index.reResolveDir(505L), "重解析返回新索引页数")
+            val info = appender.list.single {
+                it.level == Level.INFO && it.formattedMessage.contains("re-resolve gid=505")
+            }
+            assertTrue(
+                info.formattedMessage.contains("still exists but '505-Current' is newer"),
+                "根因诊断：目录存在但被更新者取代",
+            )
+        } finally {
+            logger.detachAppender(appender)
+        }
+
+        assertEquals(current.absolutePath, index.dirFor(505L)!!.absolutePath)
+        assertEquals(2, index.pageCount(505L))
+    }
+
+    @Test
+    fun `reResolveDir drops the entry when the indexed directory vanished (P2-b)`() {
+        val dir = gidDir(506L)
+        pushFile(506L, "0001.jpg")
+        index = newIndex(60_000)
+        index.loadAll()
+        assertEquals(1, index.pageCount(506L))
+
+        dir.deleteRecursively()
+
+        val (logger, appender) = captureIndexLogs()
+        try {
+            assertEquals(0, index.reResolveDir(506L), "根下无目录 → 0 页、条目摘除")
+            val info = appender.list.single {
+                it.level == Level.INFO && it.formattedMessage.contains("re-resolve gid=506")
+            }
+            assertTrue(info.formattedMessage.contains("had vanished"), "根因诊断：索引指向已消失目录")
+        } finally {
+            logger.detachAppender(appender)
+        }
+
+        assertNull(index.dirFor(506L))
+        assertEquals(0, index.pageCount(506L))
     }
 }
