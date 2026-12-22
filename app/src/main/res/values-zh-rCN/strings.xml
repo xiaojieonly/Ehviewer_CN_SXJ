@@ -222,6 +222,9 @@
     <string name="delete">删除</string>
     <string name="delete_quick_search_title">删除书签</string>
     <string name="delete_quick_search_message">删除“%s”？</string>
+    <string name="clear_quick_search">清空书签</string>
+    <string name="clear_quick_search_title">清空书签</string>
+    <string name="clear_quick_search_message">清空所有书签？</string>
     <string name="no_quick_search">这里是书签栏</string>
     <string name="add_quick_search_tip">画廊列表的状态将被保存为书签。如果你想保存搜索面板的状态，请先执行搜索。</string>
     <string name="readme">读我</string>

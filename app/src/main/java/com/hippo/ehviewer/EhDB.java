@@ -787,6 +787,11 @@ public class EhDB {
         dao.delete(quickSearch);
     }
 
+    public static synchronized void deleteAllQuickSearch() {
+        QuickSearchDao dao = sDaoSession.getQuickSearchDao();
+        dao.deleteAll();
+    }
+
     /**
      * 快速搜索项移动方法
      * 用于调整快速搜索项的顺序，通过时间戳来实现位置调整

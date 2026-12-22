@@ -222,6 +222,9 @@
     <string name="delete">刪除</string>
     <string name="delete_quick_search_title">刪除快速搜尋</string>
     <string name="delete_quick_search_message">刪除“%s”嗎？</string>
+    <string name="clear_quick_search">清空快速搜尋</string>
+    <string name="clear_quick_search_title">清空快速搜尋</string>
+    <string name="clear_quick_search_message">清空所有快速搜尋嗎？</string>
     <string name="no_quick_search">快速搜尋會顯示在這裡</string>
     <string name="add_quick_search_tip">圖庫列表的狀態將被儲存為快速搜尋。如果你想儲存搜尋面板的狀態，請先進行搜尋。</string>
     <string name="readme">讀我檔</string>

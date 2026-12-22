@@ -309,6 +309,9 @@
     <string name="delete">Delete</string>
     <string name="delete_quick_search_title">Delete Quick Search</string>
     <string name="delete_quick_search_message">Delete \"%s\"?</string>
+    <string name="clear_quick_search">Clear Quick Search</string>
+    <string name="clear_quick_search_title">Clear Quick Search</string>
+    <string name="clear_quick_search_message">Clear all saved quick searches?</string>
     <string name="no_quick_search">Quick search will be shown here</string>
     <string name="add_quick_search_tip">The state of gallery list will be saved as quick search. Perform a search first to save the state of search panel.</string>
     <string name="readme">README</string>

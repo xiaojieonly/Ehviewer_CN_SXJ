@@ -22,6 +22,8 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.NinePatchDrawable;
 import android.os.Bundle;
 import android.view.LayoutInflater;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
@@ -67,6 +69,10 @@ public final class QuickSearchScene extends ToolbarScene {
     private ViewTransition mViewTransition;
     @Nullable
     private RecyclerView.Adapter mAdapter;
+    @Nullable
+    private MenuItem mClearMenuItem;
+    @Nullable
+    private AlertDialog mClearDialog;
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
@@ -132,6 +138,55 @@ public final class QuickSearchScene extends ToolbarScene {
     }
 
     @Override
+    public int getMenuResId() {
+        return R.menu.scene_quick_search;
+    }
+
+    @Override
+    public void onMenuCreated(Menu menu) {
+        mClearMenuItem = menu.findItem(R.id.action_clear);
+        updateClearMenuItem();
+    }
+
+    @Override
+    public boolean onMenuItemClick(MenuItem item) {
+        if (item.getItemId() != R.id.action_clear ||
+                mQuickSearchList == null || mQuickSearchList.isEmpty()) {
+            return false;
+        }
+
+        Context context = getEHContext();
+        if (context == null) {
+            return false;
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(context)
+                .setTitle(R.string.clear_quick_search_title)
+                .setMessage(R.string.clear_quick_search_message)
+                .setPositiveButton(android.R.string.ok, (dialogInterface, which) -> {
+                    if (mQuickSearchList == null) {
+                        return;
+                    }
+                    EhDB.deleteAllQuickSearch();
+                    mQuickSearchList.clear();
+                    if (mAdapter != null) {
+                        mAdapter.notifyDataSetChanged();
+                    }
+                    updateView();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+        dialog.setOnDismissListener(dialogInterface -> {
+            if (mClearDialog == dialog) {
+                mClearDialog = null;
+            }
+        });
+        mClearDialog = dialog;
+        dialog.show();
+        return true;
+    }
+
+    @Override
     public void onDestroyView() {
         super.onDestroyView();
 
@@ -141,6 +196,11 @@ public final class QuickSearchScene extends ToolbarScene {
         }
 
         mViewTransition = null;
+        mClearMenuItem = null;
+        if (mClearDialog != null) {
+            mClearDialog.dismiss();
+            mClearDialog = null;
+        }
     }
 
     @Override
@@ -155,6 +215,13 @@ public final class QuickSearchScene extends ToolbarScene {
             } else {
                 mViewTransition.showView(1);
             }
+        }
+        updateClearMenuItem();
+    }
+
+    private void updateClearMenuItem() {
+        if (mClearMenuItem != null) {
+            mClearMenuItem.setEnabled(mQuickSearchList != null && !mQuickSearchList.isEmpty());
         }
     }
 
