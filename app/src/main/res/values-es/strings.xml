@@ -440,6 +440,8 @@
     <string name="no_history">Las galerías visualizadas se muestran aquí</string>
     <string name="clear_all">Limpiar todo</string>
     <string name="clear_all_history">¿Limpiar historial?</string>
+    <string name="clear_search_history">Borrar historial de búsqueda</string>
+    <string name="clear_search_history_confirm">¿Borrar todo el historial de búsqueda?</string>
 
     <!-- Filter -->
     <string name="filter">Bloquear galería</string>

@@ -113,6 +113,25 @@ public final class SearchDatabase {
     }
 
     /**
+     * 判断搜索历史表中是否还有记录。
+     * 建议列表据此决定是否显示清空入口；查询失败时视为没有历史。
+     */
+    public boolean hasHistory() {
+        Cursor cursor = null;
+        try {
+            cursor = mDatabase.rawQuery("SELECT 1 FROM " + TABLE_SUGGESTIONS + " LIMIT 1", null);
+            return cursor.moveToFirst();
+        } catch (SQLException e) {
+            Log.e(TAG, "hasHistory", e);
+            return false;
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+    }
+
+    /**
      * Reduces the length of the history table, to prevent it from growing too large.
      *
      * @param maxEntries Max entries to leave in the table. 0 means remove all entries.

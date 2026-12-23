@@ -451,6 +451,8 @@
     <string name="no_history">ประวัติการเข้าชมแกลเลอรี่จะอยู่ตรงนี้</string>
     <string name="clear_all">ลบทั้งหมด</string>
     <string name="clear_all_history">จะลบประวัติทั้งหมดเลยหรือไม่?</string>
+    <string name="clear_search_history">ล้างประวัติการค้นหา</string>
+    <string name="clear_search_history_confirm">ล้างประวัติการค้นหาทั้งหมดหรือไม่?</string>
 
     <!-- Filter -->
     <string name="filter">บล็อกแกลเลอรี่</string>
