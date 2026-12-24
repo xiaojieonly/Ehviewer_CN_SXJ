@@ -376,4 +376,8 @@ Here is the libraries
 
 [![Alt](https://repobeats.axiom.co/api/embed/e6becb5b041dae430dff7f85581aa1f91975d416.svg "Repobeats analytics image")](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/pulse)
 
+## Star History
+
+[![Star History Chart](https://api.star-history.com/chart?repos=xiaojieonly/ehviewer_cn_sxj&type=date&legend=top-left)](https://www.star-history.com/?repos=xiaojieonly%2Fehviewer_cn_sxj&type=date&legend=top-left)
+
 [![Star History Rank](https://api.star-history.com/badge?repo=xiaojieonly/Ehviewer_CN_SXJ&type=rank)](https://www.star-history.com/xiaojieonly/ehviewer_cn_sxj)
