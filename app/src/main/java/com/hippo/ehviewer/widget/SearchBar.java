@@ -44,6 +44,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
 import androidx.cardview.widget.CardView;
 
 import com.hippo.ehviewer.R;
@@ -221,6 +222,10 @@ public class SearchBar extends CardView implements View.OnClickListener,
                     }
                 }
             }
+        }
+
+        if (mSearchDatabase.hasHistory()) {
+            mSuggestionList.add(new ClearHistorySuggestion());
         }
 
         if (mSuggestionList.size() == 0) {
@@ -613,6 +618,9 @@ public class SearchBar extends CardView implements View.OnClickListener,
     }
 
     private class SuggestionAdapter extends BaseAdapter {
+        private static final int VIEW_TYPE_SUGGESTION = 0;
+        private static final int VIEW_TYPE_CLEAR_HISTORY = 1;
+
         private final LayoutInflater inflater;
 
         public SuggestionAdapter(LayoutInflater inflater) {
@@ -635,7 +643,27 @@ public class SearchBar extends CardView implements View.OnClickListener,
         }
 
         @Override
+        public int getViewTypeCount() {
+            return 2;
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            return mSuggestionList.get(position) instanceof ClearHistorySuggestion
+                    ? VIEW_TYPE_CLEAR_HISTORY
+                    : VIEW_TYPE_SUGGESTION;
+        }
+
+        @Override
         public View getView(int position, View convertView, ViewGroup parent) {
+            Suggestion suggestion = mSuggestionList.get(position);
+            if (suggestion instanceof ClearHistorySuggestion) {
+                if (convertView == null) {
+                    convertView = inflater.inflate(R.layout.item_clear_search_history, parent, false);
+                }
+                return convertView;
+            }
+
             LinearLayout linearLayout;
             if (convertView == null) {
                 linearLayout = (LinearLayout) inflater.inflate(R.layout.search_suggestion_item, parent, false);
@@ -645,8 +673,6 @@ public class SearchBar extends CardView implements View.OnClickListener,
             }
             TextView hintView = linearLayout.findViewById(R.id.hintView);
             TextView textView = linearLayout.findViewById(R.id.textView);
-
-            Suggestion suggestion = mSuggestionList.get(position);
 
             String hint = (String) suggestion.getText(hintView);
             String text = (String) suggestion.getText(textView);
@@ -800,6 +826,48 @@ public class SearchBar extends CardView implements View.OnClickListener,
             mSearchDatabase.deleteQuery(mQuery);
             updateSuggestions(false);
         }
+    }
+
+    /**
+     * 建议列表底部的清空搜索记录项。
+     * 点击后先确认，确认后清空全部历史并刷新列表；长按不删除单条记录。
+     */
+    private class ClearHistorySuggestion extends Suggestion {
+
+        @Override
+        public CharSequence getText(float textSize) {
+            return getContext().getString(R.string.clear_search_history);
+        }
+
+        @Override
+        public CharSequence getText(TextView textView) {
+            return getContext().getString(R.string.clear_search_history);
+        }
+
+        @Override
+        public void onClick() {
+            showClearSearchHistoryDialog();
+        }
+
+        @Override
+        public void onLongClick() {
+            // 清空项不响应长按删除
+        }
+    }
+
+    /**
+     * 弹出清空搜索记录确认框。
+     * 确认后清空搜索历史库并刷新建议列表；取消则保持原记录。
+     */
+    private void showClearSearchHistoryDialog() {
+        new AlertDialog.Builder(getContext())
+                .setMessage(R.string.clear_search_history_confirm)
+                .setPositiveButton(R.string.clear_all, (dialog, which) -> {
+                    mSearchDatabase.clearQuery();
+                    updateSuggestions(false);
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
 }

@@ -441,6 +441,8 @@
     <string name="no_history">Votre historique des lectures de galerie s\'affichera ici</string>
     <string name="clear_all">Tout effacer</string>
     <string name="clear_all_history">Effacer toute l\'historique ?</string>
+    <string name="clear_search_history">Effacer l\'historique de recherche</string>
+    <string name="clear_search_history_confirm">Effacer tout l\'historique de recherche ?</string>
 
     <!-- Filter -->
     <string name="filter">Bloqueur des galeries</string>

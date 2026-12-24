@@ -383,6 +383,8 @@
     <string name="no_history">Deiner Lesungsverlauf wird hier angezeigt.</string>
     <string name="clear_all">Verlaufdaten löschen</string>
     <string name="clear_all_history">Verlaufdaten löschen?</string>
+    <string name="clear_search_history">Suchverlauf löschen</string>
+    <string name="clear_search_history_confirm">Gesamten Suchverlauf löschen?</string>
     <string name="filter">Blocker</string>
     <string name="no_filter">Blocker werden hier angezeigt</string>
     <string name="filter_title">Titel</string>

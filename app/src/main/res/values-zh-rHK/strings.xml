@@ -491,6 +491,8 @@
     <string name="no_history">閲讀紀錄會顯示在此</string>
     <string name="clear_all">全部清除</string>
     <string name="clear_all_history">清除所有閲讀紀錄？</string>
+    <string name="clear_search_history">清空搜尋紀錄</string>
+    <string name="clear_search_history_confirm">清空所有搜尋紀錄？</string>
 
     <!-- Filter -->
     <string name="filter">封鎖畫廊</string>

@@ -435,6 +435,8 @@
     <string name="no_history">歷史紀錄將會顯示在這裡</string>
     <string name="clear_all">全部清除</string>
     <string name="clear_all_history">清除所有歷史紀錄？</string>
+    <string name="clear_search_history">清空搜尋紀錄</string>
+    <string name="clear_search_history_confirm">清空所有搜尋紀錄？</string>
 
     <!-- Filter -->
     <string name="filter">遮蔽圖庫</string>

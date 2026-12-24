@@ -419,6 +419,8 @@
     <string name="no_history">閲覧履歴はここに表示されます</string>
     <string name="clear_all">すべて削除</string>
     <string name="clear_all_history">閲覧履歴をすべて削除しますか？</string>
+    <string name="clear_search_history">検索履歴を削除</string>
+    <string name="clear_search_history_confirm">検索履歴をすべて削除しますか？</string>
     <!-- Filter -->
     <string name="filter">ギャラリーをブロック</string>
     <string name="no_filter">フィルターはここに表示されます</string>
