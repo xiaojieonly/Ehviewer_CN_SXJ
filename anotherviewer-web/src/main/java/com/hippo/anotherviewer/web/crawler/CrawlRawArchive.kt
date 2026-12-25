@@ -17,6 +17,9 @@ import java.time.LocalDate
  *
  * 只拦截同站 GET text/html 响应；图片/CDN 字节流与接口 JSON 不归档。
  * 落盘失败只告警——归档绝不阻塞抓取主链路。
+ * 空 body（0 字节或仅空白）不落盘：站点请求失败时 curl 会合成空响应
+ * （退出码 0、text/html、0 字节），照写会产出无信息量的 0 字节文件并
+ * 污染归档目录（生产曾单日积累上万个）。跳过时留一条 DEBUG 便于排查。
  *
  * 归档路径：`${anotherviewer.data-dir}/logs/crawl-raw/yyyy-MM-dd/<epochMs>-<kind>-<gid>.html`，
  * 并在同一份审计流水里写一条 `raw_page` 事件（path/bytes/url）。
@@ -46,6 +49,12 @@ class CrawlRawArchive(
         if (!contentType.contains("text/html", ignoreCase = true)) return response
         return try {
             val bytes = response.peekBody(MAX_CAPTURE_BYTES).bytes()
+            // 空 body 不落盘也不记审计事件（没有文件可指）；peek 不消费
+            // body，响应原样透传，下游语义不变。
+            if (isEmptyBody(bytes)) {
+                logger.debug("raw HTML body 为空（{} 字节），跳过归档：{}", bytes.size, request.url)
+                return response
+            }
             val kind = kindOf(request.url.toString())
             val gid = gidOf(request.url.toString())
             val dir = Paths.get(rawDir, LocalDate.now().toString())
@@ -78,6 +87,12 @@ class CrawlRawArchive(
     private fun gidOf(url: String): String {
         val m = GID.find(url) ?: return "0"
         return m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: "0"
+    }
+
+    /** body 是否为空：0 字节，或全部由 ASCII 空白字符组成。 */
+    private fun isEmptyBody(bytes: ByteArray): Boolean = bytes.all { b ->
+        b == ' '.code.toByte() || b == '\t'.code.toByte() || b == '\n'.code.toByte() ||
+            b == '\r'.code.toByte() || b == '\u000B'.code.toByte() || b == '\u000C'.code.toByte()
     }
 }
 
