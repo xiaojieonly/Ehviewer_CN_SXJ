@@ -141,6 +141,18 @@ class EhAvailabilityServiceTest {
         return server to "http://127.0.0.1:${server.address.port}/"
     }
 
+    private fun echoServerWithBody(status: Int, body: String): Pair<HttpServer, String> {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange: HttpExchange ->
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+            exchange.close()
+        }
+        server.start()
+        return server to "http://127.0.0.1:${server.address.port}/"
+    }
+
     @AfterEach
     fun stopServers() {
         servers.forEach { it.stop(0) }
@@ -152,7 +164,9 @@ class EhAvailabilityServiceTest {
     @Test
     fun `probeHttp treats 2xx and 3xx as reachable`() {
         // probeHttp 是原始 HTTP 探测（仅更新 lastReason）；状态转换由 probeNow 完成。
-        val (s2xx, u2) = echoServer(200)
+        // P0-1 规则变更：2xx 且空 body 现按软质失败计（isSoftDownBody），200 用例必须带真实 body；
+        // 3xx 空 body 仍是合法重定向。
+        val (s2xx, u2) = echoServerWithBody(200, "<html>ok</html>")
         servers.add(s2xx)
         val ok = EhAvailabilityService(noProxyManager(), u2, 5000)
         assertTrue(ok.probeHttp())
@@ -161,6 +175,16 @@ class EhAvailabilityServiceTest {
         servers.add(s3xx)
         val redirect = EhAvailabilityService(noProxyManager(), u3, 5000)
         assertTrue(redirect.probeHttp())
+    }
+
+    @Test
+    fun `probeHttp treats 2xx empty body as soft-down failure (P0-1)`() {
+        // echoServer(200) 以 -1 长度发响应头＝无 body：正是 2026-12-26 事故的软阻断签名。
+        val (server, url) = echoServer(200)
+        servers.add(server)
+        val h = EhAvailabilityService(noProxyManager(), url, 5000)
+        assertFalse(h.probeHttp())
+        assertEquals("probe 2xx empty body", h.status().lastReason)
     }
 
     @Test

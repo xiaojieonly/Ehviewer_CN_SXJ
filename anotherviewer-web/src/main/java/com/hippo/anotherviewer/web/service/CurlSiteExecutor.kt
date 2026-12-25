@@ -53,6 +53,14 @@ class CurlSiteExecutor(
      * on the response.
      */
     private val onSessionChallenge: () -> Unit = {},
+    /**
+     * P0-1 熔断喂入回调：站点软质形态失败（curlTimeout/curlExitN/emptyBody2xx/
+     * nonHtmlBody2xx/http403/http5xx）上报。SiteSessionManager 接到
+     * EhAvailabilityService.reportSiteRequestFailure。默认 no-op（直构测试不喂）。
+     */
+    private val onSiteRequestFailure: (String) -> Unit = {},
+    /** P0-1：任何真实上游投递上报（清零连续失败计数）。默认 no-op。 */
+    private val onSiteRequestSuccess: () -> Unit = {},
 ) : Interceptor {
 
     companion object {
@@ -110,9 +118,54 @@ class CurlSiteExecutor(
          */
         internal fun sanitizeHeaderValue(value: String): String =
             value.filter { it.code >= 0x20 && it.code != 0x7F }.trim()
+
+        /**
+         * P0-1 形态分类纯函数（与 [intercept] 异常分支同一口径，可直测）：
+         * - 2xx 且空 body → "emptyBody2xx"；
+         * - 403 / 429 / 5xx → "http<code>"（保留原码，聚合按形态 key）；
+         * - 其它 4xx → "http4xx"（同 key 聚合，避免 404/410 等碎片化）；
+         * - 其余（0、3xx 等）→ "http<code>"。
+         * 注意：intercept 仅在「非 2xx 或空 body」分支调用本函数；(200, false)
+         * 生产不可达，若被调用落入 else 分支得 "http200"（测试钉住）。
+         */
+        internal fun morphologyFor(code: Int, bodyEmpty: Boolean): String = when {
+            code in 200..299 && bodyEmpty -> "emptyBody2xx"
+            code == 403 || code == 429 || code in 500..599 -> "http$code"
+            code in 400..499 -> "http4xx"
+            else -> "http$code"
+        }
+
+        /**
+         * P0-1 熔断喂入谓词（与 [intercept] 内同一口径）：仅 2xx 空 body / 403 / 5xx
+         * 计入连续失败；404/429/3xx 等形态不喂（ban 另有 onDownloadBan 通道）。
+         */
+        internal fun feedsCircuit(morphology: String, code: Int): Boolean =
+            morphology == "emptyBody2xx" || morphology == "http403" || code in 500..599
+
+        /**
+         * P0-1 垃圾页判定纯函数：gallery 页面主机（见 [isGalleryPageHost]，非图片
+         * 主机、非 API 端点）的 2xx body 连 '<' 都没有——SiteEngine 必抛解析异常，
+         * 软质失败计入连续失败（2026-12-26 事故形态）。
+         */
+        internal fun isJunkPage2xx(host: String, url: String, bytes: ByteArray): Boolean =
+            isGalleryPageHost(host) &&
+                !url.contains("api.php") &&
+                !url.contains(REMOTE_API_MARKER) &&
+                bytes.indexOf('<'.code.toByte()) < 0
+
+        /** P0-1：是否 gallery 页面主机（服务 HTML）——图片主机（lofi./ehgt）不算。 */
+        internal fun isGalleryPageHost(host: String): Boolean =
+            !host.startsWith("lofi.") &&
+                (host.equals("exhentai.org") || host.endsWith(".exhentai.org") ||
+                    host.equals("e-hentai.org") || host.endsWith(".e-hentai.org"))
     }
 
     private val logger = LoggerFactory.getLogger(CurlSiteExecutor::class.java)
+
+    /** P2-1 异常日志聚合器（5 分钟窗口、按形态 key、惰性刷新；见 CurlSiteAnomalyAggregator）。 */
+    private val siteAnomalyAggregator = CurlSiteAnomalyAggregator(
+        emitSummary = { summary -> logger.warn(summary) },
+    )
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
@@ -138,10 +191,14 @@ class CurlSiteExecutor(
             val finished = process.waitFor(maxTimeSec, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                runCatching { onSiteRequestFailure("curlTimeout") }
+                    .onFailure { logger.warn("Site request failure callback failed (curlTimeout): {}", it.message) }
                 throw java.io.IOException("curl timed out for ${request.url}")
             }
             val exit = process.exitValue()
             if (exit != 0) {
+                runCatching { onSiteRequestFailure("curlExit$exit") }
+                    .onFailure { logger.warn("Site request failure callback failed (curlExit$exit): {}", it.message) }
                 throw java.io.IOException("curl exited $exit for ${request.url}")
             }
 
@@ -161,19 +218,45 @@ class CurlSiteExecutor(
             val headersRaw = headerFile.readText()
             rawSetCookies(headersRaw).forEach { responseHeaders.add("Set-Cookie", it) }
 
-            // 诊断日志：非 2xx 或空 body 时记录状态码/最终 URL/body 长度/重定向轨迹。
-            // 此前这类响应在下游日志里只剩 "SiteException: "（空消息），状态码被
-            // SiteEngine 的 ParseException 分支吞掉，根因不可定位（2026-12-26 生产
-            // 事故：detail 请求全部空 body、curl 退出码 0、无任何状态信息可见）。
+            // 诊断日志（P2-1 聚合）：非 2xx 或空 body——5 分钟窗口内同一形态 key 仅
+            // 首条完整 WARN，后续只计数抑制，窗口到期惰性刷一条汇总 WARN（见
+            // CurlSiteAnomalyAggregator）。此前这类响应在下游日志里只剩
+            // "SiteException: "（空消息），状态码被 SiteEngine 的 ParseException 分支
+            // 吞掉，根因不可定位（2026-12-26 生产事故：detail 请求全部空 body、
+            // curl 退出码 0、无任何状态信息可见）。
             if (code !in 200..299 || bytes.isEmpty()) {
                 val hops = headersRaw.lineSequence()
                     .filter { it.startsWith("HTTP/") || it.trim().lowercase().startsWith("location:") }
                     .joinToString(" | ") { it.trim() }
-                logger.warn(
-                    "Gallery Site response anomaly: url={} code={} effectiveUrl={} bodyLen={} " +
-                        "contentType={} hops=[{}]",
-                    request.url, code, effectiveUrl, bytes.size, contentType, hops.take(800),
-                )
+                val morphology = morphologyFor(code, bytes.isEmpty())
+                // P0-1 熔断喂入：仅站点软质形态计入连续失败（2xx 空 body / 403 / 5xx）；
+                // 404/429/3xx 属单页缺失或限流事件，不喂熔断（ban 另有 onDownloadBan 通道）。
+                if (feedsCircuit(morphology, code)) {
+                    runCatching { onSiteRequestFailure(morphology) }
+                        .onFailure { logger.warn("Site request failure callback failed ($morphology): {}", it.message) }
+                }
+                val sample = "url=${request.url} code=$code effectiveUrl=$effectiveUrl " +
+                    "bodyLen=${bytes.size} contentType=$contentType hops=[${hops.take(800)}]"
+                if (siteAnomalyAggregator.record(morphology, sample) == CurlSiteAnomalyAggregator.Decision.LOG_FULL) {
+                    logger.warn(
+                        "Gallery Site response anomaly: url={} code={} effectiveUrl={} bodyLen={} " +
+                            "contentType={} hops=[{}]",
+                        request.url, code, effectiveUrl, bytes.size, contentType, hops.take(800),
+                    )
+                }
+            } else if (code in 200..299) {
+                // P0-1 熔断喂入：2xx 有真实内容＝成功，清零连续失败计数。例外形态：
+                // gallery 页面主机（非图片主机、非 API 端点）的 2xx body 连 '<' 都没有——
+                // SiteEngine 必抛解析异常（"HTTP 200 non-HTML body"，SiteEngine.java:156-165），
+                // 软质失败，计入连续失败（2026-12-26 事故：detail body 全空/垃圾、curl 退出码 0）。
+                val junkPage = isJunkPage2xx(request.url.host, request.url.toString(), bytes)
+                if (junkPage) {
+                    runCatching { onSiteRequestFailure("nonHtmlBody2xx") }
+                        .onFailure { logger.warn("Site request failure callback failed (nonHtmlBody2xx): {}", it.message) }
+                } else {
+                    runCatching { onSiteRequestSuccess() }
+                        .onFailure { logger.warn("Site request success callback failed: {}", it.message) }
+                }
             }
 
             // 跟随完重定向后仍落在 remoteapi.php（或响应头暴露了该跳转）＝存储的
@@ -183,11 +266,17 @@ class CurlSiteExecutor(
             val sessionChallenge = effectiveUrl.contains(REMOTE_API_MARKER) ||
                 headersRaw.contains(REMOTE_API_MARKER, ignoreCase = true)
             if (sessionChallenge) {
-                logger.warn(
-                    "Gallery Site session challenge detected (remoteapi.php) for {}; " +
-                        "stored session rejected, invalidating so re-login can proceed",
-                    request.url,
-                )
+                // P2-1：挑战 WARN 同窗口聚合（行为不变：标记头+失效回调每请求照旧）。
+                if (siteAnomalyAggregator.record(
+                        "sessionChallenge",
+                        "url=${request.url} effectiveUrl=$effectiveUrl",
+                    ) == CurlSiteAnomalyAggregator.Decision.LOG_FULL) {
+                    logger.warn(
+                        "Gallery Site session challenge detected (remoteapi.php) for {}; " +
+                            "stored session rejected, invalidating so re-login can proceed",
+                        request.url,
+                    )
+                }
                 responseHeaders.add(SESSION_CHALLENGE_HEADER, "1")
                 runCatching(onSessionChallenge)
                     .onFailure { logger.warn("Session challenge invalidation callback failed: {}", it.message) }
@@ -308,4 +397,62 @@ class CurlSiteExecutor(
             host.equals("e-hentai.org") || host.endsWith(".e-hentai.org") ||
             host.equals("lofi.e-hentai.org") || host.endsWith(".lofi.e-hentai.org") ||
             host.equals("ehgt.org") || host.endsWith(".ehgt.org")
+}
+
+/**
+ * P2-1 CurlSiteExecutor 侧异常日志聚合器（自包含副本；DownloadService 侧另有一份
+ * DownloadAnomalyAggregator——刻意不抽公共基类，设计约束不允许新增主源文件）。
+ *
+ * 5 分钟窗口内按 key：[record] 首次返回 [Decision.LOG_FULL]（调用方打完整 WARN），
+ * 后续只累计抑制计数；每次 record 时惰性刷新——窗口已过期且抑制数 > 0 的 key 经
+ * [emitSummary] 发一条汇总 WARN（形态/样例/累计/抑制数/时间跨度）后移除；抑制数
+ * == 0 的 key 静默移除。不引入常驻线程：刷新点就是每次异常事件。
+ */
+internal class CurlSiteAnomalyAggregator(
+    private val windowMs: Long = 5 * 60 * 1000L,
+    private val emitSummary: (String) -> Unit = {},
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    internal enum class Decision { LOG_FULL, SUPPRESS }
+
+    private class Entry(
+        var first: Long,
+        var last: Long,
+        var count: Int,
+        var suppressed: Int,
+        var sample: String,
+    )
+
+    private val entries = LinkedHashMap<String, Entry>()
+
+    /** 记录一次异常：窗口内首条返回 [Decision.LOG_FULL]（调用方打完整 WARN），其余 SUPPRESS（已计数）。 */
+    @Synchronized
+    fun record(key: String, sample: String): Decision {
+        val t = now()
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (t - e.value.last > windowMs) {
+                if (e.value.suppressed > 0) {
+                    emitSummary(
+                        "Curl Site anomaly summary (${windowMs}ms window): key=${e.key} " +
+                            "cumulative ${e.value.count} times (suppressed ${e.value.suppressed} full WARNs) " +
+                            "first=${java.time.Instant.ofEpochMilli(e.value.first)} " +
+                            "last=${java.time.Instant.ofEpochMilli(e.value.last)} sample=${e.value.sample}"
+                    )
+                }
+                it.remove()
+            }
+        }
+        val entry = entries.getOrPut(key) { Entry(t, t, 0, 0, sample.take(300)) }
+        entry.last = t
+        entry.count++
+        return if (entry.count == 1) {
+            entry.sample = sample.take(300)
+            Decision.LOG_FULL
+        } else {
+            entry.suppressed++
+            Decision.SUPPRESS
+        }
+    }
 }

@@ -44,6 +44,15 @@ data class AvailabilityStatus(
  * Testability: a [probe] lambda may be injected at construction time to fake
  * network results deterministically (state transitions/blocked short-circuits
  * are then fully testable without a JVM client or the system curl executor).
+ *
+ * P0-1（2026-12-26 事故应对）：CurlSiteExecutor 经 [reportSiteRequestFailure] /
+ * [reportSiteRequestSuccess] 喂入真实请求形态；连续失败 ≥ site-failure-threshold
+ * （默认 40）触发 siteDownUntil 冷却（默认 10 分钟），[isBlocked] 立即生效。
+ * 冷却到期后 [isBlocked] 惰性触发异步单飞半开探测（专用守护线程，与手动探测
+ * 分开）。站点阻断与 ban 语义（state/bannedUntil）完全分离：不触碰、不签名、
+ * 不清 cookie。例外：半开探测复用 [probeHttp]，其真实封禁分支（recordBan）
+ * 仍会写 bannedUntil/state/lastReason——真实封禁信号应当被尊重；失败分支的
+ * lastReason 恢复带 isBanMessage 守卫（见 [runHalfOpenProbe]）。
  */
 @Service
 class EhAvailabilityService(
@@ -52,6 +61,14 @@ class EhAvailabilityService(
     private val probeUrl: String,
     @Value("\${anotherviewer.availability.probe-timeout-ms:12000}")
     private val probeTimeoutMs: Long,
+    /** P0-1：连续站点失败触发熔断的阈值（可配置，默认 40 次）。 */
+    @Value("\${anotherviewer.availability.site-failure-threshold:40}")
+    private val siteFailureThreshold: Int = 40,
+    /** P0-1：熔断冷却时长（ms，可配置，默认 10 分钟）。 */
+    @Value("\${anotherviewer.availability.site-down-cooldown-ms:600000}")
+    private val siteDownCooldownMs: Long = 600_000L,
+    // probe 保持在最后：Kotlin 尾随 lambda 约定绑定最后一个参数
+    // （AutoHarvestFlowTest 等以 `... ) { false }` 尾随 lambda 直构）。
     private val probe: (() -> Boolean)? = null,
 ) {
     private val logger = LoggerFactory.getLogger(EhAvailabilityService::class.java)
@@ -105,6 +122,21 @@ class EhAvailabilityService(
     /** Single-flight guard for [probeNow]. */
     private val probeInFlight = AtomicBoolean(false)
 
+    /** P0-1 站点熔断：冷却到期时刻（epoch ms；0=未熔断）。与 state/bannedUntil 完全分离。 */
+    @Volatile
+    private var siteDownUntil: Long = 0L
+
+    /** P0-1 熔断触发时的最后失败形态（日志/排查用）。 */
+    @Volatile
+    private var siteDownReason: String? = null
+
+    /** P0-1 连续站点失败计数（任何真实投递清零；报告在热路径，@Volatile 快路径）。 */
+    @Volatile
+    private var consecutiveSiteFailures: Int = 0
+
+    /** P0-1 半开探测单飞守护（冷却到期后只发一次，专用守护线程执行）。 */
+    private val siteProbeInFlight = AtomicBoolean(false)
+
     fun isBlocked(): Boolean {
         val now = System.currentTimeMillis()
         // 封禁到期时把 recordBan 置的 DOWN 一并放行；否则恢复调度会每 15s 重排自己。
@@ -112,7 +144,12 @@ class EhAvailabilityService(
         if (bannedUntil in 1L..now) {
             expireBanIfDue(now)
         }
-        return bannedUntil > now || state == State.DOWN
+        // P0-1 惰性半开：冷却到期仍视同阻塞，异步触发一次半开探测
+        // （isBlocked 在请求热路径上，探测在专用守护线程跑，绝不同步阻塞调用方）。
+        if (siteDownUntil in 1L..now) {
+            runHalfOpenProbe()
+        }
+        return bannedUntil > now || state == State.DOWN || siteDownUntil > 0
     }
 
     /**
@@ -214,6 +251,96 @@ class EhAvailabilityService(
     }
 
     /**
+     * P0-1 站点失败喂入（经 CurlSiteExecutor 回调）：连续站点软质形态失败计数；
+     * 计数 ≥ siteFailureThreshold 且当前不在冷却中 → 置 siteDownUntil = now + cooldown，
+     * [isBlocked] 立即生效（复用 startDownloadInternal / recoverOrphanedDownloads 等既有
+     * 短路）。与 ban 语义完全分离：不触碰 bannedUntil/state/lastReason、不签名、不清 cookie。
+     */
+    fun reportSiteRequestFailure(reason: String) {
+        val now = System.currentTimeMillis()
+        var tripped = false
+        var count = 0
+        synchronized(stateLock) {
+            consecutiveSiteFailures++
+            count = consecutiveSiteFailures
+            // P2-8：阈值误配 ≤0 按 1 处理（否则首个失败即熔断）。
+            if (count >= siteFailureThreshold.coerceAtLeast(1) && siteDownUntil <= now) {
+                siteDownUntil = now + siteDownCooldownMs
+                siteDownReason = reason.take(512)
+                tripped = true
+            }
+        }
+        if (tripped) {
+            logger.warn(
+                "Site consecutive failures {} >= threshold {}: circuit breaker tripped, cooling down {} min (last failure morphology: {})",
+                count, siteFailureThreshold, siteDownCooldownMs / 60_000, siteDownReason,
+            )
+        }
+    }
+
+    /** P0-1 成功喂入：任何真实的上游投递清零连续失败计数（热路径，计数为 0 时直接返回）。 */
+    fun reportSiteRequestSuccess() {
+        if (consecutiveSiteFailures == 0) return
+        synchronized(stateLock) { consecutiveSiteFailures = 0 }
+        logger.debug("Site consecutive failure counter reset (upstream delivered real content)")
+    }
+
+    /**
+     * P0-1 半开探测（惰性触发、单飞、守护线程）：冷却到期后由 [isBlocked] 触发。
+     * 成功：清 siteDownUntil + 计数清零 + 恢复流量；失败：再冷却一个周期。
+     * 探测失败时恢复 lastReason——[expireBanIfDue] 靠 isBanMessage(lastReason) 判定
+     * 封禁到期能否恢复 UP，探测形态文本（如 "probe 2xx empty body"）会毁掉 ban 判据。
+     * 恢复带 isBanMessage 守卫（P1-1 审查修正）：探测期间 probeHttp 封禁分支
+     * （recordBan）写入的真实封禁文本绝不覆盖；守卫与再冷却在同一 stateLock 块内原子完成。
+     */
+    private fun runHalfOpenProbe() {
+        if (!siteProbeInFlight.compareAndSet(false, true)) return
+        val t = Thread({
+            try {
+                val savedReason = lastReason
+                val ok = try {
+                    probe?.invoke() ?: probeHttp()
+                } catch (e: Exception) {
+                    false
+                }
+                if (ok) {
+                    synchronized(stateLock) {
+                        siteDownUntil = 0L
+                        siteDownReason = null
+                        consecutiveSiteFailures = 0
+                    }
+                    logger.info("Site circuit half-open probe succeeded: circuit closed, resuming traffic")
+                } else {
+                    synchronized(stateLock) {
+                        // P1-1：probeHttp 的封禁分支（recordBan）可能在探测窗口内写入
+                        // 真实封禁原因——isBanMessage(lastReason) 命中的封禁文本绝不
+                        // 覆盖（expireBanIfDue 判封禁到期能否恢复 UP 的判据依赖它）；
+                        // 探测形态文本（"probe 2xx empty body" 等，不含 BAN_MARKERS）
+                        // 才照常恢复。恢复与再冷却同一锁块内原子完成。
+                        if (lastReason != savedReason && !isBanMessage(lastReason)) lastReason = savedReason
+                        siteDownUntil = System.currentTimeMillis() + siteDownCooldownMs
+                    }
+                    logger.warn(
+                        "Site circuit half-open probe still failing: re-cooling {} min",
+                        siteDownCooldownMs / 60_000,
+                    )
+                }
+            } catch (e: Exception) {
+                logger.warn("Site circuit half-open probe thread error: {}", e.message)
+            } finally {
+                siteProbeInFlight.set(false)
+            }
+        }, "eh-site-down-probe")
+        t.isDaemon = true
+        // P2-2：线程创建失败（罕见 OOM）不得泄入 isBlocked 热路径；复位单飞
+        // 标志，避免后续半开探测被永跳。
+        runCatching { t.start() }.onFailure {
+            siteProbeInFlight.set(false)
+            logger.warn("Site circuit half-open probe thread failed to start: {}", it.message)
+        }
+    }
+
+    /**
      * Manual probe: one real upstream request, single-flighted.
      *
      * Returns `true` when the site is reachable (UP) and `false` when it is
@@ -264,7 +391,8 @@ class EhAvailabilityService(
      * The real probe: HEAD [probeUrl] (default https://e-hentai.org) through the
      * dedicated [probeClient] (proxy-chain aware), bounded by
      * anotherviewer.availability.probe-timeout-ms (default 12000). Any 2xx/3xx
-     * counts as reachable; 4xx/5xx/exceptions count as DOWN. On failure
+     * counts as reachable (P0-1 例外：2xx 且 body 为空按软质失败计，见 [isSoftDownBody]);
+     * 4xx/5xx/exceptions count as DOWN. On failure
      * [lastReason] is set so [probeNow] records the actual cause.
      *
      * Standalone client (not the shared session client): the latter carries
@@ -317,6 +445,14 @@ class EhAvailabilityService(
         }
 
         /**
+         * P0-1 探测新规则：2xx 且 body 为空（纯空白也算空）＝软质失败形态
+         * （2026-12-26 生产事故：请求返回 HTTP 200 + 空 body、curl 退出码 0）。
+         * 3xx 空 body 属合法重定向，不在规则内。
+         */
+        internal fun isSoftDownBody(code: Int, bodyText: String): Boolean =
+            code in 200..299 && bodyText.isBlank()
+
+        /**
          * 从封禁页文本解析剩余时长，如 "The ban expires in 8 hours and 58 minutes"；
          * 文本为空、没有 "ban expires in" 或解析不出正时长时返回 [fallbackMs]（默认 12h）。
          *
@@ -363,7 +499,11 @@ class EhAvailabilityService(
                 if (response.code in 200..399) {
                     // HEAD 看不到封禁页内容（封禁页也是 200），GET 读正文才能识别 ban。
                     val bodyText = response.body?.use { it.string() }.orEmpty()
-                    if (isBanMessage(bodyText)) {
+                    if (isSoftDownBody(response.code, bodyText)) {
+                        // P0-1 新规则：2xx + 空 body ＝软质失败（3xx 空 body 属合法重定向）。
+                        lastReason = "probe 2xx empty body"
+                        false
+                    } else if (isBanMessage(bodyText)) {
                         lastReason = "EH temporarily banned"
                         recordBan(bodyText)
                         false

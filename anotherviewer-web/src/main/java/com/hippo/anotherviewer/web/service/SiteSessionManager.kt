@@ -53,6 +53,8 @@ class SiteSessionManager(
     /** 抓取审计流水与原始 HTML 归档（可空：测试直构时保持默认关闭）。 */
     private val audit: com.hippo.anotherviewer.web.crawler.CrawlAuditLogger? = null,
     private val rawArchive: com.hippo.anotherviewer.web.crawler.CrawlRawArchive? = null,
+    /** P0-1 熔断喂入：EhAvailabilityService（可空：测试直构保持源兼容；null=不喂熔断）。 */
+    private val availability: EhAvailabilityService? = null,
 ) {
 
     /** v4 打戳助手：有 SyncClock 走服务器单调时钟，直构测试场景回落墙钟。 */
@@ -96,6 +98,10 @@ class SiteSessionManager(
                         logger.warn("Session challenge sign-out failed: {}", it.message)
                     }
                 },
+                // P0-1 熔断喂入：站点软质形态失败/成功投递进 EhAvailabilityService 的
+                // 独立触发源（与 ban 语义完全分离，见 reportSiteRequestFailure KDoc）。
+                onSiteRequestFailure = { reason -> availability?.reportSiteRequestFailure(reason) },
+                onSiteRequestSuccess = { availability?.reportSiteRequestSuccess() },
             ))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
