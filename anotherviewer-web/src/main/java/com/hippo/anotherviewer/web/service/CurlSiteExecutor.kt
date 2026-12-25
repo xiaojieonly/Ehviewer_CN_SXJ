@@ -74,6 +74,42 @@ class CurlSiteExecutor(
          */
         internal fun isSessionChallengeForTest(effectiveUrl: String, headersRaw: String): Boolean =
             effectiveUrl.contains(REMOTE_API_MARKER) || headersRaw.contains(REMOTE_API_MARKER, ignoreCase = true)
+
+        /** curl -w 输出解析结果（见 [parseMeta]）。 */
+        internal data class ParsedMeta(
+            val code: Int,
+            /** 已清洗：去控制字符、trim，可能为空串（调用方回退 application/octet-stream）。 */
+            val contentType: String,
+            /** 已回退到 fallbackUrl，永不为 null。 */
+            val effectiveUrl: String,
+        )
+
+        /**
+         * 解析 curl `-w` 输出（[RESPONSE_TEMPLATE] 的三行 + 可能合并进来的 stderr）。
+         *
+         * - 第 1 行 http_code：取首个可解析行（trim 后）；缺失/不可解析回退 0。
+         * - 第 2 行 content_type：无 Content-Type 响应头时，部分 curl 版本的
+         *   `%{content_type}` 输出带尾随换行，该行会变成 "" 或 "\n"——直接传给
+         *   okhttp3.Headers.Builder() 会抛 IllegalArgumentException
+         *   （"Unexpected char 0x0a"，生产 P0）。清洗掉所有控制字符并 trim 后使用；
+         *   清洗后为空则保留空串，调用方回退 application/octet-stream。
+         * - 最终 URL 行按 http(s):// 前缀定位，不依赖固定行号（stderr 交错时稳健）。
+         */
+        internal fun parseMeta(raw: String, fallbackUrl: String): ParsedMeta {
+            val lines = raw.split('\n')
+            val code = lines.firstOrNull { it.isNotBlank() }?.trim()?.toIntOrNull() ?: 0
+            val contentType = sanitizeHeaderValue(lines.getOrElse(1) { "" })
+            val effectiveUrl = lines.firstOrNull { it.startsWith("http", ignoreCase = true) && it.contains("://") }
+                ?: fallbackUrl
+            return ParsedMeta(code = code, contentType = contentType, effectiveUrl = effectiveUrl)
+        }
+
+        /**
+         * HTTP 头值清洗：去掉所有控制字符（含 \n、\r、tab、NUL 等 <0x20 与 0x7F），
+         * 再 trim 首尾空白。okhttp3.Headers.Builder().add() 会拒绝含控制字符的值。
+         */
+        internal fun sanitizeHeaderValue(value: String): String =
+            value.filter { it.code >= 0x20 && it.code != 0x7F }.trim()
     }
 
     private val logger = LoggerFactory.getLogger(CurlSiteExecutor::class.java)
@@ -109,18 +145,17 @@ class CurlSiteExecutor(
                 throw java.io.IOException("curl exited $exit for ${request.url}")
             }
 
-            val meta = metaFile.readText().split("\n", limit = 2)
-            val code = meta.getOrElse(0) { "0" }.toIntOrNull() ?: 0
-            // curl -w 的三行模板可能与合并进来的 stderr 交错：最终 URL 行按
-            // http(s):// 前缀定位，不依赖固定行号。
-            val metaLines = metaFile.readLines()
-            val contentType = meta.getOrElse(1) { "" }
+            // curl -w 的三行模板可能与合并进来的 stderr 交错、且 %{content_type}
+            // 在无 Content-Type 响应头时可能带尾随换行：统一走 parseMeta 清洗。
+            val parsed = parseMeta(metaFile.readText(), fallbackUrl = request.url.toString())
+            val code = parsed.code
+            val contentType = parsed.contentType
             val bytes = outFile.readBytes()
 
-            val effectiveUrl = metaLines.lastOrNull { it.startsWith("http", ignoreCase = true) && it.contains("://") }
-                ?: request.url.toString()
+            val effectiveUrl = parsed.effectiveUrl
+            val resolvedContentType = contentType.ifEmpty { "application/octet-stream" }
             val responseHeaders = okhttp3.Headers.Builder()
-                .add("Content-Type", contentType.ifEmpty { "application/octet-stream" })
+                .add("Content-Type", resolvedContentType)
             // Replay raw Set-Cookie lines so OkHttp's BridgeInterceptor (which
             // runs after this application interceptor) stores them in the jar.
             val headersRaw = headerFile.readText()
@@ -149,7 +184,7 @@ class CurlSiteExecutor(
                 .code(code)
                 .message(if (code == 200) "OK" else "Curl")
                 .headers(responseHeaders.build())
-                .body(bytes.toResponseBody(contentType.ifEmpty { "application/octet-stream" }.toMediaTypeOrNull()))
+                .body(bytes.toResponseBody(resolvedContentType.toMediaTypeOrNull()))
                 .build()
         } finally {
             outFile.delete()

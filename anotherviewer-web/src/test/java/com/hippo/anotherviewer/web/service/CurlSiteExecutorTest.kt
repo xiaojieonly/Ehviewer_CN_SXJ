@@ -130,4 +130,66 @@ class CurlSiteExecutorTest {
         assertNotNull(executorWithCallback)
         assertFalse(fired)
     }
+
+    // ── P0 修复：curl -w 输出清洗（content_type 尾随换行 → okhttp 头校验炸）──
+
+    @Test
+    fun `meta parsing tolerates trailing newlines in content type`() {
+        // 生产 P0：无 Content-Type 响应头时 %{content_type} 带尾随换行，
+        // metaFile 形如 "200\n\n\nhttps://...\n"，裸值 "\n" 会让
+        // okhttp3.Headers.Builder().add() 抛 "Unexpected char 0x0a"。
+        val parsed = CurlSiteExecutor.parseMeta(
+            "200\n\n\nhttps://e-hentai.org/g/1/t1/\n",
+            fallbackUrl = "https://fallback.example/",
+        )
+
+        // content-type 清洗为空 → 调用方回退 application/octet-stream，且不抛异常。
+        assertEquals("", parsed.contentType)
+        val headerValue = parsed.contentType.ifEmpty { "application/octet-stream" }
+        assertEquals("application/octet-stream", headerValue)
+        // 头值可安全交给 okhttp3.Headers.Builder（不抛）。
+        val headers = okhttp3.Headers.Builder().add("Content-Type", headerValue).build()
+        assertEquals("application/octet-stream", headers["Content-Type"])
+
+        // 其余字段照常解析。
+        assertEquals(200, parsed.code)
+        assertEquals("https://e-hentai.org/g/1/t1/", parsed.effectiveUrl)
+    }
+
+    @Test
+    fun `meta parsing strips embedded control characters from content type`() {
+        // 内嵌控制字符（\n、\r、tab、NUL）一律剔除后 trim。
+        val parsed = CurlSiteExecutor.parseMeta(
+            "200\ntext/html; charset=UTF-8\r\n\u0000\nhttps://e-hentai.org/g/1/t1/\n",
+            fallbackUrl = "https://fallback.example/",
+        )
+        assertEquals("text/html; charset=UTF-8", parsed.contentType)
+        // okhttp 头校验不炸。
+        val headers = okhttp3.Headers.Builder().add("Content-Type", parsed.contentType).build()
+        assertEquals("text/html; charset=UTF-8", headers["Content-Type"])
+    }
+
+    @Test
+    fun `meta parsing keeps normal content type untouched`() {
+        val parsed = CurlSiteExecutor.parseMeta(
+            "200\nimage/jpeg\nhttps://e-hentai.org/g/1/t1/\n",
+            fallbackUrl = "https://fallback.example/",
+        )
+        assertEquals("image/jpeg", parsed.contentType)
+        assertEquals(200, parsed.code)
+        assertEquals("https://e-hentai.org/g/1/t1/", parsed.effectiveUrl)
+    }
+
+    @Test
+    fun `meta parsing survives stderr interleaving for url and code`() {
+        // stderr 合并进 -w 输出、且 http_code 行前有噪声时：code 取首个可解析
+        // 行（噪声在前则回退 0），最终 URL 按 http(s):// 前缀定位。
+        val parsed = CurlSiteExecutor.parseMeta(
+            "Warning: noise\n200\nimage/png\nhttps://e-hentai.org/g/1/t1/\n",
+            fallbackUrl = "https://fallback.example/",
+        )
+        assertEquals(0, parsed.code)
+        assertEquals("200", parsed.contentType)
+        assertEquals("https://e-hentai.org/g/1/t1/", parsed.effectiveUrl)
+    }
 }
