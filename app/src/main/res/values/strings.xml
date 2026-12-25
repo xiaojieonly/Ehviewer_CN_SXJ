@@ -368,6 +368,7 @@
     <string name="fav_dialog_remove">Remove favorite</string>
     <string name="fav_dialog_saved">Favorite saved</string>
     <string name="fav_dialog_failure">Couldn’t update favorite</string>
+    <string name="fav_local_saved_cloud_delete_failed">Saved locally. Couldn’t confirm removal from cloud favorites.</string>
     <string name="fav_switcher_all_cloud">All</string>
     <string name="fav_switcher_local">Local</string>
     <string name="fav_switcher_open_drawer">Manage collections</string>

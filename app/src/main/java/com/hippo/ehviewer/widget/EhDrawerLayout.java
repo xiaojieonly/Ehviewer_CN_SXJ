@@ -21,7 +21,6 @@ import android.content.Context;
 import android.graphics.Rect;
 import android.os.Build;
 import android.util.AttributeSet;
-import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import androidx.annotation.Nullable;
@@ -39,7 +38,7 @@ public class EhDrawerLayout extends DrawerLayout {
 
     private List<View> mAboveSnackViewList;
     private List<View> mSwipeExclusionViews;
-    private boolean mBlockDrawerDragForGesture;
+    private int mExclusionPointerId = MotionEvent.INVALID_POINTER_ID;
     private final int[] mTempLocation = new int[2];
     private final Rect mTempRect = new Rect();
     private final int mSwipeExclusionPadY;
@@ -76,7 +75,7 @@ public class EhDrawerLayout extends DrawerLayout {
         if (mSwipeExclusionViews == null || mSwipeExclusionViews.isEmpty()) {
             return false;
         }
-        if (isDrawerOpen(Gravity.LEFT) || isDrawerOpen(Gravity.RIGHT)) {
+        if (isDrawersVisible()) {
             return false;
         }
         final float rawX = ev.getRawX();
@@ -101,30 +100,33 @@ public class EhDrawerLayout extends DrawerLayout {
     }
 
     @Override
-    public boolean onInterceptTouchEvent(MotionEvent ev) {
-        final int action = ev.getActionMasked();
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
-            mBlockDrawerDragForGesture = isTouchInSwipeExclusionView(ev);
+            mExclusionPointerId = isTouchInSwipeExclusionView(ev)
+                    ? ev.getPointerId(0) : MotionEvent.INVALID_POINTER_ID;
+        } else if (action == MotionEvent.ACTION_POINTER_UP
+                && ev.getPointerId(ev.getActionIndex()) == mExclusionPointerId) {
+            // DrawerLayout never received DOWN. Keep the entire gesture with the child.
+            mExclusionPointerId = ev.getPointerId(ev.getActionIndex() == 0 ? 1 : 0);
         }
-        if (mBlockDrawerDragForGesture) {
+        try {
+            return super.dispatchTouchEvent(ev);
+        } finally {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                mBlockDrawerDragForGesture = false;
+                mExclusionPointerId = MotionEvent.INVALID_POINTER_ID;
             }
-            return false;
         }
-        return super.onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        return mExclusionPointerId == MotionEvent.INVALID_POINTER_ID && super.onInterceptTouchEvent(ev);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        if (mBlockDrawerDragForGesture) {
-            final int action = ev.getActionMasked();
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                mBlockDrawerDragForGesture = false;
-            }
-            return false;
-        }
-        return super.onTouchEvent(ev);
+        return mExclusionPointerId == MotionEvent.INVALID_POINTER_ID && super.onTouchEvent(ev);
     }
 
     public void addAboveSnackView(View view) {

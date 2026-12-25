@@ -12,6 +12,7 @@ import androidx.core.view.isVisible
 import com.hippo.ehviewer.EhApplication
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
+import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhRequestBuilder
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.data.GalleryInfo
@@ -137,6 +138,17 @@ object FavoriteSlotDialog {
 
     @JvmStatic
     fun show(context: Context, info: GalleryInfo, current: Int, listener: Listener, onCancel: Runnable) {
+        show(context, info, current, { slot, note, remember, _ ->
+            listener.onSelect(slot, note, remember)
+        }, onCancel)
+    }
+
+    fun interface SelectionListener {
+        fun onSelect(slot: Int, note: String, remember: Boolean, existingCloud: Boolean)
+    }
+
+    @JvmStatic
+    fun show(context: Context, info: GalleryInfo, current: Int, listener: SelectionListener, onCancel: Runnable) {
         if (isActivityUnavailable(context)) {
             onCancel.run()
             return
@@ -149,8 +161,10 @@ object FavoriteSlotDialog {
         val rows = items.associateWith { ItemFavoriteSlotBinding.inflate(inflater, view.slots, true) }
         var active = current
         var selected = current
+        var selectionTouched = false
         var submitted = false
-        var noteReady = current == NONE || current == LOCAL
+        var loaded: CloudFavorite? = null
+        var displayedNote = ""
         var pending: Call? = null
 
         view.remember.isVisible = !managing
@@ -161,7 +175,7 @@ object FavoriteSlotDialog {
         if (managing) {
             builder.setNeutralButton(R.string.fav_dialog_remove) { _, _ ->
                 submitted = true
-                listener.onSelect(NONE, "", false)
+                listener.onSelect(NONE, "", false, loaded?.existing == true)
             }
         }
         val dialog = builder.show()
@@ -176,6 +190,7 @@ object FavoriteSlotDialog {
                 bindRow(row, slot, active, selected)
             }
             val cloud = selected in colors.indices || selected == UNKNOWN_CLOUD
+            val noteReady = loaded != null
             view.noteLayout.isVisible = cloud && noteReady
             view.noteStatus.isVisible = cloud && !noteReady
             save.isEnabled = selected == LOCAL || (selected in colors.indices && noteReady)
@@ -186,22 +201,7 @@ object FavoriteSlotDialog {
             view.slotScroll.post { view.slotScroll.scrollTo(0, row.root.top - view.slotScroll.height / 2) }
         }
 
-        for ((slot, row) in rows) {
-            row.root.setOnClickListener {
-                selected = slot.id
-                render()
-            }
-        }
-        save.setOnClickListener {
-            submitted = true
-            val note = if (selected == LOCAL) "" else view.note.text.toString()
-            dialog.dismiss()
-            listener.onSelect(selected, note, view.remember.isChecked)
-        }
-        render()
-        scrollToSelection()
-
-        // addFavorites posts an empty favnote even for null. Never silently erase an unread note.
+        // A local or apparently new gallery can still have a server note.
         fun loadNote() {
             view.noteStatus.setText(R.string.fav_dialog_loading)
             view.noteStatus.isEnabled = false
@@ -213,10 +213,11 @@ object FavoriteSlotDialog {
                         view.noteStatus.setText(R.string.fav_dialog_retry)
                         view.noteStatus.isEnabled = true
                     } else {
-                        noteReady = true
+                        loaded = favorite
                         view.note.setText(favorite.note)
-                        if (favorite.slot != null) {
-                            if (selected == active) selected = favorite.slot
+                        displayedNote = view.note.text.toString()
+                        if (favorite.slot != null && (favorite.existing || current != LOCAL && current != NONE)) {
+                            if (!selectionTouched) selected = favorite.slot
                             active = favorite.slot
                         }
                         render()
@@ -225,13 +226,33 @@ object FavoriteSlotDialog {
                 }
             }
         }
-        if (!noteReady) {
-            view.noteStatus.setOnClickListener { loadNote() }
-            loadNote()
+        for ((slot, row) in rows) {
+            row.root.setOnClickListener {
+                selectionTouched = true
+                selected = slot.id
+                render()
+                if (selected in colors.indices && loaded == null && pending == null) loadNote()
+            }
         }
+        save.setOnClickListener {
+            val edited = view.note.text.toString()
+            val note = when {
+                selected == LOCAL -> ""
+                edited == displayedNote -> loaded?.note ?: return@setOnClickListener
+                else -> EhEngine.normalizeFavoriteNote(edited)
+            }
+            submitted = true
+            dialog.dismiss()
+            listener.onSelect(selected, note, view.remember.isChecked, loaded?.existing == true)
+        }
+        render()
+        scrollToSelection()
+
+        view.noteStatus.setOnClickListener { loadNote() }
+        if (current in colors.indices || current == UNKNOWN_CLOUD) loadNote()
     }
 
-    private data class CloudFavorite(val slot: Int?, val note: String)
+    private data class CloudFavorite(val slot: Int?, val note: String, val existing: Boolean)
 
     private fun fetchNote(context: Context, info: GalleryInfo, complete: (CloudFavorite?) -> Unit): Call {
         val url = EhUrl.getAddFavorites(info.gid, info.token)
@@ -245,12 +266,11 @@ object FavoriteSlotDialog {
                     response.use {
                         if (!it.isSuccessful) return@use null
                         val form = Jsoup.parse(it.body()?.string() ?: return@use null)
-                        val field = form.selectFirst("textarea[name=favnote], input[name=favnote]")
-                            ?: return@use null
-                        val note = if (field.tagName() == "textarea") field.wholeText() else field.attr("value")
+                        val note = EhEngine.parseFavoriteNoteField(form) ?: return@use null
                         val slot = form.selectFirst("input[name=favcat][checked]")?.attr("value")
                             ?.toIntOrNull()?.takeIf { id -> id in colors.indices }
-                        CloudFavorite(slot, note)
+                        val existing = note.isNotEmpty() || form.selectFirst("input[value=favdel]") != null
+                        CloudFavorite(slot, note, existing)
                     }
                 } catch (e: Exception) {
                     null

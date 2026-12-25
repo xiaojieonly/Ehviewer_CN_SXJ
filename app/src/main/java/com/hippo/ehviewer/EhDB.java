@@ -627,6 +627,7 @@ public class EhDB {
 
     public static synchronized void removeLocalFavorites(long gid) {
         sDaoSession.getLocalFavoritesDao().deleteByKey(gid);
+        refreshLocalFavoriteCount();
     }
 
     public static synchronized void removeLocalFavorites(long[] gidArray) {
@@ -639,6 +640,11 @@ public class EhDB {
                 dao.deleteByKey(gid);
             }
         });
+        refreshLocalFavoriteCount();
+    }
+
+    private static void refreshLocalFavoriteCount() {
+        Settings.putFavLocalCount((int) sDaoSession.getLocalFavoritesDao().count());
     }
 
     public static synchronized boolean containLocalFavorites(long gid) {
@@ -647,6 +653,11 @@ public class EhDB {
     }
 
     public static synchronized void putLocalFavorite(GalleryInfo galleryInfo) {
+        insertLocalFavorite(galleryInfo);
+        refreshLocalFavoriteCount();
+    }
+
+    private static void insertLocalFavorite(GalleryInfo galleryInfo) {
         LocalFavoritesDao dao = sDaoSession.getLocalFavoritesDao();
         if (null == dao.load(galleryInfo.gid)) {
             LocalFavoriteInfo info;
@@ -666,9 +677,10 @@ public class EhDB {
         }
         sDaoSession.runInTx(() -> {
             for (GalleryInfo gi : galleryInfoList) {
-                putLocalFavorite(gi);
+                insertLocalFavorite(gi);
             }
         });
+        refreshLocalFavoriteCount();
     }
 
 
@@ -1045,9 +1057,7 @@ public class EhDB {
 
             // LocalFavorites
             List<LocalFavoriteInfo> localFavoriteInfoList = session.getLocalFavoritesDao().queryBuilder().list();
-            for (LocalFavoriteInfo info : localFavoriteInfoList) {
-                putLocalFavorite(info);
-            }
+            putLocalFavorites(new ArrayList<>(localFavoriteInfoList));
 
             // Bookmarks
             // TODO
@@ -1094,7 +1104,10 @@ public class EhDB {
      * so upstream EhViewer can still import this DB cleanly.
      */
     private static void writeExtraPrefsTable(SQLiteDatabase db) {
+        boolean inTx = false;
         try {
+            db.beginTransaction();
+            inTx = true;
             db.execSQL("CREATE TABLE IF NOT EXISTS \"" + TABLE_EXTRA_PREFS + "\" ("
                     + "\"KEY\" TEXT PRIMARY KEY NOT NULL, "
                     + "\"VALUE\" TEXT)");
@@ -1105,10 +1118,19 @@ public class EhDB {
                 cv.clear();
                 cv.put("KEY", entry.getKey());
                 cv.put("VALUE", entry.getValue());
-                db.insertWithOnConflict(TABLE_EXTRA_PREFS, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                db.insertOrThrow(TABLE_EXTRA_PREFS, null, cv);
             }
+            db.setTransactionSuccessful();
         } catch (Exception e) {
             Log.w(TAG, "Failed to write " + TABLE_EXTRA_PREFS, e);
+        } finally {
+            if (inTx) {
+                try {
+                    db.endTransaction();
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to finish " + TABLE_EXTRA_PREFS + " transaction", e);
+                }
+            }
         }
     }
 

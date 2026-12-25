@@ -280,6 +280,7 @@
     <string name="fav_dialog_remove">移除收藏</string>
     <string name="fav_dialog_saved">已保存收藏</string>
     <string name="fav_dialog_failure">更新收藏失败</string>
+    <string name="fav_local_saved_cloud_delete_failed">已保存到本地，未能确认云端收藏已删除</string>
     <string name="fav_switcher_all_cloud">全部</string>
     <string name="fav_switcher_local">本地</string>
     <string name="fav_switcher_open_drawer">管理收藏夹</string>

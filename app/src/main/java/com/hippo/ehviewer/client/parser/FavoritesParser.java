@@ -25,6 +25,7 @@ import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.client.exception.EhException;
 import com.hippo.ehviewer.client.exception.ParseException;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -36,11 +37,14 @@ import org.jsoup.nodes.Element;
 public class FavoritesParser {
 
     private static final int SLOT_COUNT = 10;
-    private static final Pattern CATEGORY = Pattern.compile("[?&]favcat=(\\w+)");
-    private static final Pattern COUNT = Pattern.compile("[0-9][0-9,]*");
+    private static final Pattern CATEGORY = Pattern.compile("[?&]favcat=(-?\\w+)");
+    private static final Pattern COUNT = Pattern.compile("(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)");
+    private static final Pattern ALL = Pattern.compile(
+            "(?:[0-9,]+\\s*)?(?:Show\\s+)?All Favorites(?:\\s*\\(?[0-9,]+\\)?)?", Pattern.CASE_INSENSITIVE);
 
     public static class Result {
         public String[] catArray; // Size 10
+        public boolean[] catPresent; // Size 10
         public int[] countArray; // Size 10
         public int pages;
         public int nextPage;
@@ -51,6 +55,15 @@ public class FavoritesParser {
         public String lastHref;
         public String favOrder;
         public List<GalleryInfo> galleryInfoList;
+
+        // A row may contain only a name or only a count. Zero is a valid count.
+        public void mergeCategories(String[] names, int[] counts) {
+            for (int i = 0; i < SLOT_COUNT; i++) {
+                if (!catPresent[i]) continue;
+                if (catArray[i] != null) names[i] = catArray[i];
+                if (countArray[i] >= 0) counts[i] = countArray[i];
+            }
+        }
     }
 
     public static Result parse(String body) throws Exception {
@@ -58,6 +71,10 @@ public class FavoritesParser {
             throw new EhException(GetText.getString(R.string.need_sign_in));
         }
         Document d = Jsoup.parse(body);
+        if (d.selectFirst("input[type=password], form [name=favnote], .error, #error") != null
+                || d.selectFirst("p:matchesOwn((?i)^(an error occurred|key missing|please select a favorite category))") != null) {
+            throw new EhException(GetText.getString(R.string.fav_dialog_failure));
+        }
         Result re = parseCategories(d);
         if (re == null) {
             throw new ParseException("Missing favorite categories", body);
@@ -78,23 +95,54 @@ public class FavoritesParser {
     static Result parseCategories(Document doc) {
         Result result = new Result();
         result.catArray = new String[SLOT_COUNT];
+        result.catPresent = new boolean[SLOT_COUNT];
         result.countArray = new int[SLOT_COUNT];
-        int position = 0;
-        for (Element row : doc.select(".ido .fp")) {
+        List<Element> rows = doc.select(".ido .fp");
+        List<Element> unassigned = new ArrayList<>();
+        int parsedCount = 0;
+
+        // Pass 1: honor explicit favorite slot IDs first so missing rows cannot shift slot names.
+        for (Element row : rows) {
             String category = categoryId(row);
-            // Older pages list slots in order, followed by an aggregate row.
-            int slot = category.isEmpty() ? position : ParserUtils.parseInt(category, -1);
-            if (slot < 0 || slot >= SLOT_COUNT) {
+            if ("-1".equals(category) || "all".equalsIgnoreCase(category)) {
                 continue;
             }
-            position++;
-            parseCategory(row, slot, result);
+            if (category.isEmpty()) {
+                String text = row.text().trim();
+                if (text.isEmpty() || ALL.matcher(text).matches()) {
+                    continue;
+                }
+                unassigned.add(row);
+                continue;
+            }
+            int slot = ParserUtils.parseInt(category, -1);
+            if (slot >= 0 && slot < SLOT_COUNT && !result.catPresent[slot]) {
+                result.catPresent[slot] = true;
+                parseCategory(row, slot, result);
+                parsedCount++;
+            }
         }
-        if (position == 0) {
+
+        // Pass 2: assign legacy rows without explicit IDs into remaining unoccupied slots in order.
+        int nextFree = 0;
+        for (Element row : unassigned) {
+            while (nextFree < SLOT_COUNT && result.catPresent[nextFree]) {
+                nextFree++;
+            }
+            if (nextFree >= SLOT_COUNT) {
+                break;
+            }
+            result.catPresent[nextFree] = true;
+            parseCategory(row, nextFree, result);
+            parsedCount++;
+            nextFree++;
+        }
+
+        if (parsedCount == 0) {
             return null;
         }
         for (int slot = 0; slot < SLOT_COUNT; slot++) {
-            if (result.catArray[slot] == null) {
+            if (!result.catPresent[slot]) {
                 result.catArray[slot] = "Favorites " + slot;
             }
         }
@@ -114,10 +162,11 @@ public class FavoritesParser {
     }
 
     static String categoryId(Element row) {
-        for (Element element : row.select("[data-favcat], [href], [onclick]")) {
-            if (element.hasAttr("data-favcat")) {
-                return element.attr("data-favcat").trim();
-            }
+        for (Element element : row.select("[data-favcat]")) {
+            String id = element.attr("data-favcat").trim();
+            if (!id.isEmpty()) return id;
+        }
+        for (Element element : row.select("[href], [onclick]")) {
             Matcher matcher = CATEGORY.matcher(element.attr("href") + " " + element.attr("onclick"));
             if (matcher.find()) {
                 return matcher.group(1);
@@ -128,17 +177,20 @@ public class FavoritesParser {
 
     private static void parseCategory(Element row, int slot, Result result) {
         Element label = row.clone();
+        result.countArray[slot] = -1;
         Element count = label.selectFirst(".count");
         if (count == null) {
             for (Element part : label.getAllElements()) {
-                if (part != label && part.childrenSize() == 0 && COUNT.matcher(part.text()).matches()) {
+                if (part != label && !part.hasClass("name") && part.childrenSize() == 0 && COUNT.matcher(part.text()).matches()) {
                     count = part;
                     break;
                 }
             }
         }
         if (count != null) {
-            result.countArray[slot] = Math.max(0, ParserUtils.parseInt(count.text(), 0));
+            if (COUNT.matcher(count.text()).matches()) {
+                result.countArray[slot] = ParserUtils.parseInt(count.text(), -1);
+            }
             count.remove();
         }
         Element name = label.selectFirst(".name");

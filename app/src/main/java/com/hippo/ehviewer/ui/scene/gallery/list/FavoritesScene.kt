@@ -65,13 +65,13 @@ import com.hippo.easyrecyclerview.EasyRecyclerView
 import com.hippo.easyrecyclerview.EasyRecyclerView.CustomChoiceListener
 import com.hippo.easyrecyclerview.FastScroller.OnDragHandlerListener
 import com.hippo.ehviewer.EhApplication
+import com.hippo.ehviewer.FavouriteStatusRouter
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhClient
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhRequest
-import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.client.data.GalleryInfo
 import com.hippo.ehviewer.client.parser.FavoritesParser
@@ -180,10 +180,9 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
     private var mHasFirstRefresh = false
     private var mSearchMode = false
 
-    // Avoid unnecessary search bar update
+    // Different slots can have the same alias.
+    private var mOldFavCatId = Int.MIN_VALUE
     private var mOldFavCat: String? = null
-
-    // Avoid unnecessary search bar update
     private var mOldKeyword: String? = null
 
     // For modify action
@@ -197,9 +196,6 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
 
     // For modify action
     private var mModifyAdd = false
-
-    // Backup items moved from cloud -> local so local DB is only updated after cloud delete succeeds
-    private val mModifyCloudToLocalBackup: MutableList<GalleryInfo> = ArrayList()
 
     private var mShowcaseView: ShowcaseView? = null
 
@@ -407,6 +403,22 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         return view
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (refreshLocalCount() && mUrlBuilder?.isLocalFavCat() == true) {
+            mHelper?.refresh()
+        }
+    }
+
+    private fun refreshLocalCount(): Boolean {
+        val count = Settings.getFavLocalCount()
+        if (count == mFavLocalCount) return false
+        mFavLocalCount = count
+        refreshSwitcherBar()
+        mDrawerAdapter?.notifyDataSetChanged()
+        return true
+    }
+
     private fun guideCollections() {
         val activity: Activity? = getActivity2()
         if (null == activity || !Settings.getGuideCollections()) {
@@ -454,22 +466,19 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             favCatName = getString(R.string.cloud_favorites)
         }
         val keyword = mUrlBuilder!!.getKeyword()
-        if (TextUtils.isEmpty(keyword)) {
-            if (!ObjectUtils.equal(favCatName, mOldFavCat)) {
-                mSearchBar!!.setTitle(getString(R.string.favorites_title, favCatName))
+        val favCatChanged = favCat != mOldFavCatId || !ObjectUtils.equal(favCatName, mOldFavCat)
+        val keywordChanged = !ObjectUtils.equal(keyword, mOldKeyword)
+        if (favCatChanged || keywordChanged) {
+            val title = if (keyword.isNullOrEmpty()) {
+                getString(R.string.favorites_title, favCatName)
+            } else {
+                getString(R.string.favorites_title_2, favCatName, keyword)
             }
-        } else {
-            if (!ObjectUtils.equal(favCatName, mOldFavCat) || !ObjectUtils.equal(
-                    keyword,
-                    mOldKeyword
-                )
-            ) {
-                mSearchBar!!.setTitle(getString(R.string.favorites_title_2, favCatName, keyword))
-            }
+            mSearchBar!!.setTitle(title)
         }
 
         // Update hint
-        if (!ObjectUtils.equal(favCatName, mOldFavCat)) {
+        if (favCatChanged) {
             val searchImage = DrawableManager.getVectorDrawable(context, R.drawable.v_magnify_x24)
             val ssb = SpannableStringBuilder("   ")
             ssb.append(getString(R.string.favorites_search_bar_hint, favCatName))
@@ -481,6 +490,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             mSearchBar!!.setEditTextHint(ssb)
         }
 
+        mOldFavCatId = favCat
         mOldFavCat = favCatName
         mOldKeyword = keyword
 
@@ -632,6 +642,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         mSearchBarMover = null
         mLeftDrawable = null
 
+        mOldFavCatId = Int.MIN_VALUE
         mOldFavCat = null
         mOldKeyword = null
     }
@@ -1120,7 +1131,15 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
                     currentSlot,
                     R.string.move_favorites_dialog_title,
                     { targetSlot ->
-                        applyMoveToSlot(targetSlot)
+                        val dstCat = when (targetSlot) {
+                            FavoriteSlotDialog.LOCAL -> FavListUrlBuilder.FAV_CAT_LOCAL
+                            in 0..9 -> targetSlot
+                            else -> {
+                                mModifyGiList.clear()
+                                return@showMove
+                            }
+                        }
+                        applyMoveToSlot(dstCat)
                     },
                     Runnable {
                         mModifyGiList.clear()
@@ -1272,22 +1291,14 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         val helper = mHelper ?: return
         if (mSearchBarMover != null && helper.isCurrentTask(taskId)) {
             mResult = result
-            if (result.catArray != null && result.catArray.size == 10) {
-                if (mFavCatArray == null || mFavCatArray!!.size != 10) {
-                    mFavCatArray = arrayOfNulls(10)
-                }
-                System.arraycopy(result.catArray, 0, mFavCatArray!!, 0, 10)
-                Settings.putFavCat(result.catArray)
-            }
-
-            if (result.countArray != null && result.countArray.size == 10) {
-                mFavCountArray = result.countArray
-                mFavCountSum = 0
-                for (i in 0..9) {
-                    mFavCountSum += mFavCountArray!![i].coerceAtLeast(0)
-                }
-                Settings.putFavCount(result.countArray)
-            }
+            val names = Settings.getFavCat()
+            val counts = Settings.getFavCount()
+            result.mergeCategories(names, counts)
+            mFavCatArray = names
+            mFavCountArray = counts
+            mFavCountSum = counts.sum()
+            Settings.putFavCat(names)
+            Settings.putFavCount(counts)
 
             updateSearchBar()
             // Either -1 triggers auto-loading. Only mPages needs it while a cursor exists.
@@ -1329,13 +1340,9 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             }
 
             if (TextUtils.isEmpty(keyword)) {
-                mFavLocalCount = list.size
-                Settings.putFavLocalCount(mFavLocalCount)
-                refreshSwitcherBar()
-                if (mDrawerAdapter != null) {
-                    mDrawerAdapter!!.notifyDataSetChanged()
-                }
+                Settings.putFavLocalCount(list.size)
             }
+            refreshLocalCount()
         }
     }
 
@@ -1359,14 +1366,11 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             mRecyclerView!!.outOfCustomChoiceMode()
 
             if (mUrlBuilder!!.getFavCat() == FavListUrlBuilder.FAV_CAT_LOCAL) { // Delete local fav
-                val gidArray = LongArray(mModifyGiList.size)
-                var i = 0
-                val n = mModifyGiList.size
-                while (i < n) {
-                    gidArray[i] = mModifyGiList.get(i).gid
-                    i++
-                }
+                val gidArray = LongArray(mModifyGiList.size) { mModifyGiList[it].gid }
                 EhDB.removeLocalFavorites(gidArray)
+                val router = EhApplication.getFavouriteStatusRouter()
+                gidArray.forEach { router.removeLocalFavourite(it) }
+                refreshLocalCount()
                 mModifyGiList.clear()
                 mHelper!!.refresh()
             } else { // Delete cloud fav
@@ -1387,6 +1391,10 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             mModifyGiList.clear()
             return
         }
+        if (dstCat != FavListUrlBuilder.FAV_CAT_LOCAL && dstCat !in 0..9) {
+            mModifyGiList.clear()
+            return
+        }
         val srcCat = mUrlBuilder!!.getFavCat()
         if (srcCat == dstCat) {
             mModifyGiList.clear()
@@ -1395,28 +1403,21 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
 
         mRecyclerView!!.outOfCustomChoiceMode()
 
-        if (srcCat == FavListUrlBuilder.FAV_CAT_LOCAL) {
-            // Upload first; remove ONLY succeeded GIDs inside AddFavoritesListener.
-            mEnableModify = true
-            mModifyFavCat = dstCat
-            mModifyAdd = true
-            mModifyCloudToLocalBackup.clear()
-            mHelper!!.refresh()
-        } else if (dstCat == FavListUrlBuilder.FAV_CAT_LOCAL) {
-            // Delete from cloud first; persist locally ONLY after cloud delete succeeds.
-            mModifyCloudToLocalBackup.clear()
-            mModifyCloudToLocalBackup.addAll(mModifyGiList)
-            mEnableModify = true
-            mModifyFavCat = -1
-            mModifyAdd = false
-            mHelper!!.refresh()
-        } else {
-            mModifyCloudToLocalBackup.clear()
-            mEnableModify = true
-            mModifyFavCat = dstCat
-            mModifyAdd = false
-            mHelper!!.refresh()
+        if (dstCat == FavListUrlBuilder.FAV_CAT_LOCAL) {
+            // Commit the local transaction before the cloud request can be scheduled.
+            try {
+                EhDB.putLocalFavorites(mModifyGiList)
+            } catch (e: RuntimeException) {
+                mModifyGiList.clear()
+                showTip(R.string.fav_dialog_failure, LENGTH_LONG)
+                return
+            }
+            refreshLocalCount()
         }
+        mEnableModify = true
+        mModifyFavCat = dstCat
+        mModifyAdd = srcCat == FavListUrlBuilder.FAV_CAT_LOCAL
+        mHelper!!.refresh()
     }
 
     private inner class FavoritesAdapter(
@@ -1433,6 +1434,36 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
     }
 
     private inner class FavoritesHelper : GalleryInfoContentHelper() {
+        private fun executeModification(taskId: Int, page: Int, href: String?) {
+            mEnableModify = false
+            val activity = getActivity2() ?: return
+            val builder = mUrlBuilder ?: return
+            val request = EhRequest()
+            val gids = LongArray(mModifyGiList.size) { mModifyGiList[it].gid }
+            val destination = mModifyFavCat
+            if (mModifyAdd) {
+                val tokens = Array(mModifyGiList.size) { mModifyGiList[it].token }
+                request.setMethod(EhClient.METHOD_ADD_FAVORITES_RANGE)
+                request.setCallback(AddFavoritesListener(
+                    activity, activity.getStageId(), getTag(), taskId,
+                    builder.getKeyword(), gids.size, destination
+                ))
+                request.setArgs(gids, tokens, destination)
+            } else {
+                builder.setIndex(page)
+                val url = FavListUrlBuilder.resolvePostUrl(href, builder.build())
+                // -1 means delete to the server. Preserve the UI destination in the callback.
+                val action = if (destination == FavListUrlBuilder.FAV_CAT_LOCAL) -1 else destination
+                request.setMethod(EhClient.METHOD_MODIFY_FAVORITES)
+                request.setCallback(GetFavoritesListener(
+                    activity, activity.getStageId(), getTag(), taskId, gids, destination
+                ))
+                request.setArgs(url, gids, action, Settings.getShowJpnTitle())
+            }
+            mModifyGiList.clear()
+            mClient!!.execute(request)
+        }
+
         override fun getPageData(taskId: Int, type: Int, page: Int) {
             if (type == TYPE_SOMEWHERE && mPages < 0) {
                 getExPageData(type, taskId, page)
@@ -1444,73 +1475,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             }
 
             if (mEnableModify) {
-                mEnableModify = false
-
-                val local = mUrlBuilder!!.getFavCat() == FavListUrlBuilder.FAV_CAT_LOCAL
-
-                if (mModifyAdd) {
-                    val gidArray = LongArray(mModifyGiList.size)
-                    val tokenArray = arrayOfNulls<String>(mModifyGiList.size)
-                    var i = 0
-                    val n = mModifyGiList.size
-                    while (i < n) {
-                        val gi = mModifyGiList.get(i)
-                        gidArray[i] = gi.gid
-                        tokenArray[i] = gi.token
-                        i++
-                    }
-                    val modifyGiListBackup: MutableList<GalleryInfo> =
-                        ArrayList<GalleryInfo>(mModifyGiList)
-                    mModifyGiList.clear()
-
-                    val request = EhRequest()
-                    request.setMethod(EhClient.METHOD_ADD_FAVORITES_RANGE)
-                    request.setCallback(
-                        AddFavoritesListener(
-                            getContext()!!,
-                            activity.getStageId(), getTag(),
-                            taskId, mUrlBuilder!!.getKeyword(), modifyGiListBackup
-                        )
-                    )
-                    request.setArgs(gidArray, tokenArray, mModifyFavCat)
-                    mClient!!.execute(request)
-                } else {
-                    val gidArray = LongArray(mModifyGiList.size)
-                    var i = 0
-                    val n = mModifyGiList.size
-                    while (i < n) {
-                        gidArray[i] = mModifyGiList.get(i).gid
-                        i++
-                    }
-                    mModifyGiList.clear()
-
-                    val pendingLocalBackup = if (mModifyCloudToLocalBackup.isNotEmpty()) {
-                        ArrayList(mModifyCloudToLocalBackup)
-                    } else {
-                        null
-                    }
-                    mModifyCloudToLocalBackup.clear()
-                    val url: String?
-                    if (local) {
-                        // Local fav is shown now, but operation need be done for cloud fav
-                        url = EhUrl.getFavoritesUrl()
-                    } else {
-                        url = mUrlBuilder!!.build()
-                    }
-
-                    mUrlBuilder!!.setIndex(page)
-                    val request = EhRequest()
-                    request.setMethod(EhClient.METHOD_MODIFY_FAVORITES)
-                    request.setCallback(
-                        GetFavoritesListener(
-                            getContext()!!,
-                            activity.getStageId(), getTag(),
-                            taskId, local, mUrlBuilder!!.getKeyword(), pendingLocalBackup
-                        )
-                    )
-                    request.setArgs(url, gidArray, mModifyFavCat, Settings.getShowJpnTitle())
-                    mClient!!.execute(request)
-                }
+                executeModification(taskId, page, null)
             } else if (mUrlBuilder!!.getFavCat() == FavListUrlBuilder.FAV_CAT_LOCAL) {
                 val keyword = mUrlBuilder!!.getKeyword()
                 SimpleHandler.getInstance().post(Runnable { onGetFavoritesLocal(keyword, taskId) })
@@ -1523,7 +1488,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
                     GetFavoritesListener(
                         getContext()!!,
                         activity.getStageId(), getTag(),
-                        taskId, false, mUrlBuilder!!.getKeyword()
+                        taskId
                     )
                 )
                 request.setArgs(url, Settings.getShowJpnTitle())
@@ -1549,7 +1514,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
                 GetFavoritesListener(
                     getContext()!!,
                     activity.getStageId(), getTag(),
-                    taskId, false, mUrlBuilder!!.getKeyword()
+                    taskId
                 )
             )
             request.setArgs(url, Settings.getShowJpnTitle())
@@ -1564,71 +1529,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
             val context = getContext() ?: return
 
             if (mEnableModify) {
-                mEnableModify = false
-
-                val local = mUrlBuilder!!.getFavCat() == FavListUrlBuilder.FAV_CAT_LOCAL
-
-                val gidArray = LongArray(mModifyGiList.size)
-                if (mModifyAdd) {
-                    val tokenArray = arrayOfNulls<String>(mModifyGiList.size)
-                    var i = 0
-                    val n = mModifyGiList.size
-                    while (i < n) {
-                        val gi = mModifyGiList.get(i)
-                        gidArray[i] = gi.gid
-                        tokenArray[i] = gi.token
-                        i++
-                    }
-                    val modifyGiListBackup: MutableList<GalleryInfo> =
-                        ArrayList<GalleryInfo>(mModifyGiList)
-                    mModifyGiList.clear()
-
-                    val request = EhRequest()
-                    request.setMethod(EhClient.METHOD_ADD_FAVORITES_RANGE)
-                    request.setCallback(
-                        AddFavoritesListener(
-                            getContext()!!,
-                            activity.getStageId(), getTag(),
-                            taskId, mUrlBuilder!!.getKeyword(), modifyGiListBackup
-                        )
-                    )
-                    request.setArgs(gidArray, tokenArray, mModifyFavCat)
-                    mClient!!.execute(request)
-                } else {
-                    var i = 0
-                    val n = mModifyGiList.size
-                    while (i < n) {
-                        gidArray[i] = mModifyGiList.get(i).gid
-                        i++
-                    }
-                    mModifyGiList.clear()
-
-                    val pendingLocalBackup = if (mModifyCloudToLocalBackup.isNotEmpty()) {
-                        ArrayList(mModifyCloudToLocalBackup)
-                    } else {
-                        null
-                    }
-                    mModifyCloudToLocalBackup.clear()
-                    val fallbackUrl = mUrlBuilder!!.build()
-                    val url = if (local) {
-                        EhUrl.getFavoritesUrl()
-                    } else {
-                        FavListUrlBuilder.resolvePostUrl(mResult?.nextHref, fallbackUrl)
-                    }
-
-                    mUrlBuilder!!.setIndex(page)
-                    val request = EhRequest()
-                    request.setMethod(EhClient.METHOD_MODIFY_FAVORITES)
-                    request.setCallback(
-                        GetFavoritesListener(
-                            getContext()!!,
-                            activity.getStageId(), getTag(),
-                            taskId, local, mUrlBuilder!!.getKeyword(), pendingLocalBackup
-                        )
-                    )
-                    request.setArgs(url, gidArray, mModifyFavCat, Settings.getShowJpnTitle())
-                    mClient!!.execute(request)
-                }
+                executeModification(taskId, page, mResult?.nextHref)
             } else if (mUrlBuilder!!.getFavCat() == FavListUrlBuilder.FAV_CAT_LOCAL) {
                 val keyword = mUrlBuilder!!.getKeyword()
                 SimpleHandler.getInstance().post(object : Runnable {
@@ -1652,7 +1553,7 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
                     GetFavoritesListener(
                         getContext()!!,
                         activity.getStageId(), getTag(),
-                        taskId, false, mUrlBuilder!!.getKeyword()
+                        taskId
                     )
                 )
                 request.setArgs(url, Settings.getShowJpnTitle())
@@ -1712,19 +1613,24 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         sceneTag: String?,
         private val mTaskId: Int,
         private val mKeyword: String?,
-        private val mBackup: MutableList<GalleryInfo>
+        private val total: Int,
+        private val destination: Int
     ) : EhCallback<FavoritesScene?, LongArray?>(context, stageId, sceneTag) {
         override fun onSuccess(result: LongArray?) {
             val succeeded = result ?: LongArray(0)
             if (succeeded.isNotEmpty()) {
                 EhDB.removeLocalFavorites(succeeded)
+                val router = EhApplication.getFavouriteStatusRouter()
+                val name = Settings.getFavCat()[destination]
+                succeeded.forEach { router.modifyFavourites(it, destination, name) }
+                getScene()?.refreshLocalCount()
             }
-            if (succeeded.size < mBackup.size) {
+            if (succeeded.size < total) {
                 showTip(
                     getApplication().getString(
                         R.string.fav_switcher_partial_move,
                         succeeded.size,
-                        mBackup.size
+                        total
                     ),
                     LENGTH_LONG
                 )
@@ -1756,44 +1662,50 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         context: Context,
         stageId: Int,
         sceneTag: String?,
-        private val mTaskId: Int, // Local fav is shown now, but operation need be done for cloud fav
-        private val mLocal: Boolean,
-        private val mKeyword: String?,
-        private val mAddLocalOnSuccess: MutableList<GalleryInfo>? = null
+        private val mTaskId: Int,
+        private val modified: LongArray? = null,
+        private val destination: Int = -1
     ) : EhCallback<FavoritesScene?, FavoritesParser.Result?>(context, stageId, sceneTag) {
         override fun onSuccess(result: FavoritesParser.Result?) {
-            if (!mAddLocalOnSuccess.isNullOrEmpty()) {
-                EhDB.putLocalFavorites(mAddLocalOnSuccess)
-                val sceneForCount = getScene()
-                if (sceneForCount != null) {
-                    sceneForCount.mFavLocalCount = EhDB.getAllLocalFavorites().size
-                    Settings.putFavLocalCount(sceneForCount.mFavLocalCount)
-                }
+            if (result == null) {
+                onFailure(null)
+                return
             }
-            val scene = getScene()
-            if (scene != null) {
-                if (mLocal) {
-                    scene.onGetFavoritesLocal(mKeyword, mTaskId)
-                } else {
-                    if (result == null) {
-                        scene.onGetFavoritesFailure(null, mTaskId)
-                    } else {
-                        scene.onGetFavoritesSuccess(result, mTaskId)
+            if (modified != null) {
+                val router = EhApplication.getFavouriteStatusRouter()
+                val name = if (destination in 0..9) {
+                    result.catArray[destination].takeIf { result.catPresent[destination] }
+                        ?: Settings.getFavCat()[destination]
+                } else null
+                for (gid in modified) {
+                    val slot = when {
+                        destination in 0..9 -> destination
+                        EhDB.containLocalFavorites(gid) -> FavoriteSlotDialog.LOCAL
+                        else -> FavoriteSlotDialog.NONE
+                    }
+                    router.modifyFavourites(gid, slot, name)
+                }
+                // The response replaces the currently tracked list, including moved items in All.
+                if (destination in 0..9) {
+                    val ids = modified.toHashSet()
+                    for (item in result.galleryInfoList) {
+                        if (item.gid in ids) FavouriteStatusRouter.applyStatus(item, destination, name)
                     }
                 }
             }
+            getScene()?.onGetFavoritesSuccess(result, mTaskId)
         }
 
-        override fun onFailure(e: Exception) {
-            val scene = getScene()
-            if (scene != null) {
-                if (mLocal) {
-                    e.printStackTrace()
-                    scene.onGetFavoritesLocal(mKeyword, mTaskId)
+        override fun onFailure(e: Exception?) {
+            if (modified != null) {
+                val message = if (destination == FavListUrlBuilder.FAV_CAT_LOCAL) {
+                    R.string.fav_local_saved_cloud_delete_failed
                 } else {
-                    scene.onGetFavoritesFailure(e, mTaskId)
+                    R.string.fav_dialog_failure
                 }
+                showTip(message, LENGTH_LONG)
             }
+            getScene()?.onGetFavoritesFailure(e, mTaskId)
         }
 
         override fun onCancel() {

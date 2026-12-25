@@ -22,9 +22,11 @@ import android.content.Intent;
 import com.hippo.app.ListCheckBoxDialogBuilder;
 import com.hippo.ehviewer.EhApplication;
 import com.hippo.ehviewer.EhDB;
+import com.hippo.ehviewer.FavouriteStatusRouter;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.EhClient;
+import com.hippo.ehviewer.client.EhEngine;
 import com.hippo.ehviewer.client.EhRequest;
 import com.hippo.ehviewer.client.data.GalleryDetail;
 import com.hippo.ehviewer.client.data.GalleryInfo;
@@ -48,13 +50,20 @@ public final class CommonOperations {
     private static void doAddToFavorites(Activity activity, GalleryInfo galleryInfo,
                                          int slot, String note, EhClient.Callback<Void> listener) {
         if (slot == FavoriteSlotDialog.LOCAL) {
-            EhDB.putLocalFavorite(galleryInfo);
+            try {
+                EhDB.putLocalFavorite(galleryInfo);
+            } catch (RuntimeException e) {
+                listener.onFailure(e);
+                return;
+            }
             listener.onSuccess(null);
         } else if (slot >= 0 && slot <= 9) {
             EhClient client = EhApplication.getEhClient(activity);
             EhRequest request = new EhRequest();
             request.setMethod(EhClient.METHOD_ADD_FAVORITES);
-            request.setArgs(galleryInfo.gid, galleryInfo.token, slot, note != null ? note : "");
+            // An unchanged server note may exceed the editor limit. Let the engine preserve it.
+            String noteArg = note != null && note.length() > EhEngine.MAX_FAV_NOTE_LENGTH ? null : note;
+            request.setArgs(galleryInfo.gid, galleryInfo.token, slot, noteArg);
             request.setCallback(listener);
             client.execute(request);
         } else if (slot == FavoriteSlotDialog.NONE) {
@@ -110,8 +119,10 @@ public final class CommonOperations {
         }
         if (!forceDialog && defaultSlot >= -1 && defaultSlot <= 9) {
             String newFavoriteName = slotNameFor(defaultSlot);
-            doAddToFavorites(activity, galleryInfo, defaultSlot, "",
-                    new DelegateFavoriteCallback(listener, galleryInfo, newFavoriteName, defaultSlot, false, false));
+            // Pass null note for cloud default-add so any pre-existing server note is fetched and preserved.
+            String noteArg = defaultSlot >= 0 ? null : "";
+            doAddToFavorites(activity, galleryInfo, defaultSlot, noteArg,
+                    new DelegateFavoriteCallback(listener, galleryInfo, newFavoriteName, defaultSlot, false));
         } else {
             FavoriteSlotDialog.show(activity, galleryInfo, FavoriteSlotDialog.NONE,
                     (selectedSlot, note, remember) -> {
@@ -126,7 +137,7 @@ public final class CommonOperations {
                         }
                         String newFavoriteName = slotNameFor(selectedSlot);
                         doAddToFavorites(activity, galleryInfo, selectedSlot, note,
-                                new DelegateFavoriteCallback(listener, galleryInfo, newFavoriteName, selectedSlot, false, false));
+                                new DelegateFavoriteCallback(listener, galleryInfo, newFavoriteName, selectedSlot, false));
                     },
                     listener::onCancel);
         }
@@ -136,36 +147,43 @@ public final class CommonOperations {
                                        final EhClient.Callback<Void> listener) {
         int currentSlot = resolveCurrentSlot(galleryInfo);
         boolean wasLocal = EhDB.containLocalFavorites(galleryInfo.gid);
-        boolean wasCloud = (galleryInfo instanceof GalleryDetail && ((GalleryDetail) galleryInfo).isFavorited)
+        boolean knownCloud = (galleryInfo instanceof GalleryDetail && ((GalleryDetail) galleryInfo).isFavorited)
                 || (galleryInfo.favoriteSlot >= 0 && galleryInfo.favoriteSlot <= 9);
         FavoriteSlotDialog.show(activity, galleryInfo, currentSlot,
-                (selectedSlot, note, remember) -> {
+                (selectedSlot, note, remember, existingCloud) -> {
                     if (selectedSlot == FavoriteSlotDialog.NONE) {
                         removeFromFavorites(activity, galleryInfo, listener);
                         return;
                     }
                     if (selectedSlot == FavoriteSlotDialog.LOCAL) {
-                        if (wasCloud) {
-                            // Delete from cloud first; add locally only after cloud deletion succeeds.
+                        // Save locally FIRST so a cloud-delete failure or crash can never lose the favorite.
+                        try {
+                            EhDB.putLocalFavorite(galleryInfo);
+                        } catch (RuntimeException e) {
+                            listener.onFailure(e);
+                            return;
+                        }
+                        if (knownCloud) {
                             EhClient client = EhApplication.getEhClient(activity);
                             EhRequest request = new EhRequest();
                             request.setMethod(EhClient.METHOD_ADD_FAVORITES);
                             request.setArgs(galleryInfo.gid, galleryInfo.token, -1, "");
                             request.setCallback(new DelegateFavoriteCallback(
-                                    listener, galleryInfo, null, FavoriteSlotDialog.LOCAL, true, false));
+                                    listener, galleryInfo, null, FavoriteSlotDialog.LOCAL, false));
                             client.execute(request);
                         } else {
-                            EhDB.putLocalFavorite(galleryInfo);
                             new DelegateFavoriteCallback(
-                                    listener, galleryInfo, null, FavoriteSlotDialog.LOCAL, false, false)
+                                    listener, galleryInfo, null, FavoriteSlotDialog.LOCAL, false)
                                     .onSuccess(null);
                         }
                     } else if (selectedSlot >= 0 && selectedSlot <= 9) {
                         String newFavoriteName = slotNameFor(selectedSlot);
-                        // If moving local -> cloud, remove local copy ONLY after cloud upload succeeds.
+                        // The popup may reveal an existing cloud favorite missing from the list.
+                        boolean wasCloud = knownCloud || existingCloud;
+                        boolean removeLocalAfterCloudAdd = wasLocal && !wasCloud;
                         doAddToFavorites(activity, galleryInfo, selectedSlot, note,
                                 new DelegateFavoriteCallback(
-                                        listener, galleryInfo, newFavoriteName, selectedSlot, false, wasLocal));
+                                        listener, galleryInfo, newFavoriteName, selectedSlot, removeLocalAfterCloudAdd));
                     } else {
                         listener.onFailure(new Exception("Invalid favorite slot: " + selectedSlot));
                     }
@@ -180,7 +198,7 @@ public final class CommonOperations {
                 || (galleryInfo.favoriteSlot >= 0 && galleryInfo.favoriteSlot <= 9);
         if (isLocal && !isCloud) {
             EhDB.removeLocalFavorites(galleryInfo.gid);
-            new DelegateFavoriteCallback(listener, galleryInfo, null, FavoriteSlotDialog.NONE, false, false)
+            new DelegateFavoriteCallback(listener, galleryInfo, null, FavoriteSlotDialog.NONE, false)
                     .onSuccess(null);
             return;
         }
@@ -190,7 +208,7 @@ public final class CommonOperations {
         request.setMethod(EhClient.METHOD_ADD_FAVORITES);
         request.setArgs(galleryInfo.gid, galleryInfo.token, -1, "");
         request.setCallback(new DelegateFavoriteCallback(
-                listener, galleryInfo, null, FavoriteSlotDialog.NONE, false, isLocal));
+                listener, galleryInfo, null, FavoriteSlotDialog.NONE, isLocal));
         client.execute(request);
     }
 
@@ -200,33 +218,24 @@ public final class CommonOperations {
         private final GalleryInfo info;
         private final String newFavoriteName;
         private final int slot;
-        private final boolean addLocalOnSuccess;
         private final boolean removeLocalOnSuccess;
 
         DelegateFavoriteCallback(EhClient.Callback<Void> delegate, GalleryInfo info,
                                  String newFavoriteName, int slot,
-                                 boolean addLocalOnSuccess, boolean removeLocalOnSuccess) {
+                                 boolean removeLocalOnSuccess) {
             this.delegate = delegate;
             this.info = info;
             this.newFavoriteName = newFavoriteName;
             this.slot = slot;
-            this.addLocalOnSuccess = addLocalOnSuccess;
             this.removeLocalOnSuccess = removeLocalOnSuccess;
         }
 
         @Override
         public void onSuccess(Void result) {
-            if (addLocalOnSuccess) {
-                EhDB.putLocalFavorite(info);
-            }
             if (removeLocalOnSuccess) {
                 EhDB.removeLocalFavorites(info.gid);
             }
-            info.favoriteName = newFavoriteName;
-            info.favoriteSlot = slot;
-            if (info instanceof GalleryDetail) {
-                ((GalleryDetail) info).isFavorited = (slot >= 0 && slot <= 9);
-            }
+            FavouriteStatusRouter.applyStatus(info, slot, newFavoriteName);
             EhApplication.getFavouriteStatusRouter().modifyFavourites(info.gid, slot, newFavoriteName);
             delegate.onSuccess(result);
         }

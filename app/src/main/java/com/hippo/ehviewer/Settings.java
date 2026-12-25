@@ -550,15 +550,15 @@ public class Settings {
         return INVALID_DEFAULT_FAV_SLOT;
     }
 
+    private static final String KEY_FAV_CUSTOM_SNAPSHOT = "fav_custom_snapshot";
+
     public static java.util.Map<String, String> exportFavoriteCustomPrefs() {
         java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        map.put(KEY_FAV_CUSTOM_SNAPSHOT, "1");
         map.put(KEY_FAV_SLOT_ORDER, serializeFavSlotOrder(getFavSlotOrder()));
         String[] aliases = getFavCatAliases();
         for (int i = 0; i < 10; i++) {
-            String alias = aliases[i] == null ? "" : aliases[i].trim();
-            if (!alias.isEmpty()) {
-                map.put(KEY_FAV_CAT_ALIAS_PREFIX + i, alias);
-            }
+            map.put(KEY_FAV_CAT_ALIAS_PREFIX + i, sanitizeFavAlias(aliases[i]));
         }
         map.put(KEY_DEFAULT_FAV_SLOT, String.valueOf(sanitizeDefaultFavSlot(getDefaultFavSlot())));
         return map;
@@ -568,33 +568,62 @@ public class Settings {
         if (map == null || map.isEmpty()) {
             return;
         }
-        if (map.containsKey(KEY_FAV_SLOT_ORDER)) {
-            putFavSlotOrder(sanitizeFavSlotOrder(map.get(KEY_FAV_SLOT_ORDER)));
+        SharedPreferences.Editor editor = sSettingsPre.edit();
+        boolean validOrder = false;
+        String rawOrder = map.get(KEY_FAV_SLOT_ORDER);
+        if (rawOrder != null) {
+            String order = serializeFavSlotOrder(sanitizeFavSlotOrder(rawOrder));
+            // Backups always contain a permutation. Do not reset an existing order on garbage.
+            if (order.equals(rawOrder.trim().replaceAll("\\s*,\\s*", ","))) {
+                editor.putString(KEY_FAV_SLOT_ORDER, order);
+                validOrder = true;
+            }
         }
-        boolean hasAnyAlias = false;
-        String[] aliases = new String[10];
+        boolean validDefault = false;
+        String rawDefault = map.get(KEY_DEFAULT_FAV_SLOT);
+        if (rawDefault != null) {
+            try {
+                int slot = Integer.parseInt(rawDefault.trim());
+                if (slot == sanitizeDefaultFavSlot(slot)) {
+                    editor.putInt(KEY_DEFAULT_FAV_SLOT, slot);
+                    validDefault = true;
+                }
+            } catch (NumberFormatException ignored) {
+                // Preserve the current default on malformed input.
+            }
+        }
+
+        boolean changed = validOrder || validDefault;
+        // Only an intact snapshot can explicitly clear aliases. Legacy backups were sparse.
+        boolean fullSnapshot = validOrder && validDefault && "1".equals(map.get(KEY_FAV_CUSTOM_SNAPSHOT));
+        for (int i = 0; i < 10 && fullSnapshot; i++) {
+            fullSnapshot = map.get(KEY_FAV_CAT_ALIAS_PREFIX + i) != null;
+        }
         for (int i = 0; i < 10; i++) {
             String key = KEY_FAV_CAT_ALIAS_PREFIX + i;
-            if (map.containsKey(key)) {
-                hasAnyAlias = true;
-                String raw = map.get(key);
-                aliases[i] = raw == null ? "" : raw.trim();
-            } else {
-                aliases[i] = "";
+            String value = map.get(key);
+            if (value != null && (fullSnapshot || !value.trim().isEmpty())) {
+                writeFavAlias(editor, key, value);
+                changed = true;
             }
         }
-        if (hasAnyAlias || map.containsKey(KEY_FAV_SLOT_ORDER)) {
-            putFavCatAliases(aliases);
+        if (changed) {
+            editor.apply();
         }
-        if (map.containsKey(KEY_DEFAULT_FAV_SLOT)) {
-            String rawDefault = map.get(KEY_DEFAULT_FAV_SLOT);
-            try {
-                int parsed = rawDefault == null ? INVALID_DEFAULT_FAV_SLOT : Integer.parseInt(rawDefault.trim());
-                putDefaultFavSlot(sanitizeDefaultFavSlot(parsed));
-            } catch (NumberFormatException ignored) {
-                putDefaultFavSlot(INVALID_DEFAULT_FAV_SLOT);
+    }
+
+    public static void putFavoriteCustomization(@Nullable int[] order, @Nullable String[] aliases, int defaultSlot) {
+        SharedPreferences.Editor editor = sSettingsPre.edit();
+        if (order != null) {
+            editor.putString(KEY_FAV_SLOT_ORDER, serializeFavSlotOrder(order));
+        }
+        if (aliases != null && aliases.length == 10) {
+            for (int i = 0; i < 10; i++) {
+                writeFavAlias(editor, KEY_FAV_CAT_ALIAS_PREFIX + i, aliases[i]);
             }
         }
+        editor.putInt(KEY_DEFAULT_FAV_SLOT, sanitizeDefaultFavSlot(defaultSlot));
+        editor.apply();
     }
 
     /**
@@ -1200,10 +1229,8 @@ public class Settings {
         String[] result = new String[10];
         for (int i = 0; i < 10; i++) {
             String alias = (aliases != null && i < aliases.length) ? aliases[i] : null;
-            if (alias != null) {
-                alias = alias.trim();
-            }
-            if (alias != null && !alias.isEmpty()) {
+            alias = sanitizeFavAlias(alias);
+            if (!alias.isEmpty()) {
                 result[i] = alias;
             } else {
                 String cloud = (cloudNames != null && i < cloudNames.length) ? cloudNames[i] : null;
@@ -1235,17 +1262,30 @@ public class Settings {
         }
         SharedPreferences.Editor editor = sSettingsPre.edit();
         for (int i = 0; i < 10; i++) {
-            String value = aliases[i] == null ? "" : aliases[i].trim();
-            if (value.length() > MAX_FAV_ALIAS_LENGTH) {
-                value = value.substring(0, MAX_FAV_ALIAS_LENGTH);
-            }
-            if (value.isEmpty()) {
-                editor.remove(KEY_FAV_CAT_ALIAS_PREFIX + i);
-            } else {
-                editor.putString(KEY_FAV_CAT_ALIAS_PREFIX + i, value);
-            }
+            writeFavAlias(editor, KEY_FAV_CAT_ALIAS_PREFIX + i, aliases[i]);
         }
         editor.apply();
+    }
+
+    public static String sanitizeFavAlias(@Nullable String alias) {
+        String value = alias == null ? "" : alias.trim();
+        if (value.length() <= MAX_FAV_ALIAS_LENGTH) {
+            return value;
+        }
+        int end = MAX_FAV_ALIAS_LENGTH;
+        if (Character.isHighSurrogate(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(0, end).trim();
+    }
+
+    private static void writeFavAlias(SharedPreferences.Editor editor, String key, @Nullable String alias) {
+        String value = sanitizeFavAlias(alias);
+        if (value.isEmpty()) {
+            editor.remove(key);
+        } else {
+            editor.putString(key, value);
+        }
     }
 
     public static String[] getFavCatDisplay() {
@@ -1339,7 +1379,7 @@ public class Settings {
     }
 
     public static void clearFavCloudState() {
-        SharedPreferences.Editor editor = sSettingsPre.edit()
+        sSettingsPre.edit()
                 .remove(KEY_FAV_CAT_0).remove(KEY_FAV_CAT_1)
                 .remove(KEY_FAV_CAT_2).remove(KEY_FAV_CAT_3)
                 .remove(KEY_FAV_CAT_4).remove(KEY_FAV_CAT_5)
@@ -1351,13 +1391,8 @@ public class Settings {
                 .remove(KEY_FAV_COUNT_6).remove(KEY_FAV_COUNT_7)
                 .remove(KEY_FAV_COUNT_8).remove(KEY_FAV_COUNT_9)
                 .remove(KEY_FAV_CLOUD)
-                .remove(KEY_FAV_SLOT_ORDER)
                 .remove(KEY_RECENT_FAV_CAT)
-                .remove(KEY_DEFAULT_FAV_SLOT);
-        for (int i = 0; i < 10; i++) {
-            editor.remove(KEY_FAV_CAT_ALIAS_PREFIX + i);
-        }
-        editor.apply();
+                .apply();
     }
 
     public static int getFavLocalCount() {
@@ -1393,11 +1428,11 @@ public class Settings {
     private static final int DEFAULT_DEFAULT_FAV_SLOT = INVALID_DEFAULT_FAV_SLOT;
 
     public static int getDefaultFavSlot() {
-        return getInt(KEY_DEFAULT_FAV_SLOT, DEFAULT_DEFAULT_FAV_SLOT);
+        return sanitizeDefaultFavSlot(getInt(KEY_DEFAULT_FAV_SLOT, DEFAULT_DEFAULT_FAV_SLOT));
     }
 
     public static void putDefaultFavSlot(int value) {
-        putInt(KEY_DEFAULT_FAV_SLOT, value);
+        putInt(KEY_DEFAULT_FAV_SLOT, sanitizeDefaultFavSlot(value));
     }
 
     /********************

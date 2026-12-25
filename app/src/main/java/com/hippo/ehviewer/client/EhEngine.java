@@ -80,6 +80,7 @@ import java.util.regex.Pattern;
 import okhttp3.Call;
 import okhttp3.FormBody;
 import okhttp3.Headers;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
@@ -91,6 +92,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 
 public class EhEngine {
@@ -629,6 +631,9 @@ public class EhEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            if (!response.isSuccessful()) {
+                throw new StatusCodeException(code);
+            }
             result = FavoritesParser.parse(body);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
@@ -661,6 +666,9 @@ public class EhEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            if (!response.isSuccessful()) {
+                throw new StatusCodeException(code);
+            }
             result = FavoritesParser.parse(body);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
@@ -681,15 +689,134 @@ public class EhEngine {
         if (normalized.length() <= MAX_FAV_NOTE_LENGTH) {
             return normalized;
         }
-        return normalized.substring(0, MAX_FAV_NOTE_LENGTH);
+        int end = MAX_FAV_NOTE_LENGTH;
+        if (Character.isHighSurrogate(normalized.charAt(end - 1))) end--;
+        return normalized.substring(0, end);
+    }
+
+    private static final Pattern FAVORITE_FAILURE = Pattern.compile(
+            "\\b(?:log(?:ged)?[ -]?(?:in|on)|sign[ -]?in|error|failed|invalid (?:key|token)|"
+                    + "key missing|incorrect key|please select a favorite category|access denied|"
+                    + "permission denied|not authorized|not available|temporarily banned)\\b",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern POPUP_SUCCESS = Pattern.compile(
+            "\\b(?:window|self)\\s*\\.\\s*close\\s*\\(\\s*\\)"
+                    + "|\\bopener\\s*\\.\\s*location\\s*(?:\\.\\s*reload\\s*\\(|(?:\\.\\s*href\\s*)?=(?!=))",
+            Pattern.CASE_INSENSITIVE);
+
+    public static boolean isFavoriteUpdateResponseConfirmed(int code, @Nullable String body) {
+        // Only POST-to-GET redirects can acknowledge an update. Check Location at the call site.
+        boolean redirect = code == 301 || code == 302 || code == 303;
+        if (!redirect && code != 200) return false;
+        if (body == null || body.trim().isEmpty()) return redirect;
+
+        Document page = Jsoup.parse(body);
+        if (page.selectFirst("form, [name=favnote], [name=favcat], input[type=password], .error, #error") != null
+                || FAVORITE_FAILURE.matcher(page.text()).find()) {
+            return false;
+        }
+        if (redirect) return true;
+
+        // A Close button or an opener reference on a form is not an acknowledgement.
+        String onLoad = page.body().attr("onload");
+        if (FAVORITE_FAILURE.matcher(onLoad).find()) return false;
+        boolean popup = POPUP_SUCCESS.matcher(onLoad).find();
+        for (Element script : page.select("script")) {
+            String js = script.data();
+            if (FAVORITE_FAILURE.matcher(js).find()) return false;
+            popup |= POPUP_SUCCESS.matcher(js).find();
+        }
+        if (popup) return true;
+        String text = page.body().text().toLowerCase(java.util.Locale.ROOT);
+        return (body.indexOf('<') < 0 && POPUP_SUCCESS.matcher(body).find())
+                || text.contains("has been added to your favorites")
+                || text.contains("has been removed from your favorites")
+                || text.contains("favorite settings updated");
+    }
+
+    public static boolean isFavoriteUpdateResponseConfirmed(Response response, String body) {
+        // OkHttp follows POST redirects by default. Only accept a direct redirect from
+        // the original popup to the matching gallery or the same site's favorites page.
+        Response redirect = response.isRedirect() ? response : response.priorResponse();
+        if (redirect == null || !redirect.isRedirect()) {
+            return isFavoriteUpdateResponseConfirmed(response.code(), body);
+        }
+        if (!"POST".equals(redirect.request().method())
+                || !isFavoriteUpdateResponseConfirmed(redirect.code(), null)) return false;
+        HttpUrl source = redirect.request().url();
+        String location = redirect.header("Location");
+        HttpUrl target = location == null ? null : source.resolve(location);
+        if (target == null || !target.host().equals(source.host()) || !target.scheme().equals(source.scheme())
+                || target.port() != source.port()) return false;
+
+        String path = target.encodedPath();
+        boolean gallery = path.equals("/g/" + source.queryParameter("gid") + "/" + source.queryParameter("t") + "/");
+        boolean favorites = path.equals("/favorites.php");
+        if (response.isRedirect()) {
+            return (gallery || favorites) && isFavoriteUpdateResponseConfirmed(response.code(), body);
+        }
+        if (path.equals(source.encodedPath())) {
+            return isFavoriteUpdateResponseConfirmed(response.code(), body);
+        }
+        if (response.code() != 200 || (!gallery && !favorites)) return false;
+        Document page = Jsoup.parse(body);
+        return page.selectFirst(gallery ? "#gdf" : ".ido .fp") != null
+                && page.selectFirst("input[type=password], [name=favnote], .error, #error") == null
+                && !FAVORITE_FAILURE.matcher(page.title()).find();
+    }
+
+    @Nullable
+    public static String parseFavoriteNoteFromForm(@Nullable String html) {
+        return html == null ? null : parseFavoriteNoteField(Jsoup.parse(html));
+    }
+
+    @Nullable
+    public static String parseFavoriteNoteField(Document form) {
+        if (form.selectFirst("input[type=password], .error, #error") != null
+                || FAVORITE_FAILURE.matcher(form.title()).find()) return null;
+        for (Element message : form.select("p")) {
+            if (FAVORITE_FAILURE.matcher(message.ownText()).find()) return null;
+        }
+        Elements fields = form.select("textarea[name=favnote], input[name=favnote]");
+        if (fields.size() != 1) return null;
+        Element field = fields.first();
+        return "textarea".equals(field.tagName()) ? field.wholeText() : field.attr("value");
+    }
+
+    private static String fetchExistingFavoriteNote(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
+                                                    long gid, String token) throws Throwable {
+        String url = EhUrl.getAddFavorites(gid, token);
+        Request request = new EhRequestBuilder(url, url).build();
+        Call call = okHttpClient.newCall(request);
+        if (null != task) {
+            task.setCall(call);
+        }
+        try (Response response = call.execute()) {
+            int code = response.code();
+            if (code < 200 || code >= 300) {
+                throw new StatusCodeException(code);
+            }
+            if (response.body() == null) {
+                throw new EhException(GetText.getString(R.string.error_parse_error));
+            }
+            String html = response.body().string();
+            if (html.contains("This page requires you to log on.</p>")) {
+                throw new EhException(GetText.getString(R.string.need_sign_in));
+            }
+            String parsed = parseFavoriteNoteFromForm(html);
+            if (parsed == null) {
+                throw new EhException(GetText.getString(R.string.error_parse_error));
+            }
+            return parsed;
+        }
     }
 
     /**
      * @param dstCat -1 for delete, 0 - 9 for cloud favorite, others throw Exception
-     * @param note   max 250 characters
+     * @param note   max 250 characters; pass null to fetch and preserve any existing cloud note
      */
     public static Void addFavorites(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
-                                    long gid, String token, int dstCat, String note) throws Throwable {
+                                    long gid, String token, int dstCat, @Nullable String note) throws Throwable {
         String catStr;
         if (dstCat == -1) {
             catStr = "favdel";
@@ -698,9 +825,18 @@ public class EhEngine {
         } else {
             throw new EhException("Invalid dstCat: " + dstCat);
         }
+        // Keep a fetched note verbatim, including whitespace and line breaks.
+        String effectiveNote;
+        if (dstCat == -1) {
+            effectiveNote = "";
+        } else if (note == null) {
+            effectiveNote = fetchExistingFavoriteNote(task, okHttpClient, gid, token);
+        } else {
+            effectiveNote = note.length() > MAX_FAV_NOTE_LENGTH ? normalizeFavoriteNote(note) : note;
+        }
         FormBody.Builder builder = new FormBody.Builder();
         builder.add("favcat", catStr);
-        builder.add("favnote", normalizeFavoriteNote(note));
+        builder.add("favnote", effectiveNote);
         // submit=Add+to+Favorites is not necessary, just use submit=Apply+Changes all the time
         builder.add("submit", "Apply Changes");
         builder.add("update", "1");
@@ -733,11 +869,7 @@ public class EhEngine {
             if (code < 200 || code >= 400) {
                 throw new StatusCodeException(code);
             }
-            // Successful popup POST returns a minimal script calling window.close() or redirects cleanly.
-            // Reject known form-error pages that still return HTTP 200.
-            if (body.contains("Please select a favorite category")
-                    || body.contains("An error occurred")
-                    || body.contains("Key missing, or incorrect key provided.")) {
+            if (!isFavoriteUpdateResponseConfirmed(response, body)) {
                 throw new EhException(GetText.getString(R.string.error_parse_error));
             }
         } catch (Throwable e) {
@@ -752,6 +884,9 @@ public class EhEngine {
     public static long[] addFavoritesRange(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
                                            long[] gidArray, String[] tokenArray, int dstCat) throws Throwable {
         AssertUtils.assertEquals(gidArray.length, tokenArray.length);
+        if (dstCat < 0 || dstCat > 9) {
+            throw new EhException("Invalid batch favorite slot: " + dstCat);
+        }
         if (gidArray.length == 0) {
             return new long[0];
         }
@@ -817,15 +952,33 @@ public class EhEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            if (!response.isSuccessful()) {
+                throw new StatusCodeException(code);
+            }
             result = FavoritesParser.parse(body);
+            // The returned page may still list moved items in "all", but never deleted items.
+            java.util.Set<Long> requested = new java.util.HashSet<>();
+            for (long gid : gidArray) requested.add(gid);
+            for (GalleryInfo item : result.galleryInfoList) {
+                if (requested.contains(item.gid) && (dstCat == -1
+                        || (item.favoriteSlot >= 0 && item.favoriteSlot != dstCat))) {
+                    throw new EhException(GetText.getString(R.string.fav_dialog_failure));
+                }
+            }
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
             throwException(call, code, headers, body, e);
             throw e;
         }
 
-        fillGalleryList(task, okHttpClient, result.galleryInfoList, url, false);
-
+        // A metadata lookup failure must not turn an accepted mutation into a failed one.
+        try {
+            fillGalleryList(task, okHttpClient, result.galleryInfoList, postUrl, false);
+        } catch (CancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to enrich updated favorites", e);
+        }
         return result;
     }
 

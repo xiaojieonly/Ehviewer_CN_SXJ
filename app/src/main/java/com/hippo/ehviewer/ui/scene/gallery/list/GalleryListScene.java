@@ -1369,9 +1369,9 @@ public final class GalleryListScene extends BaseScene
                             break;
                         case 2: // Add or Edit Favorites
                             if (favourited) {
-                                CommonOperations.manageFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag()));
+                                CommonOperations.manageFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag(), gi));
                             } else {
-                                CommonOperations.addToFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag()), false);
+                                CommonOperations.addToFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag(), gi), false);
                             }
                             break;
                         case 3: // Remove Favorites
@@ -2246,18 +2246,21 @@ public final class GalleryListScene extends BaseScene
 
     private static class AddToFavoriteListener extends EhCallback<GalleryListScene, Void> {
 
-        public AddToFavoriteListener(Context context, int stageId, String sceneTag) {
+        private final GalleryInfo gallery;
+
+        AddToFavoriteListener(Context context, int stageId, String sceneTag, GalleryInfo gallery) {
             super(context, stageId, sceneTag);
+            this.gallery = gallery;
         }
 
         @Override
         public void onSuccess(Void result) {
-            showTip(R.string.add_to_favorite_success, LENGTH_SHORT);
+            showTip(gallery.favoriteSlot == -2 ? R.string.remove_from_favorite_success : R.string.fav_dialog_saved, LENGTH_SHORT);
         }
 
         @Override
         public void onFailure(Exception e) {
-            showTip(R.string.add_to_favorite_failure, LENGTH_LONG);
+            showTip(R.string.fav_dialog_failure, LENGTH_LONG);
         }
 
         @Override

@@ -310,7 +310,7 @@ public class GalleryDetailParser {
             "144,240,64", "64,176,240", "0,0,240", "80,0,128", "224,128,224"
     };
     private static final Pattern FAVORITE_COLOR = Pattern.compile(
-            "(?:^|;)\\s*background-color\\s*:\\s*rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*[,)]",
+            "(?:^|;)\\s*background-color\\s*:\\s*rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*(?:,\\s*([0-9.]+)\\s*)?\\)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern FAVORITE_POSITION = Pattern.compile(
             "(?:^|;)\\s*background-position\\s*:\\s*(?:0|-?\\d+(?:px|%)|left|center|right)\\s+"
@@ -318,32 +318,28 @@ public class GalleryDetailParser {
             Pattern.CASE_INSENSITIVE);
 
     static void parseFavorite(GalleryDetail detail, @Nullable Element gdf) {
-        String name = gdf == null ? "" : gdf.text().trim();
-        detail.isFavorited = !name.isEmpty() && !"Add to Favorites".equals(name);
-        detail.favoriteName = detail.isFavorited ? name : null;
         detail.favoriteSlot = -2;
+        if (gdf == null) {
+            detail.isFavorited = false;
+            detail.favoriteName = null;
+            return;
+        }
+        String name = gdf.text().trim();
+        int category = ParserUtils.parseInt(FavoritesParser.categoryId(gdf), -1);
+        if (category >= 0 && category < FAVORITE_COLORS.length) {
+            detail.isFavorited = true;
+            detail.favoriteSlot = category;
+            detail.favoriteName = (!name.isEmpty() && !"Add to Favorites".equalsIgnoreCase(name)) ? name : null;
+            return;
+        }
+        detail.isFavorited = !name.isEmpty() && !"Add to Favorites".equalsIgnoreCase(name);
+        detail.favoriteName = detail.isFavorited ? name : null;
         if (!detail.isFavorited) {
             return;
         }
-        int category = ParserUtils.parseInt(FavoritesParser.categoryId(gdf), -1);
-        if (category >= 0 && category < FAVORITE_COLORS.length) {
-            detail.favoriteSlot = category;
-            return;
-        }
         Elements styled = gdf.select("[style]");
-        for (Element element : styled) {
-            Matcher color = FAVORITE_COLOR.matcher(element.attr("style"));
-            if (color.find()) {
-                String rgb = color.group(1) + "," + color.group(2) + "," + color.group(3);
-                for (int slot = 0; slot < FAVORITE_COLORS.length; slot++) {
-                    if (FAVORITE_COLORS[slot].equals(rgb)) {
-                        detail.favoriteSlot = slot;
-                        return;
-                    }
-                }
-            }
-        }
         // The first favorite icon is at -2px, with subsequent rows exactly 19px apart.
+        // Prefer exact sprite offset over color matching.
         for (Element element : styled) {
             Matcher position = FAVORITE_POSITION.matcher(element.attr("style"));
             if (position.find()) {
@@ -351,6 +347,28 @@ public class GalleryDetailParser {
                 if (offset >= 0 && offset % 19 == 0 && offset / 19 < FAVORITE_COLORS.length) {
                     detail.favoriteSlot = offset / 19;
                     return;
+                }
+            }
+        }
+        for (Element element : styled) {
+            Matcher color = FAVORITE_COLOR.matcher(element.attr("style"));
+            if (color.find()) {
+                String alphaStr = color.group(4);
+                if (alphaStr != null) {
+                    try {
+                        if (Float.parseFloat(alphaStr) <= 0f) {
+                            continue;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+                }
+                String rgb = color.group(1) + "," + color.group(2) + "," + color.group(3);
+                for (int slot = 0; slot < FAVORITE_COLORS.length; slot++) {
+                    if (FAVORITE_COLORS[slot].equals(rgb)) {
+                        detail.favoriteSlot = slot;
+                        return;
+                    }
                 }
             }
         }

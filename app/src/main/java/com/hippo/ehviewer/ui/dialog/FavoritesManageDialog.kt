@@ -302,9 +302,7 @@ object FavoritesManageDialog {
                 val trimmed = entry.alias.trim()
                 newAliases[entry.slotId] = if (trimmed == entry.cloudName) "" else trimmed
             }
-            Settings.putFavSlotOrder(newOrder)
-            Settings.putFavCatAliases(newAliases)
-            Settings.putDefaultFavSlot(pendingDefaultSlot)
+            Settings.putFavoriteCustomization(newOrder, newAliases, pendingDefaultSlot)
             dialog.dismiss()
             Toast.makeText(context, R.string.fav_manage_slots_saved, Toast.LENGTH_SHORT).show()
             onSaved.run()
