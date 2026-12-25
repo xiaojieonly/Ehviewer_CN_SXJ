@@ -69,6 +69,14 @@ class MyPageChangeListener(
         notifyAdapter()
     }
 
+    fun setAdapterAndRecyclerView(
+        adapter: RecyclerView.Adapter<*>?,
+        recyclerView: RecyclerView?
+    ) {
+        mAdapter = adapter
+        mRecyclerView = recyclerView
+    }
+
     /**
      * 刷新当前页列表。定位到某条下载后的第一次刷新不滚动，其余翻页滚回页首。
      */

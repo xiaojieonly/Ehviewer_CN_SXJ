@@ -212,12 +212,14 @@ class AppUpdater(private val name: String, source: BufferedSource) {
                         return false
                     }
                 }
-                updateResult = compareVersion(currentVersion, tempUpdateData.getString(VERSION))
+                val remoteVersion = tempUpdateData.getString(VERSION) ?: return false
+                val remoteVersionCode = tempUpdateData.getInteger(VERSION_CODE) ?: return false
+                updateResult = compareVersion(currentVersion, remoteVersion)
                 return if (updateResult < 0) {
                     true
-                } else currentVersionCode < tempUpdateData.getInteger(VERSION_CODE)
-            } catch (e: JSONException) {
-                Log.e(TAG, e.message, e)
+                } else currentVersionCode < remoteVersionCode
+            } catch (e: Exception) {
+                Log.e(TAG, e.message ?: "AppUpdater checkData error", e)
                 Analytics.recordException(e)
                 return false
             }

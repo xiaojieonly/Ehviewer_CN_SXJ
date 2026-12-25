@@ -45,7 +45,7 @@ class DownloadPaginationController(private val mHost: Host) {
     @JvmField
     var indexPage: Int = 1
     @JvmField
-    var pageSize: Int = 1
+    var pageSize: Int = 50
     var isCanPagination: Boolean = true
     @JvmField
     val paginationSize: Int = 500
@@ -71,14 +71,39 @@ class DownloadPaginationController(private val mHost: Host) {
         )
         myPageChangeListener!!.pageChangeCallback = object : PageChangeCallback {
             override fun onPageChanged(newIndexPage: Int) {
-                indexPage = newIndexPage
+                val list = mHost.list
+                indexPage = if (list != null) {
+                    clampPage(newIndexPage, list.size, pageSize)
+                } else {
+                    newIndexPage.coerceAtLeast(1)
+                }
                 queryUnreadSpiderInfo()
             }
 
             override fun onPageSizeChanged(newPageSize: Int) {
-                pageSize = newPageSize
+                pageSize = sanitizePageSize(newPageSize, perPageCountChoices)
+                val list = mHost.list
+                if (list != null) {
+                    indexPage = clampPage(indexPage, list.size, pageSize)
+                    myPageChangeListener?.indexPage = indexPage
+                    myPageChangeListener?.pageSize = pageSize
+                }
                 queryUnreadSpiderInfo()
             }
+        }
+        paginationIndicator?.setListener(myPageChangeListener)
+    }
+
+    fun rebindAdapter(
+        adapter: RecyclerView.Adapter<*>?,
+        recyclerView: MyEasyRecyclerView?
+    ) {
+        val listener = myPageChangeListener
+        if (listener == null) {
+            bindPageChangeListener(adapter, recyclerView)
+        } else {
+            listener.setAdapterAndRecyclerView(adapter, recyclerView)
+            paginationIndicator?.setListener(listener)
         }
     }
 
@@ -100,30 +125,41 @@ class DownloadPaginationController(private val mHost: Host) {
 
     fun updatePaginationIndicator() {
         val list = mHost.list
-        if (this.paginationIndicator == null || list == null) {
+        val indicator = this.paginationIndicator
+        if (indicator == null || list == null) {
             return
         }
-        if (list.size < paginationSize || !this.isCanPagination) {
-            paginationIndicator!!.visibility = View.GONE
+        if (list.size <= paginationSize || !this.isCanPagination) {
+            indicator.visibility = View.GONE
             return
         }
-        paginationIndicator!!.visibility = View.VISIBLE
+        pageSize = sanitizePageSize(pageSize, perPageCountChoices)
+        indexPage = clampPage(indexPage, list.size, pageSize)
+        indicator.visibility = View.VISIBLE
         needInitPageSize = true
         // 先挂上监听并同步当前页，初始化回调才能清掉同页回声，而不是把标记留到下次翻页
-        if (myPageChangeListener != null) {
-            myPageChangeListener!!.indexPage = indexPage
-            myPageChangeListener!!.pageSize = pageSize
-            myPageChangeListener!!.isNeedInitPage = this.isNeedInitPage
-            myPageChangeListener!!.isDoNotScroll = doNotScroll
+        val listener = myPageChangeListener
+        if (listener != null) {
+            listener.indexPage = indexPage
+            listener.pageSize = pageSize
+            listener.isNeedInitPage = true
+            listener.isDoNotScroll = doNotScroll
+            listener.setAdapterAndRecyclerView(mHost.notifyAdapter, mHost.recyclerView)
         }
-        paginationIndicator!!.setListener(myPageChangeListener)
-        paginationIndicator!!.initPaginationIndicator(
+        indicator.setListener(listener)
+        indicator.initPaginationIndicator(
             pageSize,
             perPageCountChoices,
             list.size,
             indexPage
         )
+        // PaginationIndicator.initIndicator(false) 总是禁用“上一页”且在末页仍启用“下一页”，
+        // 紧接着 skip2Pos(indexPage) 会通过 updateState 同步正确的上下页按钮可用状态。
+        indicator.skip2Pos(indexPage)
         isNeedInitPage = false
+        doNotScroll = false
+        listener?.isNeedInitPage = false
+        listener?.isDoNotScroll = false
     }
 
     @SuppressLint("NotifyDataSetChanged")
@@ -158,16 +194,19 @@ class DownloadPaginationController(private val mHost: Host) {
                 if (list == null || adapter == null || info == null) {
                     return
                 }
+                val isPaginated = list.size > paginationSize && this.isCanPagination
+                val pageStart = if (isPaginated) pageSize * (indexPage - 1) else 0
+                val pageEnd = if (isPaginated) min(pageStart + pageSize, list.size) else list.size
                 for (i in list.indices) {
                     if (list[i].gid == info.gid) {
-                        position = listIndexInPage(i)
+                        if (i in pageStart until pageEnd) {
+                            position = i - pageStart
+                        }
                         break
                     }
                 }
                 if (position != -1) {
                     adapter.notifyItemChanged(position)
-                } else {
-                    adapter.notifyDataSetChanged()
                 }
             }
         }
@@ -271,5 +310,34 @@ class DownloadPaginationController(private val mHost: Host) {
             }
         }
         return index
+    }
+
+    companion object {
+        @JvmStatic
+        fun sanitizePageSize(pageSize: Int, choices: IntArray): Int {
+            if (choices.isEmpty()) {
+                return 50
+            }
+            for (c in choices) {
+                if (c == pageSize) {
+                    return pageSize
+                }
+            }
+            return choices[0]
+        }
+
+        @JvmStatic
+        fun totalPageCount(totalCount: Int, pageSize: Int): Int {
+            if (totalCount <= 0 || pageSize <= 0) {
+                return 1
+            }
+            return (totalCount + pageSize - 1) / pageSize
+        }
+
+        @JvmStatic
+        fun clampPage(page: Int, totalCount: Int, pageSize: Int): Int {
+            val maxPage = totalPageCount(totalCount, pageSize)
+            return page.coerceIn(1, maxPage)
+        }
     }
 }

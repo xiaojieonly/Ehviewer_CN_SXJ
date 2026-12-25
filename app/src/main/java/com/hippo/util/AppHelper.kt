@@ -149,12 +149,12 @@ class AppHelper {
 
         @JvmStatic
         fun compareVersion(version1: String, version2: String): Int {
-            val parts1 = version1.split("\\.".toRegex()).toTypedArray()
-            val parts2 = version2.split("\\.".toRegex()).toTypedArray()
+            val parts1 = version1.trim().removePrefix("v").removePrefix("V").split('.')
+            val parts2 = version2.trim().removePrefix("v").removePrefix("V").split('.')
             val length = parts1.size.coerceAtLeast(parts2.size)
             for (i in 0 until length) {
-                val part1 = if (i < parts1.size) parts1[i].toInt() else 0
-                val part2 = if (i < parts2.size) parts2[i].toInt() else 0
+                val part1 = if (i < parts1.size) parseVersionSegment(parts1[i]) else 0
+                val part2 = if (i < parts2.size) parseVersionSegment(parts2[i]) else 0
                 if (part1 < part2) {
                     return -1
                 } else if (part1 > part2) {
@@ -162,6 +162,11 @@ class AppHelper {
                 }
             }
             return 0
+        }
+
+        private fun parseVersionSegment(segment: String): Int {
+            val digits = segment.trim().takeWhile { it.isDigit() }
+            return digits.toIntOrNull() ?: 0
         }
     }
 }

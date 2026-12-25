@@ -127,6 +127,8 @@ public class DownloadsScene extends ToolbarScene
 
     public static final String KEY_ACTION = "action";
     private static final String KEY_LABEL = "label";
+    private static final String KEY_INDEX_PAGE = "index_page";
+    private static final String KEY_PAGE_SIZE = "page_size";
 
     public static final String ACTION_CLEAR_DOWNLOAD_SERVICE = "clear_download_service";
 
@@ -338,6 +340,11 @@ public class DownloadsScene extends ToolbarScene
 
     private void onRestore(@NonNull Bundle savedInstanceState) {
         mLabel = savedInstanceState.getString(KEY_LABEL);
+        mPaginationController.pageSize = DownloadPaginationController.sanitizePageSize(
+                savedInstanceState.getInt(KEY_PAGE_SIZE, mPaginationController.pageSize),
+                mPaginationController.perPageCountChoices
+        );
+        mPaginationController.indexPage = Math.max(1, savedInstanceState.getInt(KEY_INDEX_PAGE, 1));
         updateForLabel();
     }
 
@@ -345,6 +352,8 @@ public class DownloadsScene extends ToolbarScene
     public void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString(KEY_LABEL, mLabel);
+        outState.putInt(KEY_INDEX_PAGE, mPaginationController.indexPage);
+        outState.putInt(KEY_PAGE_SIZE, mPaginationController.pageSize);
     }
 
     @Nullable
@@ -492,14 +501,7 @@ public class DownloadsScene extends ToolbarScene
         final GeneralItemAnimator animator = new DraggableItemAnimator();
         mRecyclerView.setItemAnimator(animator);
 
-        mRecyclerView.setItemViewCacheSize(100);
-        try {
-            mRecyclerView.setDrawingCacheEnabled(true);
-            mRecyclerView.setDrawingCacheQuality(View.DRAWING_CACHE_QUALITY_HIGH);
-        } catch (Exception e) {
-            // 忽略硬件位图相关错误
-            android.util.Log.w("DownloadsScene", "Error setting drawing cache: " + e.getMessage());
-        }
+        mRecyclerView.setItemViewCacheSize(24);
         mRecyclerView.setLayoutManager(mLayoutManager);
         mRecyclerView.setSelector(Ripple.generateRippleDrawable(context, !AttrResources.getAttrBoolean(context, androidx.appcompat.R.attr.isLightTheme), new ColorDrawable(Color.TRANSPARENT)));
         mRecyclerView.setDrawSelectorOnTop(true);
@@ -1134,6 +1136,7 @@ public class DownloadsScene extends ToolbarScene
         if (mRecyclerView != null) {
             mRecyclerView.setAdapter(mAdapter);
         }
+        mPaginationController.rebindAdapter(mOriginalAdapter, mRecyclerView);
     }
 
     @Override
