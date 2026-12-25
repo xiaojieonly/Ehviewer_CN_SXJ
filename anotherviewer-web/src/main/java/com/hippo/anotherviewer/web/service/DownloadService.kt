@@ -178,6 +178,9 @@ class DownloadService(
     /** 同一次封禁只排一个到期续跑动作。 */
     private val banResumeScheduled = AtomicBoolean(false)
 
+    /** P0-1 后续：同一次站点熔断冷却只排一个到期续跑动作（与 [banResumeScheduled] 相互独立的单飞）。 */
+    private val siteResumeScheduled = AtomicBoolean(false)
+
     /**
      * Bounded gallery worker pool — at most [maxConcurrentGalleries] galleries
      * run concurrently; the rest wait in the queue. core==max 不变式，容量
@@ -645,20 +648,24 @@ class DownloadService(
                 logger.warn("Yielded download resume deferred: id={} gid={} EH unavailable", id, entity.gid)
                 return false
             }
-            // 封禁（有明确到期时刻）与普通 DOWN 分开：封禁不是用户操作的结果，
-            // 行退回待跑并安排到期自动续跑；普通 DOWN 维持旧语义（转 FAILED，
-            // 由用户手动重试），避免永久挂起。
+            // 封禁（有明确到期时刻）与站点熔断（冷却期、瞬态）都与普通 DOWN 分开：
+            // 二者都不是用户操作的结果，行退回待跑（state=0）并写各自标记，安排
+            // 到期自动续跑。站点熔断不是旧「普通 DOWN 由用户手动重试」语义：冷却
+            // 到期后半开探测成功即解除，定时器自动接回标记行续跑；普通 DOWN 维持
+            // 旧语义（转 FAILED，由用户手动重试），避免永久挂起。
             val banned = availability.bannedUntilMs() > System.currentTimeMillis()
-            logger.warn("Download start blocked for gid={}: EH unavailable (banned={})", entity.gid, banned)
+            val siteDown = availability.isSiteDown()
+            logger.warn("Download start blocked for gid={}: EH unavailable (banned={}, siteDown={})", entity.gid, banned, siteDown)
             updateEntity(id) {
-                it.state = if (banned) 0 else 4
-                it.error = if (banned) {
-                    ERROR_BANNED
-                } else {
-                    "EH_UNAVAILABLE: EH 平台当前不可达"
+                it.state = if (banned || siteDown) 0 else 4
+                it.error = when {
+                    banned -> ERROR_BANNED
+                    siteDown -> ERROR_SITE_DOWN
+                    else -> "EH_UNAVAILABLE: EH 平台当前不可达"
                 }
             }
             if (banned) scheduleResumeAfterBan()
+            if (siteDown && !banned) scheduleResumeAfterSiteDown()
             return false
         }
 
@@ -868,9 +875,11 @@ class DownloadService(
     fun recoverOrphanedDownloads(): Int {
         if (availability.isBlocked()) {
             logger.warn("启动恢复跳过：EH 当前不可达，保留排队行等待手动恢复")
-            // 封禁型不可达：排定到期续跑，否则服务重启后没人再触发这批排队行。
+            // 封禁型/熔断型不可达都排定到期续跑，否则服务重启后没人再触发这批排队行。
             if (availability.bannedUntilMs() > System.currentTimeMillis()) {
                 scheduleResumeAfterBan()
+            } else if (availability.isSiteDown()) {
+                scheduleResumeAfterSiteDown()
             }
             return 0
         }
@@ -878,12 +887,14 @@ class DownloadService(
         val orphans = downloadRepository.findByStateAndDeletedFalse(1) +
             downloadRepository.findByStateAndDeletedFalse(2) +
             // state=0 通常是用户主动暂停（不能自动续）；例外是系统触发的暂停：
-            // 下载期封禁（ERROR_BANNED）与服务优雅关停中断（ERROR_SHUTDOWN_PAUSED），
-            // 二者都不是用户操作，重启后必须自动接回，否则在跑画廊会停在普通暂停态。
+            // 下载期封禁（ERROR_BANNED）、服务优雅关停中断（ERROR_SHUTDOWN_PAUSED）
+            // 与 P0-1 后续的站点熔断门控（ERROR_SITE_DOWN_PREFIX）——都不是用户操作，
+            // 重启后必须自动接回，否则在跑画廊会停在普通暂停态。
             downloadRepository.findByStateAndDeletedFalse(0)
                 .filter {
                     val e = it.error.orEmpty()
-                    e.contains("banned", ignoreCase = true) || e.contains(ERROR_SHUTDOWN_PAUSED)
+                    e.contains("banned", ignoreCase = true) || e.contains(ERROR_SHUTDOWN_PAUSED) ||
+                        e.startsWith(ERROR_SITE_DOWN_PREFIX)
                 } +
             downloadRepository.findByStateAndDeletedFalse(4)
                 .filter {
@@ -2648,25 +2659,64 @@ class DownloadService(
     }
 
     /**
-     * 封禁到期后自动续跑：重启带封禁标记的行与页数抓取失败的孤儿行，
+     * P0-1 后续：站点熔断冷却到期后自动排定续跑被门控的下载（镜像 [scheduleResumeAfterBan]，
+     * 独立 [siteResumeScheduled] 单飞）。延迟取 [EhAvailabilityService.siteDownUntilMs] 减当前
+     * 时刻，钳制在 15s~24h。注意：冷却可能被半开探测失败延长——定时器提前到期时，
+     * [resumeDownloadsAfterBan] 的 isBlocked 重排分支会接住（按新到期时刻重排）。
+     */
+    private fun scheduleResumeAfterSiteDown() {
+        if (!siteResumeScheduled.compareAndSet(false, true)) return
+        val delay = (availability.siteDownUntilMs() - System.currentTimeMillis())
+            .coerceIn(15_000L, 24L * 60 * 60 * 1000)
+        try {
+            delayedScheduler.schedule({
+                siteResumeScheduled.set(false)
+                resumeDownloadsAfterBan()
+            }, delay, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            // 关停过程中（delayedScheduler 已 shutdown）：复位标志，别让后续熔断再也排不上续跑。
+            siteResumeScheduled.set(false)
+            logger.debug("Post-site-down resume not scheduled: {}", e.message)
+            return
+        }
+        logger.info("站点熔断：{} ms 后自动续跑排队下载", delay)
+    }
+
+    /**
+     * 封禁/熔断到期后自动续跑：重启带封禁/熔断标记的行与页数抓取失败的孤儿行，
      * 不碰用户手动暂停/取消的行。internal 供单测直接调用。
+     *
+     * P0-1 后续：仍被阻断时按类型重排——封禁用 [scheduleResumeAfterBan]、站点熔断用
+     * [scheduleResumeAfterSiteDown]（续跑定时器可能因冷却被半开探测失败延长而提前
+     * 到期，此分支接住并按新到期时刻重排）。
      */
     internal fun resumeDownloadsAfterBan() {
         if (availability.isBlocked()) {
-            scheduleResumeAfterBan()
+            if (availability.bannedUntilMs() > System.currentTimeMillis()) {
+                scheduleResumeAfterBan()
+            } else {
+                scheduleResumeAfterSiteDown()
+            }
             return
         }
         val rows = (downloadRepository.findByStateAndDeletedFalse(0) +
             downloadRepository.findByStateAndDeletedFalse(4))
             .filter {
                 it.error?.contains("banned", ignoreCase = true) == true ||
+                    // P0-1 后续：熔断冷却期被门控的行（state=0 + 前缀标记）——熔断
+                    // 到期解除的时刻就是天然续跑点，与封禁标记行一起接回。注意刻意
+                    // 不含 "Download incomplete" 前缀：熔断解除时点 state=4 的
+                    // incomplete 行可能成批存在，此路径无上限，喂大族会对死站点重燃
+                    // 全量空转（P0-2 启动恢复限量 500 行的哲学）；incomplete 行由
+                    // [recoverOrphanedDownloads] 既有 state=4 过滤在下次重启接回。
+                    it.error?.startsWith(ERROR_SITE_DOWN_PREFIX) == true ||
                     // 页数抓取失败的孤儿行：失败若发生在封禁窗口内，封禁解除的
                     // 时刻就是天然重试点——与带封禁标记的行一起重抓页数。再失败
                     // 则落回同前缀 state=4；定时器每次封禁到期只触发一次，不成环。
                     it.error?.startsWith(ERROR_PAGE_COUNT_PREFIX) == true
             }
         if (rows.isEmpty()) return
-        logger.info("EH 封禁解除：自动续跑 {} 个下载（封禁中断或页数抓取失败）", rows.size)
+        logger.info("EH 恢复可达：自动续跑 {} 个下载（封禁/熔断中断、页数抓取失败）", rows.size)
         for (row in rows) {
             runCatching { startDownload(row.id) }
                 .onFailure { logger.warn("自动续跑下载 {} 失败：{}", row.id, it.message) }
@@ -2890,6 +2940,17 @@ class DownloadService(
 
         /** 下载期 EH 封禁暂停写入的 error 标记（含 "banned"，恢复/续跑据此筛选）。 */
         const val ERROR_BANNED = "EH temporarily banned; auto-resume after ban"
+
+        /**
+         * P0-1 后续：站点熔断冷却期被门控的行（state=0）写入的 error 固定前缀。
+         * [scheduleResumeAfterSiteDown] 续跑定时器与 [resumeDownloadsAfterBan] /
+         * [recoverOrphanedDownloads] 启动恢复的过滤据此前缀识别可自动续跑的行——
+         * 熔断期被门控的行在冷却到期后由定时器/启动恢复接回，不再等用户手动重试。
+         */
+        internal const val ERROR_SITE_DOWN_PREFIX = "EH_SITE_DOWN:"
+
+        /** 熔断冷却期被门控行的完整 error 文本（带 [ERROR_SITE_DOWN_PREFIX] 前缀，恢复过滤按前缀匹配）。 */
+        internal const val ERROR_SITE_DOWN = "$ERROR_SITE_DOWN_PREFIX site circuit cooldown; auto-resume"
 
         /**
          * 服务优雅关停（SIGTERM/systemctl stop/重启部署）中断在跑任务时写入的暂停标记；

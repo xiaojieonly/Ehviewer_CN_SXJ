@@ -179,6 +179,16 @@ class EhAvailabilityService(
     /** 封禁到期时刻（0 = 当前没有封禁记录）。 */
     fun bannedUntilMs(): Long = bannedUntil
 
+    /**
+     * P0-1 后续：当前是否处于站点熔断冷却中（[siteDownUntil] 未到期）。
+     * 供 DownloadService 的 site-down 自动恢复调度（门控标记/续跑定时器/启动恢复
+     * 识别）使用；只读 @Volatile 直读，不触发半开探测（探测仍由 [isBlocked] 惰性驱动）。
+     */
+    fun isSiteDown(): Boolean = siteDownUntil > System.currentTimeMillis()
+
+    /** P0-1 后续：站点熔断冷却到期时刻（epoch ms；0=未熔断）。供续跑定时器计算延迟。 */
+    fun siteDownUntilMs(): Long = siteDownUntil
+
     /** Marks the site DOWN. Called by probe failures and future external observers. */
     fun recordFailure(reason: String) {
         synchronized(stateLock) {
