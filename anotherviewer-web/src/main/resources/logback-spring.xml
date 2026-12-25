@@ -16,6 +16,15 @@
               value="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{40} - %msg%n"/>
 
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <!--
+          精准抑制瞬态 SQLITE_BUSY 锁竞争噪音（SqlExceptionHelper 的 ERROR 行，
+          如 "[SQLITE_BUSY] The database file is locked"）：该事件有 busy_timeout +
+          写入侧重试兜底、无数据丢失，且应用层（PageHashWriter/DownloadProgressPersister
+          等）已有带上下文的 WARN 重试日志，此处 ERROR 属虚假告警。
+          同 logger 的真实错误（约束冲突/损坏等）与其他 logger 的日志不受影响。
+          详见 com.hippo.anotherviewer.web.logging.SqliteBusyNoiseFilter。
+        -->
+        <filter class="com.hippo.anotherviewer.web.logging.SqliteBusyNoiseFilter"/>
         <encoder>
             <charset>UTF-8</charset>
             <pattern>${LOG_PATTERN}</pattern>
@@ -27,6 +36,8 @@
       天然得到 server-2026-12-12.log 这种按自然天命名的文件（不压缩，便于直接读）。
     -->
     <appender name="DAILY" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <!-- 同 CONSOLE：抑制 SQLITE_BUSY 瞬态锁竞争 ERROR 噪音（规则见 SqliteBusyNoiseFilter） -->
+        <filter class="com.hippo.anotherviewer.web.logging.SqliteBusyNoiseFilter"/>
         <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
             <fileNamePattern>${LOG_DIR}/server-%d{yyyy-MM-dd}.log</fileNamePattern>
             <maxHistory>90</maxHistory>
