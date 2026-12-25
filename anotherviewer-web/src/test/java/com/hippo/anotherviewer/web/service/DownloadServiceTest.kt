@@ -1225,11 +1225,19 @@ class DownloadServiceTest {
             assertFalse(java.io.File(row.downloadDir, "00000001.jpg").exists())
             assertTrue(hashStore.isEmpty())
             val messages = appender.list.map { it.formattedMessage }
-            val finalWarn = messages.lastOrNull {
-                it.startsWith("Failed to fetch image URL for gid=42 page=1 after 3 attempts")
+            // P2-1 聚合后：attempt 1/3 与 after-3-attempts 共用同一 key（gid+fetchImageUrl），
+            // 窗口内仅首次原样全量打印、后续只计数进汇总。变的是日志可见性，重试行为
+            // 不变（上方 times(3) 断言仍然生效）。
+            val firstWarn = messages.firstOrNull {
+                it.startsWith("Failed to fetch image URL for gid=42 page=1 (attempt 1/3)")
             }
-            assertNotNull(finalWarn, "3 次全败必须留下带 gid/page 的最终 WARN，实际日志: $messages")
-            assertTrue(finalWarn!!.contains("curl exited 35"))
+            assertNotNull(firstWarn, "窗口内首次失败必须留下带 gid/page 的完整 WARN，实际日志: $messages")
+            assertTrue(firstWarn!!.contains("curl exited 35"))
+            assertEquals(
+                1,
+                messages.count { it.startsWith("Failed to fetch image URL for gid=42 page=1") },
+                "窗口内重复的 fetchImageUrl 失败应被聚合抑制（含 after-3-attempts 最终条），实际日志: $messages",
+            )
         } finally {
             logger.detachAppender(appender)
         }
@@ -1653,8 +1661,9 @@ class DownloadServiceTest {
         }.`when`(spied).startDownload(org.mockito.ArgumentMatchers.anyLong())
 
         assertEquals(3, spied.recoverOrphanedDownloads())
-        // 同优先级保持原查询顺序：state=1 的 partial 先于 state=0 的 banned。
-        assertEquals(listOf(62L, 63L, 61L), submitted)
+        // P0-2 新排序键：同优先级层内按剩余页数(total-done)升序 → gid 升序。
+        // RESUME 层内 banned(total=0→剩余 0) 先于 partial(剩余 10-5=5)；NEW 层 fresh 殿后。
+        assertEquals(listOf(63L, 62L, 61L), submitted)
     }
 
     @Test

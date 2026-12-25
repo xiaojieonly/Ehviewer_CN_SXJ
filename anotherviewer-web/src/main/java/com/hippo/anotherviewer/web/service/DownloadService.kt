@@ -164,6 +164,14 @@ class DownloadService(
             Thread(r, "download-delayed-actions").apply { isDaemon = true }
         }
 
+    /**
+     * P2-1 失败日志聚合器：把烧队列的页级失败日志族（fetchImageUrl /
+     * fetchPageCount / pageFailed / autoRetryExhausted）收敛为「5 分钟窗口内
+     * 首次全量 WARN + 每 60s 一条汇总」；周期刷新由 [onApplicationReady] 挂在
+     * [delayedScheduler] 上排定。规则详见 [DownloadAnomalyAggregator]。
+     */
+    private val anomalyAggregator = DownloadAnomalyAggregator()
+
     // 页面/画廊节流已收敛到 EhTrafficGovernor（全进程共享，含随机抖动）；
     // 这里不再保留独立的最小间隔，避免两套节拍叠加出不可控的等待。
 
@@ -849,11 +857,14 @@ class DownloadService(
      * - state=2（崩溃/重启时正在下）重置为 1 后按断点续传语义续跑；已有页会被跳过。
      * - EH 判定 DOWN 时整体跳过：`startDownload` 对 DOWN 会直接置 FAILED，批量把
      *   排队的行判死比让它们继续排队更糟（用户手动 probe 恢复后再开始即可）。
-     * - 登录过期时中止并保留剩余排队行：这不是任务本身的问题，恢复登录后一条
-     *   「全部下载」即可接上，不该把行标成失败。
-     *
-     * @return 实际重新入队的行数（测试与日志断言用）
-     */
+      * - 登录过期时中止并保留剩余排队行：这不是任务本身的问题，恢复登录后一条
+      *   「全部下载」即可接上，不该把行标成失败。
+     * - P0-2（2026-12-26）：每轮只重新入队排序后前 [RECOVERY_BATCH_LIMIT] 行，
+     *   超出的行保持原态（不修改、不入队）；已处理行完成或失败离开孤儿集合后，
+     *   下一批在下一轮自然浮现——防止 11k 行积压对死站点每次启动无限全量空转。
+      *
+      * @return 实际重新入队的行数（测试与日志断言用）
+      */
     fun recoverOrphanedDownloads(): Int {
         if (availability.isBlocked()) {
             logger.warn("启动恢复跳过：EH 当前不可达，保留排队行等待手动恢复")
@@ -891,10 +902,22 @@ class DownloadService(
         if (orphans.isEmpty()) return 0
         // 先按优先级排再逐条入队：workerPool 的前 corePoolSize 个任务由 execute
         // 直接交给新建的核心线程（不经优先队列），若按原始顺序（state=1 长队在前）
-        // 提交，重启后最先开跑的反而是新行。稳定排序保证同优先级维持原顺序。
-        val ordered = orphans.sortedBy { queuePriority(it) }
+        // 提交，重启后最先开跑的反而是新行。
+        // P0-2：同优先级层内改为「剩余页数（total-done）升序 → gid 升序」——
+        // 确定性排序（不再依赖仓库返回顺序），且最接近完成的行先做；做完这批，
+        // 下一批在同层内自然浮现。
+        val ordered = orphans.sortedWith(
+            compareBy<DownloadInfoEntity>(
+                { queuePriority(it) },
+                { (it.total - it.done).coerceAtLeast(0) },
+                { it.gid },
+            )
+        )
+        // P0-2：每轮只重新入队排序后前 RECOVERY_BATCH_LIMIT 行；超出的行保持
+        // 原态（不修改、不入队），防止 11k 行积压对死站点无限空转。
+        val batch = ordered.take(RECOVERY_BATCH_LIMIT)
         var resumed = 0
-        for (row in ordered) {
+        for (row in batch) {
             // 已有内存任务的行走正常队列，不重复入队（并发调用/重启后二次触发时）。
             if (tasks.containsKey(row.id)) continue
             try {
@@ -913,6 +936,12 @@ class DownloadService(
             }
         }
         logger.info("启动恢复：孤儿排队行 {}/{} 已重新入队", resumed, orphans.size)
+        if (batch.size < ordered.size) {
+            logger.info(
+                "启动恢复：本轮限量 {} 行，其余 {} 行保持原态待下轮（剩余页数升序→gid 升序）",
+                RECOVERY_BATCH_LIMIT, ordered.size - batch.size,
+            )
+        }
         return resumed
     }
 
@@ -933,9 +962,22 @@ class DownloadService(
                     logger.warn("启动恢复执行失败: {}", e.message, e)
                 }
             }, STARTUP_RECOVERY_DELAY_MS, TimeUnit.MILLISECONDS)
+            // P2-1：每 60s 刷新失败日志聚合器——对有计数的 key 各产出一条汇总
+            // WARN 并清零计数，同时移除 5 分钟无新失败的 key（规则见
+            // [DownloadAnomalyAggregator]）。
+            delayedScheduler.scheduleWithFixedDelay({
+                try {
+                    for (line in anomalyAggregator.flush()) {
+                        logger.warn(line)
+                    }
+                } catch (e: Exception) {
+                    logger.warn("失败日志聚合刷新失败: {}", e.message)
+                }
+            }, DownloadAnomalyAggregator.FLUSH_INTERVAL_SECONDS,
+                DownloadAnomalyAggregator.FLUSH_INTERVAL_SECONDS, TimeUnit.SECONDS)
         } catch (e: RejectedExecutionException) {
-            // 关停过程中收到就绪事件（测试上下文/极端时序）：不恢复即可，无需报错。
-            logger.debug("启动恢复未能排定: {}", e.message)
+            // 关停过程中收到就绪事件（测试上下文/极端时序）：不恢复/不刷新即可，无需报错。
+            logger.debug("启动恢复/聚合刷新未能排定: {}", e.message)
         }
     }
 
@@ -1776,10 +1818,14 @@ class DownloadService(
         val delay = AutoRetryPolicy.delayFor(attempt)
         if (delay == null) {
             clearRetryState(id)
-            logger.info(
-                "Download id={} exhausted auto-retry limit ({} attempts), giving up",
-                id, AutoRetryPolicy.MAX_RETRIES,
-            )
+            // P2-1：只改日志输出方式（首次原样打印、窗口内重复只计数进汇总）；
+            // 重试/放弃语义不变。
+            if (anomalyAggregator.report("downloadId=$id", DownloadAnomalyAggregator.FORM_AUTO_RETRY_EXHAUSTED)) {
+                logger.info(
+                    "Download id={} exhausted auto-retry limit ({} attempts), giving up",
+                    id, AutoRetryPolicy.MAX_RETRIES,
+                )
+            }
             return
         }
         val token = retryScheduleSequence.incrementAndGet()
@@ -2030,7 +2076,10 @@ class DownloadService(
      */
     private fun recordPageFailure(task: DownloadTask, page: Int, reason: String) {
         task.failedPages[page] = reason
-        logger.info("Page failed for gid={} page={}: {}", task.gid, page, reason)
+        // P2-1：页级失败记录是烧队列的日志大头之一——首次原样打印，窗口内重复只计数。
+        if (anomalyAggregator.report("gid=${task.gid}", DownloadAnomalyAggregator.FORM_PAGE_FAILED, page)) {
+            logger.info("Page failed for gid={} page={}: {}", task.gid, page, reason)
+        }
     }
 
     /**
@@ -2639,7 +2688,10 @@ class DownloadService(
                     logger.warn("EH banned while fetching page count for gid={}", gid)
                     return null
                 }
-                logger.warn("Failed to fetch page count for gid=$gid (attempt ${attempt + 1})", e)
+                // P2-1：首次原样打印（含异常栈），窗口内重复只计数进汇总。
+                if (anomalyAggregator.report("gid=$gid", DownloadAnomalyAggregator.FORM_PAGE_COUNT)) {
+                    logger.warn("Failed to fetch page count for gid=$gid (attempt ${attempt + 1})", e)
+                }
                 null
             }
             if (count != null && count > 0) return count
@@ -2666,10 +2718,14 @@ class DownloadService(
                     return null
                 }
                 lastError = "${e.javaClass.simpleName}: ${e.message ?: "no message"}"
-                logger.warn(
-                    "Failed to fetch image URL for gid={} page={} (attempt {}/{}): {}",
-                    task.gid, page, attempt + 1, IMAGE_URL_FETCH_ATTEMPTS, lastError,
-                )
+                // P2-1：attempt n/N 与 after-N-attempts 共用同一 key（gid+fetchImageUrl），
+                // 首次原样打印，窗口内重复只计数进汇总。
+                if (anomalyAggregator.report("gid=${task.gid}", DownloadAnomalyAggregator.FORM_IMAGE_URL, page)) {
+                    logger.warn(
+                        "Failed to fetch image URL for gid={} page={} (attempt {}/{}): {}",
+                        task.gid, page, attempt + 1, IMAGE_URL_FETCH_ATTEMPTS, lastError,
+                    )
+                }
                 // 保留异常作为最后一次失败原因，不能被下面的「无 URL」占位覆盖。
                 continue
             }
@@ -2678,10 +2734,14 @@ class DownloadService(
         }
         // 之前这里静默返回 null：整页丢失且没有页级原因（线上 9223 那种最后
         // 一页消失无日志）。3 次都失败时必须留下带 gid/page 与最后原因的 WARN。
-        logger.warn(
-            "Failed to fetch image URL for gid={} page={} after {} attempts (last: {})",
-            task.gid, page, IMAGE_URL_FETCH_ATTEMPTS, lastError ?: "unknown error",
-        )
+        // P2-1：与上面 attempt WARN 同 key（同一页的 attempt 耗尽是同一失败的延续），
+        // 首次原样打印，窗口内重复只计数。
+        if (anomalyAggregator.report("gid=${task.gid}", DownloadAnomalyAggregator.FORM_IMAGE_URL, page)) {
+            logger.warn(
+                "Failed to fetch image URL for gid={} page={} after {} attempts (last: {})",
+                task.gid, page, IMAGE_URL_FETCH_ATTEMPTS, lastError ?: "unknown error",
+            )
+        }
         return null
     }
 
@@ -2905,6 +2965,16 @@ class DownloadService(
         internal const val PRIORITY_NEW = 1
 
         /**
+         * P0-2：启动恢复每轮实际重新入队的孤儿排队行上限。
+         *
+         * 11k 行生产积压对死站点空转：无限全量重排意味着每次重启都把几千行
+         * 注定再失败的行扔进队列，每行又烧一遍页级失败日志，队列永不收敛。
+         * 每轮只取排序（同层剩余页数升序→gid 升序）后前这么多行，超出的行
+         * 保持原态；已完成行离开孤儿集合后，下一批在下一轮自然浮现。
+         */
+        internal const val RECOVERY_BATCH_LIMIT = 500
+
+        /**
          * 长画廊分片页数预算：一次取得画廊槽位最多提交并等待这么多页，片内任务
          * 全部完成后才在片边界决定继续下一片还是让出槽位（让出条件、状态机见
          * [runDownload]）。20 页在「一张约 10s」的节拍下约 1 分钟量级，长画廊因此
@@ -3022,5 +3092,137 @@ internal object AutoRetryPolicy {
     fun delayFor(attempt: Int): Long? {
         if (attempt < 1 || attempt > MAX_RETRIES) return null
         return BASE_DELAY_MS * attempt
+    }
+}
+
+/**
+ * P2-1：DownloadService 页级失败日志聚合器。
+ *
+ * DownloadService.kt 文件内的自包含类（不新增主源文件；类名刻意区别于同包
+ * CurlSiteExecutor.kt 里的 CurlSiteAnomalyAggregator）。
+ *
+ * 线上背景：死站点空转 + 11k 行积压时，每个失败页会刷 3+ 条
+ * "Failed to fetch image URL"（attempt 1/3..3/3、after 3 attempts）等 WARN，
+ * 约 18 行/min 烧日志。聚合规则（全部确定性、可直接单测）：
+ * - key = identity（如 "gid=4382450"）+ '|' + 失败形态（如 "fetchImageUrl"）；
+ * - 5 分钟窗口内同一 key 首次出现：[report] 返回 true，调用方原样打印原始
+ *   日志（原文不动、仍可 grep）；窗口内后续出现：返回 false，只计数不打印；
+ * - 宿主周期刷新（DownloadService.onApplicationReady 挂 delayedScheduler
+ *   每 60s 一次）：[flush] 为每个有计数的 key 产出一条汇总行（identity /
+ *   页码范围 / 失败形态 / 累计次数）并清零计数；
+ * - 过期：5 分钟无新失败的 key 在 [flush] 时移除（防内存无限增长）；过期后
+ *   「复活」的 key 按全新 key 处理（首条重新全量打印）。
+ *
+ * 并发：report 可能被多个 workerPool 线程并发调用、flush 在 delayedScheduler
+ * 单线程调用；所有状态变更都在 synchronized(entries) 内，无其它共享状态。
+ * 注入时钟（[nowMs]）仅为单测能确定性地验证窗口/过期。
+ */
+internal class DownloadAnomalyAggregator(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+
+    /** 单 key 聚合条目：窗口锚点 + 最近出现时间 + 计数 + 出现过的页码范围。 */
+    private class Entry(
+        val windowStartMs: Long,
+        var lastSeenMs: Long,
+        var count: Int,
+        var minPage: Int?,
+        var maxPage: Int?,
+    )
+
+    private val entries = HashMap<String, Entry>()
+
+    /**
+     * 报告一次失败日志出现。
+     *
+     * @param identity key 成分一：业务标识（如 "gid=4382450" / "downloadId=123"）。
+     * @param form 失败形态标识（见 companion 的 FORM_* 常量），与 identity 共同定 key。
+     * @param page 本次失败涉及的页码（1-based）；画廊级失败（如抓页数）传 null。
+     * @return true=本 key 窗口内首次出现，调用方应原样打印原始日志；
+     *         false=窗口内后续出现，已只计数，调用方不要打印。
+     */
+    fun report(identity: String, form: String, page: Int? = null): Boolean {
+        val now = nowMs()
+        val key = "$identity|$form"
+        synchronized(entries) {
+            val existing = entries[key]
+            if (existing == null || now - existing.windowStartMs >= WINDOW_MS) {
+                // 新 key 或窗口已跨过 5 分钟：本条是「首次全量」，由调用方原样打印。
+                entries[key] = Entry(now, now, 1, page, page)
+                return true
+            }
+            existing.count++
+            existing.lastSeenMs = now
+            if (page != null) {
+                val min = existing.minPage
+                val max = existing.maxPage
+                if (min == null || page < min) existing.minPage = page
+                if (max == null || page > max) existing.maxPage = page
+            }
+            return false
+        }
+    }
+
+    /**
+     * 周期刷新（宿主每 60s 调一次）：为每个有计数的 key 产出一条汇总行并清零
+     * 计数；同时移除已静默 [WINDOW_MS] 的 key（自然过期，防内存增长）。
+     *
+     * @return 待打印的汇总行；空列表表示本轮无事可做。
+     */
+    fun flush(): List<String> {
+        val now = nowMs()
+        val lines = mutableListOf<String>()
+        synchronized(entries) {
+            val iterator = entries.entries.iterator()
+            while (iterator.hasNext()) {
+                val (key, entry) = iterator.next()
+                if (now - entry.lastSeenMs >= WINDOW_MS) {
+                    // 5 分钟无新失败：自然过期移除。
+                    iterator.remove()
+                    continue
+                }
+                if (entry.count > 0) {
+                    lines.add(summaryLine(key, entry))
+                    entry.count = 0
+                }
+            }
+        }
+        return lines
+    }
+
+    /** 测试观测口：当前存活的 key 数。 */
+    internal fun keyCount(): Int = synchronized(entries) { entries.size }
+
+    private fun summaryLine(key: String, entry: Entry): String {
+        val identity = key.substringBefore('|')
+        val form = key.substringAfter('|')
+        val min = entry.minPage
+        val max = entry.maxPage
+        val pages = when {
+            min == null || max == null -> "-"
+            min == max -> min.toString()
+            else -> "$min-$max"
+        }
+        return "失败汇总(5min窗): $identity 页 $pages 形态=$form 累计 ${entry.count} 条"
+    }
+
+    companion object {
+        /** 聚合窗口（毫秒）：窗口内每 key 至多一条原始全量日志。 */
+        const val WINDOW_MS = 5 * 60_000L
+
+        /** 刷新周期（秒）：宿主挂 delayedScheduler 周期排定。 */
+        const val FLUSH_INTERVAL_SECONDS = 60L
+
+        /** 失败形态：抓页数失败（Failed to fetch page count）。 */
+        const val FORM_PAGE_COUNT = "fetchPageCount"
+
+        /** 失败形态：页图片 URL 抓取失败（含 attempt n/N 与 after-N-attempts 两种形态）。 */
+        const val FORM_IMAGE_URL = "fetchImageUrl"
+
+        /** 失败形态：页级失败记录（Page failed for）。 */
+        const val FORM_PAGE_FAILED = "pageFailed"
+
+        /** 失败形态：自动重试耗尽放弃（Download ... giving up）。 */
+        const val FORM_AUTO_RETRY_EXHAUSTED = "autoRetryExhausted"
     }
 }
