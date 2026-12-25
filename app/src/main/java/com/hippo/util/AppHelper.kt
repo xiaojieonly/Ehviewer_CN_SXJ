@@ -30,6 +30,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import com.hippo.ehviewer.R
 import java.lang.RuntimeException
+import kotlin.math.sign
 
 class AppHelper {
     private fun isWifiProxy(context: Context?): Boolean {
@@ -147,26 +148,50 @@ class AppHelper {
             return !result
         }
 
-        @JvmStatic
-        fun compareVersion(version1: String, version2: String): Int {
-            val parts1 = version1.trim().removePrefix("v").removePrefix("V").split('.')
-            val parts2 = version2.trim().removePrefix("v").removePrefix("V").split('.')
-            val length = parts1.size.coerceAtLeast(parts2.size)
-            for (i in 0 until length) {
-                val part1 = if (i < parts1.size) parseVersionSegment(parts1[i]) else 0
-                val part2 = if (i < parts2.size) parseVersionSegment(parts2[i]) else 0
-                if (part1 < part2) {
-                    return -1
-                } else if (part1 > part2) {
-                    return 1
-                }
-            }
-            return 0
+        private const val IDENTIFIERS = """[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*+"""
+        private val VERSION = Regex("""[vV]?([0-9]+(?:\.[0-9]+)*+)(?:-($IDENTIFIERS))?(?:\+$IDENTIFIERS)?""")
+
+        internal fun parseVersion(value: String): Version? {
+            val match = VERSION.matchEntire(value.trim()) ?: return null
+            return Version(match.groupValues[1].split('.'), match.groups[2]?.value?.split('.'))
         }
 
-        private fun parseVersionSegment(segment: String): Int {
-            val digits = segment.trim().takeWhile { it.isDigit() }
-            return digits.toIntOrNull() ?: 0
+        // Invalid input sorts below valid versions. The updater rejects it before comparison.
+        @JvmStatic
+        fun compareVersion(version1: String, version2: String): Int =
+            compareValues(parseVersion(version1), parseVersion(version2))
+    }
+
+    internal class Version(
+        private val core: List<String>,
+        private val prerelease: List<String>?
+    ) : Comparable<Version> {
+        override fun compareTo(other: Version): Int {
+            for (i in 0 until maxOf(core.size, other.core.size)) {
+                val result = compareNumbers(core.getOrElse(i) { "0" }, other.core.getOrElse(i) { "0" })
+                if (result != 0) return result
+            }
+
+            val left = prerelease ?: return if (other.prerelease == null) 0 else 1
+            val right = other.prerelease ?: return -1
+            for (i in 0 until minOf(left.size, right.size)) {
+                val a = left[i]
+                val b = right[i]
+                val numericA = a.all { it in '0'..'9' }
+                val numericB = b.all { it in '0'..'9' }
+                if (numericA != numericB) return if (numericA) -1 else 1
+                val result = if (numericA) compareNumbers(a, b) else a.compareTo(b).sign
+                if (result != 0) return result
+            }
+            return left.size.compareTo(right.size)
+        }
+
+        // Comparing normalized decimal strings also handles segments larger than Long.MAX_VALUE.
+        private fun compareNumbers(a: String, b: String): Int {
+            val left = a.trimStart('0')
+            val right = b.trimStart('0')
+            return if (left.length == right.length) left.compareTo(right).sign
+            else left.length.compareTo(right.length)
         }
     }
 }

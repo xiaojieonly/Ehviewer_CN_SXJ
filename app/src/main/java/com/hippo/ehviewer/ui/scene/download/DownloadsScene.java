@@ -104,6 +104,7 @@ import org.greenrobot.eventbus.ThreadMode;
 
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -170,8 +171,6 @@ public class DownloadsScene extends ToolbarScene
     @Nullable
     private RecyclerView.Adapter mAdapter;
     @Nullable
-    private DownloadAdapter mOriginalAdapter;
-    @Nullable
     private AutoStaggeredGridLayoutManager mLayoutManager;
 
     // 拖拽管理器
@@ -228,18 +227,7 @@ public class DownloadsScene extends ToolbarScene
             DownloadInfo info = mDownloadManager.getDownloadInfo(gid);
             if (null != info) {
                 mLabel = info.getLabel();
-                updateForLabel();
-                updateView();
-
-                // Get position
-                if (null != mList) {
-                    int position = mList.indexOf(info);
-                    if (position >= 0 && null != mRecyclerView) {
-                        mPaginationController.initPage(position);
-                    } else {
-                        mInitPosition = position;
-                    }
-                }
+                updateForLabel(info);
                 return true;
             }
         }
@@ -272,6 +260,7 @@ public class DownloadsScene extends ToolbarScene
     public void onDestroy() {
         super.onDestroy();
         mList = null;
+        mBackList = null;
 
         DownloadManager manager = mDownloadManager;
         if (null == manager) {
@@ -291,30 +280,51 @@ public class DownloadsScene extends ToolbarScene
         mActionFabDrawable = null;
     }
 
-    @SuppressLint("NotifyDataSetChanged")
     public void updateForLabel() {
-        if (null == mDownloadManager) {
+        updateForLabel(null);
+    }
+
+    private void updateForLabel(@Nullable DownloadInfo target) {
+        if (mDownloadManager == null) {
             return;
         }
 
-        if (mLabel == null) {
-            mList = mDownloadManager.getDefaultDownloadInfoList();
-        } else {
-            mList = mDownloadManager.getLabelDownloadInfoList(mLabel);
-            if (mList == null) {
-                mLabel = null;
-                mList = mDownloadManager.getDefaultDownloadInfoList();
-            }
+        List<DownloadInfo> list = mLabel == null ? mDownloadManager.getDefaultDownloadInfoList()
+                : mDownloadManager.getLabelDownloadInfoList(mLabel);
+        if (list == null) {
+            mLabel = null;
+            list = mDownloadManager.getDefaultDownloadInfoList();
+            mPaginationController.indexPage = 1;
         }
+        if (mBackList != null && mBackList != list) {
+            mPaginationController.indexPage = 1;
+        }
+        mBackList = list;
+        mInitPosition = target == null ? -1 : list.indexOf(target);
+        showList(list);
+        Settings.putRecentDownloadLabel(mLabel);
+    }
 
+    @SuppressLint("NotifyDataSetChanged")
+    private void showList(@Nullable List<DownloadInfo> list) {
+        mList = list;
+        mPaginationController.updatePaginationIndicator(mInitPosition);
         if (mAdapter != null) {
             mAdapter.notifyDataSetChanged();
+            showCurrentPage();
         }
-        mBackList = mList;
-//        filterByCategory();
         updateTitle();
-        mPaginationController.updatePaginationIndicator();
-        Settings.putRecentDownloadLabel(mLabel);
+        updateView();
+    }
+
+    private void showCurrentPage() {
+        if (mInitPosition >= 0) {
+            int local = mPaginationController.getCurrentPage().localIndex(mInitPosition);
+            if (local >= 0 && mRecyclerView != null) {
+                mRecyclerView.scrollToPosition(local);
+            }
+            mInitPosition = -1;
+        }
         mPaginationController.queryUnreadSpiderInfo();
     }
 
@@ -352,7 +362,10 @@ public class DownloadsScene extends ToolbarScene
     public void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString(KEY_LABEL, mLabel);
-        outState.putInt(KEY_INDEX_PAGE, mPaginationController.indexPage);
+        // Only the original label list is reconstructed by onRestore.
+        boolean sameList = mList == mBackList && mSelectedCategory == EhUtils.ALL_CATEGORY
+                && !searching && (searchKey == null || searchKey.isEmpty());
+        outState.putInt(KEY_INDEX_PAGE, sameList ? mPaginationController.indexPage : 1);
         outState.putInt(KEY_PAGE_SIZE, mPaginationController.pageSize);
     }
 
@@ -374,11 +387,6 @@ public class DownloadsScene extends ToolbarScene
         mFabLayout = (FabLayout) ViewUtils.$$(view, R.id.fab_layout);
         TextView tip = (TextView) ViewUtils.$$(view, R.id.tip);
         PaginationIndicator paginationIndicator = (PaginationIndicator) ViewUtils.$$(view, R.id.indicator);
-        mPaginationController.setPaginationIndicator(paginationIndicator);
-
-        paginationIndicator.setPerPageCountChoices(mPaginationController.perPageCountChoices,
-                mPaginationController.getPageSizePos(mPaginationController.pageSize));
-
         mViewTransition = new ViewTransition(content, tip);
 
         Resources resources = context.getResources();
@@ -393,8 +401,9 @@ public class DownloadsScene extends ToolbarScene
 
         updateView();
 
+        mPaginationController.getPageChangeListener().bind(paginationIndicator);
+        showCurrentPage();
         mGuideHelper.guide();
-        mPaginationController.updatePaginationIndicator();
         return view;
     }
 
@@ -485,14 +494,12 @@ public class DownloadsScene extends ToolbarScene
         }
 
 
-        mOriginalAdapter = new DownloadAdapter(this, this);
-        mOriginalAdapter.setHasStableIds(true);
-        mAdapter = mDragDropManager.createWrappedAdapter(mOriginalAdapter); // 包装适配器以支持拖拽
+        DownloadAdapter adapter = new DownloadAdapter(this, this);
+        adapter.setHasStableIds(true);
+        mAdapter = mDragDropManager.createWrappedAdapter(adapter); // 包装适配器以支持拖拽
         mDragDropManager.setCheckCanDropEnabled(false);
         mRecyclerView.setAdapter(mAdapter);
 
-        // 初始化分页监听器
-        mPaginationController.bindPageChangeListener(mOriginalAdapter, mRecyclerView);
         mLayoutManager = new AutoStaggeredGridLayoutManager(0, StaggeredGridLayoutManager.VERTICAL);
         mLayoutManager.setColumnSize(resources.getDimensionPixelOffset(Settings.getDetailSizeResId()));
         mLayoutManager.setStrategy(AutoStaggeredGridLayoutManager.STRATEGY_MIN_SIZE);
@@ -532,12 +539,6 @@ public class DownloadsScene extends ToolbarScene
                 android.util.Log.w("DownloadsScene", "Error attaching drag manager: " + e.getMessage());
             }
         }
-
-        if (mInitPosition >= 0 && mPaginationController.indexPage != 1) {
-            mPaginationController.initPage(mInitPosition);
-            mRecyclerView.scrollToPosition(listIndexInPage(mInitPosition));
-            mInitPosition = -1;
-        }
     }
 
     private void setupFastScroller(@NonNull FastScroller fastScroller, @NonNull Context context) {
@@ -576,6 +577,7 @@ public class DownloadsScene extends ToolbarScene
     public void onDestroyView() {
         super.onDestroyView();
 
+        mPaginationController.getPageChangeListener().unbind();
         mGuideHelper.destroy();
         if (null != mRecyclerView) {
             mRecyclerView.stopScroll();
@@ -586,13 +588,12 @@ public class DownloadsScene extends ToolbarScene
             mFabLayout = null;
         }
 
-        mRecyclerView = null;
+        mProgressView = null;
+        mCategorySpinner = null;
         mViewTransition = null;
         mAdapter = null;
-        mOriginalAdapter = null;
         mLayoutManager = null;
         mDragDropManager = null;
-        mPaginationController.setPaginationIndicator(null);
         EventBus.getDefault().unregister(this);
     }
 
@@ -779,7 +780,7 @@ public class DownloadsScene extends ToolbarScene
             if (list == null) {
                 return false;
             }
-            if (position < 0 || position >= list.size()) {
+            if (position < 0 || position >= getPageItemCount()) {
                 return false;
             }
 
@@ -880,13 +881,11 @@ public class DownloadsScene extends ToolbarScene
         if (mList != list) {
             return;
         }
-        if (mAdapter != null) {
-            mAdapter.notifyItemInserted(position);
-        }
+        // addFirst shifts every page, and the callback position is a global index.
+        showList(list);
         if (downloadLabelDraw != null) {
             downloadLabelDraw.updateDownloadLabels();
         }
-        updateView();
     }
 
     @Override
@@ -894,52 +893,54 @@ public class DownloadsScene extends ToolbarScene
         if (mList == null) {
             return;
         }
-        updateForLabel();
-        updateView();
-
-        int index = mList.indexOf(newInfo);
-        if (index >= 0 && mAdapter != null) {
-//            mSpiderInfoMap.put(info.gid,getSpiderInfo(info));
-            mAdapter.notifyItemChanged(listIndexInPage(index));
+        // The manager already replaced the item in the label list, but not in filtered copies.
+        int index = mList.indexOf(mList == mBackList ? newInfo : oldInfo);
+        if (index < 0) {
+            return;
         }
-        List<DownloadInfo> infos = new ArrayList<>();
-        infos.add(newInfo);
-        mPaginationController.fetchSpiderInfo(infos);
+        if (mList != mBackList) {
+            mList.set(index, newInfo);
+        }
+        int local = mPaginationController.getCurrentPage().localIndex(index);
+        if (local >= 0 && mAdapter != null) {
+            mAdapter.notifyItemChanged(local);
+            List<DownloadInfo> infos = new ArrayList<>();
+            infos.add(newInfo);
+            mPaginationController.fetchSpiderInfo(infos);
+        }
     }
 
     @Override
     public void onUpdate(@NonNull DownloadInfo info, @NonNull List<DownloadInfo> list, LinkedList<DownloadInfo> mWaitList) {
-        if (mList != list && !mList.contains(info)) {
+        if (mList == null || mAdapter == null) {
             return;
         }
-        int index = mList.indexOf(info);
-        if (index >= 0 && mAdapter != null) {
-            mAdapter.notifyItemChanged(listIndexInPage(index));
+        int local = mPaginationController.getCurrentPage().localIndex(mList.indexOf(info));
+        if (local >= 0) {
+            mAdapter.notifyItemChanged(local);
         }
     }
 
     @SuppressLint("NotifyDataSetChanged")
     @Override
     public void onUpdateAll() {
-        if (mAdapter != null) {
+        if (mList != null && mAdapter != null) {
             mAdapter.notifyDataSetChanged();
         }
     }
 
-    @SuppressLint("NotifyDataSetChanged")
     @Override
     public void onReload() {
-        if (mAdapter != null) {
-            mAdapter.notifyDataSetChanged();
+        if (mList != null && mBackList != null && mList != mBackList) {
+            mList.retainAll(new HashSet<>(mBackList));
         }
-        updateView();
+        showList(mList);
     }
 
     @Override
     public void onChange() {
         mLabel = null;
         updateForLabel();
-        updateView();
     }
 
     @Override
@@ -950,18 +951,17 @@ public class DownloadsScene extends ToolbarScene
 
         mLabel = to;
         updateForLabel();
-        updateView();
     }
 
     @Override
     public void onRemove(@NonNull DownloadInfo info, @NonNull List<DownloadInfo> list, int position) {
-        if (mList != list) {
+        if (mList == null || list != mBackList) {
             return;
         }
-        if (mAdapter != null) {
-            mAdapter.notifyItemRemoved(listIndexInPage(position));
+        if (mList != list && !mList.remove(info)) {
+            return;
         }
-        updateView();
+        showList(mList);
     }
 
     @Override
@@ -976,33 +976,13 @@ public class DownloadsScene extends ToolbarScene
 
     // DownloadAdapterCallback 接口实现
     @Override
-    public int getIndexPage() {
-        return mPaginationController.indexPage;
-    }
-
-    @Override
-    public int getPageSize() {
-        return mPaginationController.pageSize;
-    }
-
-    @Override
-    public int getPaginationSize() {
-        return mPaginationController.paginationSize;
-    }
-
-    @Override
-    public boolean isCanPagination() {
-        return mPaginationController.isCanPagination();
+    public int getPageItemCount() {
+        return mPaginationController.getCurrentPage().getCount();
     }
 
     @Override
     public int positionInList(int position) {
         return mPaginationController.positionInList(position);
-    }
-
-    @Override
-    public int listIndexInPage(int position) {
-        return mPaginationController.listIndexInPage(position);
     }
 
     @Override
@@ -1124,21 +1104,6 @@ public class DownloadsScene extends ToolbarScene
         mSearchController.startSearching();
     }
 
-    private void updateAdapter() {
-        // 检查 Fragment 是否已附加，如果未附加则延迟创建适配器
-        if (!isAdded()) {
-            return;
-        }
-        mOriginalAdapter = new DownloadAdapter(this, this);
-        mOriginalAdapter.setHasStableIds(true);
-        // 避免重复创建包装适配器，直接使用原始适配器
-        mAdapter = mOriginalAdapter;
-        if (mRecyclerView != null) {
-            mRecyclerView.setAdapter(mAdapter);
-        }
-        mPaginationController.rebindAdapter(mOriginalAdapter, mRecyclerView);
-    }
-
     @Override
     public void onSearchEditTextBackPressed() {
         mSearchController.onSearchEditTextBackPressed();
@@ -1167,46 +1132,31 @@ public class DownloadsScene extends ToolbarScene
 
     @Override
     public void onDownloadSearchSuccess(List<DownloadInfo> list) {
-        // 检查 Fragment 是否已附加，如果未附加则忽略回调
-        if (!isAdded()) {
-            return;
-        }
-        mList = list;
-        updateAdapter();
-        mProgressView.setVisibility(View.GONE);
-        if (mRecyclerView != null) {
-            mRecyclerView.setVisibility(View.VISIBLE);
-        }
-        searching = false;
-        mPaginationController.queryUnreadSpiderInfo();
+        showSearchResult(list);
     }
 
     @Override
     public void onDownloadListHandleSuccess(List<DownloadInfo> list) {
-        // 检查 Fragment 是否已附加，如果未附加则忽略回调
-        if (!isAdded()) {
-            return;
-        }
-        mList = list;
-        updateAdapter();
-        mProgressView.setVisibility(View.GONE);
-        if (mRecyclerView != null) {
-            mRecyclerView.setVisibility(View.VISIBLE);
-        }
-        mPaginationController.queryUnreadSpiderInfo();
+        showSearchResult(list);
     }
 
     @Override
     public void onDownloadSearchFailed(List<DownloadInfo> list) {
-        Toast.makeText(getEHContext(), R.string.download_searching_failed, Toast.LENGTH_LONG).show();
-        mList = list;
-        updateAdapter();
-        mProgressView.setVisibility(View.GONE);
-        if (mRecyclerView != null) {
-            mRecyclerView.setVisibility(View.VISIBLE);
+        if (isAdded() && mRecyclerView != null) {
+            Toast.makeText(getEHContext(), R.string.download_searching_failed, Toast.LENGTH_LONG).show();
         }
+        showSearchResult(list);
+    }
+
+    private void showSearchResult(@Nullable List<DownloadInfo> list) {
         searching = false;
-        mPaginationController.queryUnreadSpiderInfo();
+        if (!isAdded() || mRecyclerView == null) {
+            return;
+        }
+        // Sorted results can be fixed-size lists. Keep filtered copies removable.
+        showList(list == null || list == mBackList ? list : new ArrayList<>(list));
+        mProgressView.setVisibility(View.GONE);
+        mRecyclerView.setVisibility(View.VISIBLE);
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN)
@@ -1221,21 +1171,15 @@ public class DownloadsScene extends ToolbarScene
             return;
         }
         if (mSelectedCategory == EhUtils.ALL_CATEGORY) {
-            mList = new ArrayList<>(mBackList);
-        } else {
-            mList = new ArrayList<>();
-            for (DownloadInfo info : mBackList) {
-                if (info.category == mSelectedCategory) {
-                    mList.add(info);
-                }
+            showList(mBackList);
+            return;
+        }
+        List<DownloadInfo> filtered = new ArrayList<>();
+        for (DownloadInfo info : mBackList) {
+            if (info.category == mSelectedCategory) {
+                filtered.add(info);
             }
         }
-        if (mAdapter != null) {
-            mAdapter.notifyDataSetChanged();
-        }
-        updateTitle();
-        mPaginationController.updatePaginationIndicator();
-        updateView();
-        mPaginationController.queryUnreadSpiderInfo();
+        showList(filtered);
     }
 }
