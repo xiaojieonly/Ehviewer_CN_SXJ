@@ -1496,16 +1496,14 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
             startScene(new Announcer(GalleryInfoScene.class).setArgs(args));
         } else if (mHeartGroup == v) {
             if (mGalleryDetail != null && !mModifingFavorites) {
-                boolean remove = false;
-                if (EhDB.containLocalFavorites(mGalleryDetail.gid) || mGalleryDetail.isFavorited) {
-                    mModifingFavorites = true;
-                    CommonOperations.removeFromFavorites(activity, mGalleryDetail,
+                boolean isLocal = EhDB.containLocalFavorites(mGalleryDetail.gid);
+                boolean isCloud = mGalleryDetail.isFavorited;
+                mModifingFavorites = true;
+                if (isLocal || isCloud) {
+                    CommonOperations.manageFavorites(activity, mGalleryDetail,
                             new ModifyFavoritesListener(mContext,
-                                    activity.getStageId(), getTag(), true));
-                    remove = true;
-                }
-                if (!remove) {
-                    mModifingFavorites = true;
+                                    activity.getStageId(), getTag(), false));
+                } else {
                     CommonOperations.addToFavorites(activity, mGalleryDetail,
                             new ModifyFavoritesListener(mContext,
                                     activity.getStageId(), getTag(), false), false);
@@ -1737,14 +1735,19 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
             return true;
         } else if (v == mHeartGroup) {
             if (mGalleryDetail != null && !mModifingFavorites) {
-                if (!(EhDB.containLocalFavorites(mGalleryDetail.gid) || mGalleryDetail.isFavorited)) {
-                    mModifingFavorites = true;
+                mModifingFavorites = true;
+                if (EhDB.containLocalFavorites(mGalleryDetail.gid) || mGalleryDetail.isFavorited) {
+                    CommonOperations.manageFavorites(activity, mGalleryDetail,
+                            new ModifyFavoritesListener(mContext,
+                                    activity.getStageId(), getTag(), false));
+                } else {
                     CommonOperations.addToFavorites(activity, mGalleryDetail,
                             new ModifyFavoritesListener(mContext,
                                     activity.getStageId(), getTag(), false), true);
                 }
                 // Update UI
                 updateFavoriteDrawable();
+                return true;
             }
         } else {
             String tag = (String) v.getTag(R.id.tag);
@@ -1963,7 +1966,13 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
     private void onModifyFavoritesSuccess(boolean addOrRemove) {
         mModifingFavorites = false;
         if (mGalleryDetail != null) {
-            mGalleryDetail.isFavorited = !addOrRemove && mGalleryDetail.favoriteName != null;
+            if (addOrRemove) {
+                mGalleryDetail.isFavorited = false;
+                mGalleryDetail.favoriteName = null;
+                mGalleryDetail.favoriteSlot = -2;
+            } else {
+                mGalleryDetail.isFavorited = (mGalleryDetail.favoriteSlot >= 0 && mGalleryDetail.favoriteSlot <= 9);
+            }
             updateFavoriteDrawable();
         }
     }

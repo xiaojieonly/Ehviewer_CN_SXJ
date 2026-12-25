@@ -19,20 +19,25 @@ package com.hippo.ehviewer.client.parser;
 import static com.hippo.ehviewer.client.data.ListUrlBuilder.MODE_NORMAL;
 
 import com.hippo.ehviewer.GetText;
+import com.hippo.ehviewer.client.EhConfig;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.client.exception.EhException;
 import com.hippo.ehviewer.client.exception.ParseException;
-import com.hippo.util.ExceptionUtils;
-import com.hippo.util.JsoupUtils;
-import com.hippo.lib.yorozuya.AssertUtils;
+
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
-import org.jsoup.select.Elements;
 
 public class FavoritesParser {
+
+    private static final int SLOT_COUNT = 10;
+    private static final Pattern CATEGORY = Pattern.compile("[?&]favcat=(\\w+)");
+    private static final Pattern COUNT = Pattern.compile("[0-9][0-9,]*");
 
     public static class Result {
         public String[] catArray; // Size 10
@@ -52,47 +57,12 @@ public class FavoritesParser {
         if (body.contains("This page requires you to log on.</p>")) {
             throw new EhException(GetText.getString(R.string.need_sign_in));
         }
-        Result re = new Result();
-
-        String[] catArray = new String[10];
-        int[] countArray = new int[10];
-        Document d;
-        try {
-            d = Jsoup.parse(body);
-            Element ido = JsoupUtils.getElementByClass(d, "ido");
-            //noinspection ConstantConditions
-            Elements fps = ido.getElementsByClass("fp");
-            // Last one is "fp fps"
-            AssertUtils.assertEquals(11, fps.size());
-
-            for (int i = 0; i < 10; i++) {
-                Element fp = fps.get(i);
-                countArray[i] = ParserUtils.parseInt(fp.child(0).text(), 0);
-                catArray[i] = ParserUtils.trim(fp.child(2).text());
-            }
-            Elements orders = JsoupUtils.getElementsByClass(d,"searchnav");
-            if (null!=orders&&!orders.isEmpty()){
-                Element order = orders.first();
-                if (null!=order){
-                    Elements selects = order.getElementsByTag("select");
-                    if (!selects.isEmpty()){
-                        Element sel = selects.get(0);
-                        Elements result = sel.getElementsByAttribute("selected");
-                        re.favOrder = result.attr("value");
-                    }
-                }
-            }
-        } catch (Throwable e) {
-            ExceptionUtils.throwIfFatal(e);
-            e.printStackTrace();
-            throw new ParseException("Parse favorites error", body);
+        Document d = Jsoup.parse(body);
+        Result re = parseCategories(d);
+        if (re == null) {
+            throw new ParseException("Missing favorite categories", body);
         }
-
-        GalleryListParser.Result result = GalleryListParser.parse(d,body, MODE_NORMAL);
-
-
-        re.catArray = catArray;
-        re.countArray = countArray;
+        GalleryListParser.Result result = GalleryListParser.parse(d, body, MODE_NORMAL);
         re.pages = result.pages;
         re.nextPage = result.nextPage;
         re.resultCount = result.resultCount;
@@ -103,5 +73,78 @@ public class FavoritesParser {
         re.galleryInfoList = result.galleryInfoList;
 
         return re;
+    }
+
+    static Result parseCategories(Document doc) {
+        Result result = new Result();
+        result.catArray = new String[SLOT_COUNT];
+        result.countArray = new int[SLOT_COUNT];
+        int position = 0;
+        for (Element row : doc.select(".ido .fp")) {
+            String category = categoryId(row);
+            // Older pages list slots in order, followed by an aggregate row.
+            int slot = category.isEmpty() ? position : ParserUtils.parseInt(category, -1);
+            if (slot < 0 || slot >= SLOT_COUNT) {
+                continue;
+            }
+            position++;
+            parseCategory(row, slot, result);
+        }
+        if (position == 0) {
+            return null;
+        }
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            if (result.catArray[slot] == null) {
+                result.catArray[slot] = "Favorites " + slot;
+            }
+        }
+        for (Element option : doc.select(".searchnav select option[value]")) {
+            String value = option.attr("value");
+            if (EhConfig.ORDER_BY_FAV_TIME.equals(value) || EhConfig.ORDER_BY_PUB_TIME.equals(value)) {
+                if (option.hasAttr("selected")) {
+                    result.favOrder = value;
+                    break;
+                }
+                if (result.favOrder == null) {
+                    result.favOrder = value;
+                }
+            }
+        }
+        return result;
+    }
+
+    static String categoryId(Element row) {
+        for (Element element : row.select("[data-favcat], [href], [onclick]")) {
+            if (element.hasAttr("data-favcat")) {
+                return element.attr("data-favcat").trim();
+            }
+            Matcher matcher = CATEGORY.matcher(element.attr("href") + " " + element.attr("onclick"));
+            if (matcher.find()) {
+                return matcher.group(1);
+            }
+        }
+        return "";
+    }
+
+    private static void parseCategory(Element row, int slot, Result result) {
+        Element label = row.clone();
+        Element count = label.selectFirst(".count");
+        if (count == null) {
+            for (Element part : label.getAllElements()) {
+                if (part != label && part.childrenSize() == 0 && COUNT.matcher(part.text()).matches()) {
+                    count = part;
+                    break;
+                }
+            }
+        }
+        if (count != null) {
+            result.countArray[slot] = Math.max(0, ParserUtils.parseInt(count.text(), 0));
+            count.remove();
+        }
+        Element name = label.selectFirst(".name");
+        String text = (name == null ? label : name).text().trim();
+        if (!text.isEmpty()) {
+            result.catArray[slot] = text;
+        }
     }
 }

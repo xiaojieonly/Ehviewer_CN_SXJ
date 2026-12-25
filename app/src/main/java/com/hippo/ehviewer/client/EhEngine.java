@@ -671,6 +671,19 @@ public class EhEngine {
         return result;
     }
 
+    public static final int MAX_FAV_NOTE_LENGTH = 250;
+
+    public static String normalizeFavoriteNote(@Nullable String note) {
+        if (note == null) {
+            return "";
+        }
+        String normalized = note.trim();
+        if (normalized.length() <= MAX_FAV_NOTE_LENGTH) {
+            return normalized;
+        }
+        return normalized.substring(0, MAX_FAV_NOTE_LENGTH);
+    }
+
     /**
      * @param dstCat -1 for delete, 0 - 9 for cloud favorite, others throw Exception
      * @param note   max 250 characters
@@ -687,7 +700,7 @@ public class EhEngine {
         }
         FormBody.Builder builder = new FormBody.Builder();
         builder.add("favcat", catStr);
-        builder.add("favnote", note != null ? note : "");
+        builder.add("favnote", normalizeFavoriteNote(note));
         // submit=Add+to+Favorites is not necessary, just use submit=Apply+Changes all the time
         builder.add("submit", "Apply Changes");
         builder.add("update", "1");
@@ -714,6 +727,19 @@ public class EhEngine {
             assert response.body() != null;
             body = response.body().string();
             throwException(call, code, headers, body, null);
+            if (body.contains("This page requires you to log on.</p>")) {
+                throw new EhException(GetText.getString(R.string.need_sign_in));
+            }
+            if (code < 200 || code >= 400) {
+                throw new StatusCodeException(code);
+            }
+            // Successful popup POST returns a minimal script calling window.close() or redirects cleanly.
+            // Reject known form-error pages that still return HTTP 200.
+            if (body.contains("Please select a favorite category")
+                    || body.contains("An error occurred")
+                    || body.contains("Key missing, or incorrect key provided.")) {
+                throw new EhException(GetText.getString(R.string.error_parse_error));
+            }
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
             throwException(call, code, headers, body, e);
@@ -723,13 +749,33 @@ public class EhEngine {
         return null;
     }
 
-    public static Void addFavoritesRange(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
-                                         long[] gidArray, String[] tokenArray, int dstCat) throws Throwable {
+    public static long[] addFavoritesRange(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
+                                           long[] gidArray, String[] tokenArray, int dstCat) throws Throwable {
         AssertUtils.assertEquals(gidArray.length, tokenArray.length);
-        for (int i = 0, n = gidArray.length; i < n; i++) {
-            addFavorites(task, okHttpClient, gidArray[i], tokenArray[i], dstCat, null);
+        if (gidArray.length == 0) {
+            return new long[0];
         }
-        return null;
+        long[] succeeded = new long[gidArray.length];
+        int successCount = 0;
+        Throwable firstError = null;
+        for (int i = 0, n = gidArray.length; i < n; i++) {
+            if (task != null && task.isCancelled()) {
+                break;
+            }
+            try {
+                addFavorites(task, okHttpClient, gidArray[i], tokenArray[i], dstCat, null);
+                succeeded[successCount++] = gidArray[i];
+            } catch (Throwable e) {
+                ExceptionUtils.throwIfFatal(e);
+                if (firstError == null) {
+                    firstError = e;
+                }
+            }
+        }
+        if (successCount == 0 && firstError != null) {
+            throw firstError;
+        }
+        return java.util.Arrays.copyOf(succeeded, successCount);
     }
 
     public static FavoritesParser.Result modifyFavorites(@Nullable EhClient.Task task, OkHttpClient okHttpClient,
@@ -742,6 +788,7 @@ public class EhEngine {
         } else {
             throw new EhException("Invalid dstCat: " + dstCat);
         }
+        String postUrl = com.hippo.ehviewer.client.data.FavListUrlBuilder.resolvePostUrl(url, EhUrl.getFavoritesUrl());
         FormBody.Builder builder = new FormBody.Builder();
         builder.add("ddact", catStr);
         for (long gid : gidArray) {
@@ -749,8 +796,8 @@ public class EhEngine {
         }
         builder.add("apply", "Apply");
         String origin = EhUrl.getOrigin();
-        Log.d(TAG, url);
-        Request request = new EhRequestBuilder(url, url, origin)
+        Log.d(TAG, postUrl);
+        Request request = new EhRequestBuilder(postUrl, postUrl, origin)
                 .post(builder.build())
                 .build();
         Call call = okHttpClient.newCall(request);

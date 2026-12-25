@@ -36,6 +36,7 @@ import com.hippo.ehviewer.client.EhUtils;
 import com.hippo.ehviewer.client.data.FavListUrlBuilder;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.ui.CommonOperations;
+import com.hippo.ehviewer.ui.dialog.FavoriteSlotDialog;
 import com.hippo.ehviewer.ui.scene.gallery.list.GalleryListScene;
 import com.hippo.lib.glgallery.GalleryView;
 import com.hippo.ehviewer.util.ReadingRefreshRate;
@@ -541,6 +542,60 @@ public class Settings {
 
     public static final String KEY_SHOW_TAG_TRANSLATIONS = "show_tag_translations";
     private static final boolean DEFAULT_SHOW_TAG_TRANSLATIONS = true;
+
+    public static int sanitizeDefaultFavSlot(int value) {
+        if (value >= FavoriteSlotDialog.LOCAL && value <= 9) {
+            return value;
+        }
+        return INVALID_DEFAULT_FAV_SLOT;
+    }
+
+    public static java.util.Map<String, String> exportFavoriteCustomPrefs() {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        map.put(KEY_FAV_SLOT_ORDER, serializeFavSlotOrder(getFavSlotOrder()));
+        String[] aliases = getFavCatAliases();
+        for (int i = 0; i < 10; i++) {
+            String alias = aliases[i] == null ? "" : aliases[i].trim();
+            if (!alias.isEmpty()) {
+                map.put(KEY_FAV_CAT_ALIAS_PREFIX + i, alias);
+            }
+        }
+        map.put(KEY_DEFAULT_FAV_SLOT, String.valueOf(sanitizeDefaultFavSlot(getDefaultFavSlot())));
+        return map;
+    }
+
+    public static void importFavoriteCustomPrefs(@Nullable java.util.Map<String, String> map) {
+        if (map == null || map.isEmpty()) {
+            return;
+        }
+        if (map.containsKey(KEY_FAV_SLOT_ORDER)) {
+            putFavSlotOrder(sanitizeFavSlotOrder(map.get(KEY_FAV_SLOT_ORDER)));
+        }
+        boolean hasAnyAlias = false;
+        String[] aliases = new String[10];
+        for (int i = 0; i < 10; i++) {
+            String key = KEY_FAV_CAT_ALIAS_PREFIX + i;
+            if (map.containsKey(key)) {
+                hasAnyAlias = true;
+                String raw = map.get(key);
+                aliases[i] = raw == null ? "" : raw.trim();
+            } else {
+                aliases[i] = "";
+            }
+        }
+        if (hasAnyAlias || map.containsKey(KEY_FAV_SLOT_ORDER)) {
+            putFavCatAliases(aliases);
+        }
+        if (map.containsKey(KEY_DEFAULT_FAV_SLOT)) {
+            String rawDefault = map.get(KEY_DEFAULT_FAV_SLOT);
+            try {
+                int parsed = rawDefault == null ? INVALID_DEFAULT_FAV_SLOT : Integer.parseInt(rawDefault.trim());
+                putDefaultFavSlot(sanitizeDefaultFavSlot(parsed));
+            } catch (NumberFormatException ignored) {
+                putDefaultFavSlot(INVALID_DEFAULT_FAV_SLOT);
+            }
+        }
+    }
 
     /**
      * 是否展示翻译的标签
@@ -1075,10 +1130,142 @@ public class Settings {
     private static final String KEY_FAV_COUNT_8 = "fav_count_8";
     private static final String KEY_FAV_COUNT_9 = "fav_count_9";
 
+    private static final String KEY_FAV_CAT_ALIAS_PREFIX = "fav_cat_alias_";
+    private static final String KEY_FAV_SLOT_ORDER = "fav_slot_order";
+    public static final int MAX_FAV_ALIAS_LENGTH = 40;
+
     private static final String KEY_FAV_LOCAL = "fav_local";
     private static final String KEY_FAV_CLOUD = "fav_cloud";
 
     private static final int DEFAULT_FAV_COUNT = 0;
+
+    public static int[] sanitizeFavSlotOrder(@Nullable String raw) {
+        int[] result = new int[10];
+        boolean[] seen = new boolean[10];
+        int idx = 0;
+        if (raw != null && !raw.trim().isEmpty()) {
+            String[] parts = raw.split(",");
+            for (String part : parts) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                try {
+                    int slot = Integer.parseInt(trimmed);
+                    if (slot >= 0 && slot < 10 && !seen[slot]) {
+                        seen[slot] = true;
+                        result[idx++] = slot;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Ignore invalid tokens
+                }
+            }
+        }
+        for (int slot = 0; slot < 10 && idx < 10; slot++) {
+            if (!seen[slot]) {
+                result[idx++] = slot;
+            }
+        }
+        return result;
+    }
+
+    public static String serializeFavSlotOrder(@Nullable int[] order) {
+        int[] sanitized = new int[10];
+        boolean[] seen = new boolean[10];
+        int idx = 0;
+        if (order != null) {
+            for (int slot : order) {
+                if (slot >= 0 && slot < 10 && !seen[slot]) {
+                    seen[slot] = true;
+                    sanitized[idx++] = slot;
+                }
+            }
+        }
+        for (int slot = 0; slot < 10 && idx < 10; slot++) {
+            if (!seen[slot]) {
+                sanitized[idx++] = slot;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(sanitized[i]);
+        }
+        return sb.toString();
+    }
+
+    public static String[] resolveFavDisplayNames(@Nullable String[] cloudNames, @Nullable String[] aliases) {
+        String[] result = new String[10];
+        for (int i = 0; i < 10; i++) {
+            String alias = (aliases != null && i < aliases.length) ? aliases[i] : null;
+            if (alias != null) {
+                alias = alias.trim();
+            }
+            if (alias != null && !alias.isEmpty()) {
+                result[i] = alias;
+            } else {
+                String cloud = (cloudNames != null && i < cloudNames.length) ? cloudNames[i] : null;
+                result[i] = (cloud != null && !cloud.trim().isEmpty()) ? cloud : ("Favorites " + i);
+            }
+        }
+        return result;
+    }
+
+    public static int[] getFavSlotOrder() {
+        return sanitizeFavSlotOrder(sSettingsPre.getString(KEY_FAV_SLOT_ORDER, null));
+    }
+
+    public static void putFavSlotOrder(@Nullable int[] order) {
+        sSettingsPre.edit().putString(KEY_FAV_SLOT_ORDER, serializeFavSlotOrder(order)).apply();
+    }
+
+    public static String[] getFavCatAliases() {
+        String[] aliases = new String[10];
+        for (int i = 0; i < 10; i++) {
+            aliases[i] = sSettingsPre.getString(KEY_FAV_CAT_ALIAS_PREFIX + i, "");
+        }
+        return aliases;
+    }
+
+    public static void putFavCatAliases(@Nullable String[] aliases) {
+        if (aliases == null || aliases.length != 10) {
+            return;
+        }
+        SharedPreferences.Editor editor = sSettingsPre.edit();
+        for (int i = 0; i < 10; i++) {
+            String value = aliases[i] == null ? "" : aliases[i].trim();
+            if (value.length() > MAX_FAV_ALIAS_LENGTH) {
+                value = value.substring(0, MAX_FAV_ALIAS_LENGTH);
+            }
+            if (value.isEmpty()) {
+                editor.remove(KEY_FAV_CAT_ALIAS_PREFIX + i);
+            } else {
+                editor.putString(KEY_FAV_CAT_ALIAS_PREFIX + i, value);
+            }
+        }
+        editor.apply();
+    }
+
+    public static String[] getFavCatDisplay() {
+        return resolveFavDisplayNames(getFavCat(), getFavCatAliases());
+    }
+
+    public static String getFavCatDisplayName(int slot) {
+        if (slot < 0 || slot >= 10) {
+            return "";
+        }
+        return getFavCatDisplay()[slot];
+    }
+
+    public static void resetFavDisplayCustomization() {
+        SharedPreferences.Editor editor = sSettingsPre.edit().remove(KEY_FAV_SLOT_ORDER);
+        for (int i = 0; i < 10; i++) {
+            editor.remove(KEY_FAV_CAT_ALIAS_PREFIX + i);
+        }
+        editor.apply();
+    }
 
     public static String[] getFavCat() {
         String[] favCat = new String[10];
@@ -1095,19 +1282,21 @@ public class Settings {
         return favCat;
     }
 
-    public static void putFavCat(String[] value) {
-        AssertUtils.assertEquals(10, value.length);
+    public static void putFavCat(@Nullable String[] value) {
+        if (value == null || value.length != 10) {
+            return;
+        }
         sSettingsPre.edit()
-                .putString(KEY_FAV_CAT_0, value[0])
-                .putString(KEY_FAV_CAT_1, value[1])
-                .putString(KEY_FAV_CAT_2, value[2])
-                .putString(KEY_FAV_CAT_3, value[3])
-                .putString(KEY_FAV_CAT_4, value[4])
-                .putString(KEY_FAV_CAT_5, value[5])
-                .putString(KEY_FAV_CAT_6, value[6])
-                .putString(KEY_FAV_CAT_7, value[7])
-                .putString(KEY_FAV_CAT_8, value[8])
-                .putString(KEY_FAV_CAT_9, value[9])
+                .putString(KEY_FAV_CAT_0, value[0] != null ? value[0] : DEFAULT_FAV_CAT_0)
+                .putString(KEY_FAV_CAT_1, value[1] != null ? value[1] : DEFAULT_FAV_CAT_1)
+                .putString(KEY_FAV_CAT_2, value[2] != null ? value[2] : DEFAULT_FAV_CAT_2)
+                .putString(KEY_FAV_CAT_3, value[3] != null ? value[3] : DEFAULT_FAV_CAT_3)
+                .putString(KEY_FAV_CAT_4, value[4] != null ? value[4] : DEFAULT_FAV_CAT_4)
+                .putString(KEY_FAV_CAT_5, value[5] != null ? value[5] : DEFAULT_FAV_CAT_5)
+                .putString(KEY_FAV_CAT_6, value[6] != null ? value[6] : DEFAULT_FAV_CAT_6)
+                .putString(KEY_FAV_CAT_7, value[7] != null ? value[7] : DEFAULT_FAV_CAT_7)
+                .putString(KEY_FAV_CAT_8, value[8] != null ? value[8] : DEFAULT_FAV_CAT_8)
+                .putString(KEY_FAV_CAT_9, value[9] != null ? value[9] : DEFAULT_FAV_CAT_9)
                 .apply();
     }
 
@@ -1126,20 +1315,49 @@ public class Settings {
         return favCount;
     }
 
-    public static void putFavCount(int[] count) {
-        AssertUtils.assertEquals(10, count.length);
+    public static void putFavCount(@Nullable int[] count) {
+        if (count == null || count.length != 10) {
+            return;
+        }
+        int sum = 0;
+        for (int c : count) {
+            sum += Math.max(0, c);
+        }
         sSettingsPre.edit()
-                .putInt(KEY_FAV_COUNT_0, count[0])
-                .putInt(KEY_FAV_COUNT_1, count[1])
-                .putInt(KEY_FAV_COUNT_2, count[2])
-                .putInt(KEY_FAV_COUNT_3, count[3])
-                .putInt(KEY_FAV_COUNT_4, count[4])
-                .putInt(KEY_FAV_COUNT_5, count[5])
-                .putInt(KEY_FAV_COUNT_6, count[6])
-                .putInt(KEY_FAV_COUNT_7, count[7])
-                .putInt(KEY_FAV_COUNT_8, count[8])
-                .putInt(KEY_FAV_COUNT_9, count[9])
+                .putInt(KEY_FAV_COUNT_0, Math.max(0, count[0]))
+                .putInt(KEY_FAV_COUNT_1, Math.max(0, count[1]))
+                .putInt(KEY_FAV_COUNT_2, Math.max(0, count[2]))
+                .putInt(KEY_FAV_COUNT_3, Math.max(0, count[3]))
+                .putInt(KEY_FAV_COUNT_4, Math.max(0, count[4]))
+                .putInt(KEY_FAV_COUNT_5, Math.max(0, count[5]))
+                .putInt(KEY_FAV_COUNT_6, Math.max(0, count[6]))
+                .putInt(KEY_FAV_COUNT_7, Math.max(0, count[7]))
+                .putInt(KEY_FAV_COUNT_8, Math.max(0, count[8]))
+                .putInt(KEY_FAV_COUNT_9, Math.max(0, count[9]))
+                .putInt(KEY_FAV_CLOUD, sum)
                 .apply();
+    }
+
+    public static void clearFavCloudState() {
+        SharedPreferences.Editor editor = sSettingsPre.edit()
+                .remove(KEY_FAV_CAT_0).remove(KEY_FAV_CAT_1)
+                .remove(KEY_FAV_CAT_2).remove(KEY_FAV_CAT_3)
+                .remove(KEY_FAV_CAT_4).remove(KEY_FAV_CAT_5)
+                .remove(KEY_FAV_CAT_6).remove(KEY_FAV_CAT_7)
+                .remove(KEY_FAV_CAT_8).remove(KEY_FAV_CAT_9)
+                .remove(KEY_FAV_COUNT_0).remove(KEY_FAV_COUNT_1)
+                .remove(KEY_FAV_COUNT_2).remove(KEY_FAV_COUNT_3)
+                .remove(KEY_FAV_COUNT_4).remove(KEY_FAV_COUNT_5)
+                .remove(KEY_FAV_COUNT_6).remove(KEY_FAV_COUNT_7)
+                .remove(KEY_FAV_COUNT_8).remove(KEY_FAV_COUNT_9)
+                .remove(KEY_FAV_CLOUD)
+                .remove(KEY_FAV_SLOT_ORDER)
+                .remove(KEY_RECENT_FAV_CAT)
+                .remove(KEY_DEFAULT_FAV_SLOT);
+        for (int i = 0; i < 10; i++) {
+            editor.remove(KEY_FAV_CAT_ALIAS_PREFIX + i);
+        }
+        editor.apply();
     }
 
     public static int getFavLocalCount() {

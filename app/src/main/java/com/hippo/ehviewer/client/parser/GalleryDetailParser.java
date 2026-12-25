@@ -268,17 +268,7 @@ public class GalleryDetailParser {
                 gd.rating = -1.0f;
             }
 
-            // isFavorited
-            Element gdf = gm.getElementById("gdf");
-            gd.isFavorited = null != gdf && !StringUtils.trim(gdf.text()).equals("Add to Favorites");
-            if (gdf != null) {
-                final String favoriteName = StringUtils.trim(gdf.text());
-                if (favoriteName.equals("Add to Favorites")) {
-                    gd.favoriteName = null;
-                } else {
-                    gd.favoriteName = StringUtils.trim(gdf.text());
-                }
-            }
+            parseFavorite(gd, gm.getElementById("gdf"));
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
             throw new ParseException("Can't parse gallery detail", body);
@@ -311,6 +301,58 @@ public class GalleryDetailParser {
             gd.newVersions = versionList.toArray(new NewVersion[0]);
         } catch (Throwable ignore) {
             gd.newVersions = null;
+        }
+    }
+
+    // Same slot order as GalleryListParser.parseFavoriteSlot (private).
+    private static final String[] FAVORITE_COLORS = {
+            "0,0,0", "240,0,0", "240,160,0", "208,208,0", "0,128,0",
+            "144,240,64", "64,176,240", "0,0,240", "80,0,128", "224,128,224"
+    };
+    private static final Pattern FAVORITE_COLOR = Pattern.compile(
+            "(?:^|;)\\s*background-color\\s*:\\s*rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*[,)]",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern FAVORITE_POSITION = Pattern.compile(
+            "(?:^|;)\\s*background-position\\s*:\\s*(?:0|-?\\d+(?:px|%)|left|center|right)\\s+"
+                    + "-([0-9]{1,3})px\\s*(?:!important\\s*)?(?:;|$)",
+            Pattern.CASE_INSENSITIVE);
+
+    static void parseFavorite(GalleryDetail detail, @Nullable Element gdf) {
+        String name = gdf == null ? "" : gdf.text().trim();
+        detail.isFavorited = !name.isEmpty() && !"Add to Favorites".equals(name);
+        detail.favoriteName = detail.isFavorited ? name : null;
+        detail.favoriteSlot = -2;
+        if (!detail.isFavorited) {
+            return;
+        }
+        int category = ParserUtils.parseInt(FavoritesParser.categoryId(gdf), -1);
+        if (category >= 0 && category < FAVORITE_COLORS.length) {
+            detail.favoriteSlot = category;
+            return;
+        }
+        Elements styled = gdf.select("[style]");
+        for (Element element : styled) {
+            Matcher color = FAVORITE_COLOR.matcher(element.attr("style"));
+            if (color.find()) {
+                String rgb = color.group(1) + "," + color.group(2) + "," + color.group(3);
+                for (int slot = 0; slot < FAVORITE_COLORS.length; slot++) {
+                    if (FAVORITE_COLORS[slot].equals(rgb)) {
+                        detail.favoriteSlot = slot;
+                        return;
+                    }
+                }
+            }
+        }
+        // The first favorite icon is at -2px, with subsequent rows exactly 19px apart.
+        for (Element element : styled) {
+            Matcher position = FAVORITE_POSITION.matcher(element.attr("style"));
+            if (position.find()) {
+                int offset = Integer.parseInt(position.group(1)) - 2;
+                if (offset >= 0 && offset % 19 == 0 && offset / 19 < FAVORITE_COLORS.length) {
+                    detail.favoriteSlot = offset / 19;
+                    return;
+                }
+            }
         }
     }
 

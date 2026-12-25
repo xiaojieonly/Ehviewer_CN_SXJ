@@ -619,11 +619,10 @@ public class EhDB {
     }
 
     public static synchronized GalleryInfo searchLocalFavorites(long query) {
-        //        query = SqlUtils.sqlEscapeString("%" + query+ "%");
         LocalFavoritesDao dao = sDaoSession.getLocalFavoritesDao();
         List<LocalFavoriteInfo> list = dao.queryBuilder().orderDesc(LocalFavoritesDao.Properties.Time)
                 .where(LocalFavoritesDao.Properties.Gid.eq(query)).list();
-        return list.get(0);
+        return list.isEmpty() ? null : list.get(0);
     }
 
     public static synchronized void removeLocalFavorites(long gid) {
@@ -631,10 +630,15 @@ public class EhDB {
     }
 
     public static synchronized void removeLocalFavorites(long[] gidArray) {
-        LocalFavoritesDao dao = sDaoSession.getLocalFavoritesDao();
-        for (long gid : gidArray) {
-            dao.deleteByKey(gid);
+        if (gidArray == null || gidArray.length == 0) {
+            return;
         }
+        LocalFavoritesDao dao = sDaoSession.getLocalFavoritesDao();
+        sDaoSession.runInTx(() -> {
+            for (long gid : gidArray) {
+                dao.deleteByKey(gid);
+            }
+        });
     }
 
     public static synchronized boolean containLocalFavorites(long gid) {
@@ -657,9 +661,14 @@ public class EhDB {
     }
 
     public static synchronized void putLocalFavorites(List<GalleryInfo> galleryInfoList) {
-        for (GalleryInfo gi : galleryInfoList) {
-            putLocalFavorite(gi);
+        if (galleryInfoList == null || galleryInfoList.isEmpty()) {
+            return;
         }
+        sDaoSession.runInTx(() -> {
+            for (GalleryInfo gi : galleryInfoList) {
+                putLocalFavorite(gi);
+            }
+        });
     }
 
 
@@ -947,6 +956,7 @@ public class EhDB {
                     return false;
                 if (!copyDao(sDaoSession.getFilterDao(), exportSession.getFilterDao()))
                     return false;
+                writeExtraPrefsTable(db);
             }
 
             // Copy export db to data dir
@@ -1067,11 +1077,73 @@ public class EhDB {
                 }
             }
 
+            readExtraPrefsTable(db);
+
             return null;
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);
             // Ignore
             return context.getString(R.string.cant_read_the_file);
+        }
+    }
+
+    private static final String TABLE_EXTRA_PREFS = "EXTRA_PREFS";
+
+    /**
+     * Stores optional local customization prefs (no credentials/cookies) in an extra table
+     * so upstream EhViewer can still import this DB cleanly.
+     */
+    private static void writeExtraPrefsTable(SQLiteDatabase db) {
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS \"" + TABLE_EXTRA_PREFS + "\" ("
+                    + "\"KEY\" TEXT PRIMARY KEY NOT NULL, "
+                    + "\"VALUE\" TEXT)");
+            db.delete(TABLE_EXTRA_PREFS, null, null);
+            java.util.Map<String, String> prefs = Settings.exportFavoriteCustomPrefs();
+            android.content.ContentValues cv = new android.content.ContentValues();
+            for (java.util.Map.Entry<String, String> entry : prefs.entrySet()) {
+                cv.clear();
+                cv.put("KEY", entry.getKey());
+                cv.put("VALUE", entry.getValue());
+                db.insertWithOnConflict(TABLE_EXTRA_PREFS, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to write " + TABLE_EXTRA_PREFS, e);
+        }
+    }
+
+    private static void readExtraPrefsTable(SQLiteDatabase db) {
+        Cursor tableCheck = null;
+        Cursor cursor = null;
+        try {
+            tableCheck = db.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    new String[]{TABLE_EXTRA_PREFS}
+            );
+            if (tableCheck == null || !tableCheck.moveToFirst()) {
+                return;
+            }
+            java.util.LinkedHashMap<String, String> prefs = new java.util.LinkedHashMap<>();
+            cursor = db.rawQuery("SELECT \"KEY\", \"VALUE\" FROM \"" + TABLE_EXTRA_PREFS + "\"", null);
+            if (cursor != null) {
+                while (cursor.moveToNext()) {
+                    String key = cursor.getString(0);
+                    String value = cursor.getString(1);
+                    if (key != null) {
+                        prefs.put(key, value);
+                    }
+                }
+            }
+            Settings.importFavoriteCustomPrefs(prefs);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to read " + TABLE_EXTRA_PREFS, e);
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+            if (tableCheck != null) {
+                tableCheck.close();
+            }
         }
     }
 

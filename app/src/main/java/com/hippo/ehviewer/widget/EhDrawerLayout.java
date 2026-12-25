@@ -18,8 +18,11 @@ package com.hippo.ehviewer.widget;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.graphics.Rect;
 import android.os.Build;
 import android.util.AttributeSet;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import androidx.annotation.Nullable;
 import androidx.coordinatorlayout.widget.CoordinatorLayout;
@@ -35,13 +38,93 @@ import java.util.List;
 public class EhDrawerLayout extends DrawerLayout {
 
     private List<View> mAboveSnackViewList;
+    private List<View> mSwipeExclusionViews;
+    private boolean mBlockDrawerDragForGesture;
+    private final int[] mTempLocation = new int[2];
+    private final Rect mTempRect = new Rect();
+    private final int mSwipeExclusionPadY;
 
     public EhDrawerLayout(Context context, AttributeSet attrs) {
-        super(context, attrs);
+        this(context, attrs, 0);
     }
 
     public EhDrawerLayout(Context context, AttributeSet attrs, int defStyle) {
         super(context, attrs, defStyle);
+        mSwipeExclusionPadY = Math.round(6f * context.getResources().getDisplayMetrics().density);
+    }
+
+    public void addDrawerSwipeExclusionView(@Nullable View view) {
+        if (view == null) {
+            return;
+        }
+        if (mSwipeExclusionViews == null) {
+            mSwipeExclusionViews = new ArrayList<>();
+        }
+        if (!mSwipeExclusionViews.contains(view)) {
+            mSwipeExclusionViews.add(view);
+        }
+    }
+
+    public void removeDrawerSwipeExclusionView(@Nullable View view) {
+        if (mSwipeExclusionViews == null || view == null) {
+            return;
+        }
+        mSwipeExclusionViews.remove(view);
+    }
+
+    private boolean isTouchInSwipeExclusionView(MotionEvent ev) {
+        if (mSwipeExclusionViews == null || mSwipeExclusionViews.isEmpty()) {
+            return false;
+        }
+        if (isDrawerOpen(Gravity.LEFT) || isDrawerOpen(Gravity.RIGHT)) {
+            return false;
+        }
+        final float rawX = ev.getRawX();
+        final float rawY = ev.getRawY();
+        for (int i = 0, n = mSwipeExclusionViews.size(); i < n; i++) {
+            View v = mSwipeExclusionViews.get(i);
+            if (v == null || !v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) {
+                continue;
+            }
+            v.getLocationOnScreen(mTempLocation);
+            mTempRect.set(
+                    mTempLocation[0],
+                    mTempLocation[1] - mSwipeExclusionPadY,
+                    mTempLocation[0] + v.getWidth(),
+                    mTempLocation[1] + v.getHeight() + mSwipeExclusionPadY
+            );
+            if (mTempRect.contains(Math.round(rawX), Math.round(rawY))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        final int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            mBlockDrawerDragForGesture = isTouchInSwipeExclusionView(ev);
+        }
+        if (mBlockDrawerDragForGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mBlockDrawerDragForGesture = false;
+            }
+            return false;
+        }
+        return super.onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent ev) {
+        if (mBlockDrawerDragForGesture) {
+            final int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mBlockDrawerDragForGesture = false;
+            }
+            return false;
+        }
+        return super.onTouchEvent(ev);
     }
 
     public void addAboveSnackView(View view) {

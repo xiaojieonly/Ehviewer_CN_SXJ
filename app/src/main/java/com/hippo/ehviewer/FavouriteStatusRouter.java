@@ -46,14 +46,25 @@ public class FavouriteStatusRouter {
   }
 
   public void modifyFavourites(long gid, int slot) {
+    modifyFavourites(gid, slot, null, false);
+  }
+
+  public void modifyFavourites(long gid, int slot, String favoriteName) {
+    modifyFavourites(gid, slot, favoriteName, true);
+  }
+
+  private void modifyFavourites(long gid, int slot, String favoriteName, boolean updateName) {
     for (Map<Long, GalleryInfo> map : maps.values()) {
       GalleryInfo info = map.get(gid);
       if (info != null) {
         info.favoriteSlot = slot;
+        if (updateName) {
+          info.favoriteName = favoriteName;
+        }
       }
     }
 
-    for (Listener listener : listeners) {
+    for (Listener listener : new ArrayList<>(listeners)) {
       listener.onModifyFavourites(gid, slot);
     }
   }
