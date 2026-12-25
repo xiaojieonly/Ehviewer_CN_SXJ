@@ -24,6 +24,7 @@ import java.net.Proxy
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -44,14 +45,15 @@ import java.util.concurrent.locks.ReentrantLock
  * 整个 JSON 只取 `data[].namespace` + `data[].data{tag: {name}}` 两层，`name`
  * 就是译名；缺 `name` 的条目跳过（有些条目只有 intro）。
  *
- * 刷新：启动 30 秒后拉一次，之后每 24 小时一次。拉失败一律保留旧库 —— 词库
- * 过期一周不会有人察觉，清空则补全立刻瘫痪。上游是**单文件覆盖**而非按版本
- * 分文件，无变化的判断靠源 head.sha 比对。
+ * 刷新：启动 30 秒后拉一次，之后正常每 24 小时一次；全部源失败后 1 小时独立
+ * 重试（见 [shouldRefreshNow]）。拉失败一律保留旧库 —— 词库过期一周不会有人
+ * 察觉，清空则补全立刻瘫痪。上游是**单文件覆盖**而非按版本分文件，无变化的
+ * 判断靠源 head.sha 比对。
  *
  * 取源要过两关：`raw.githubusercontent.com` 在部分网络（含国内直连）不通，
  * 而且哪怕通也只给几 KB/s，所以 [MIRRORS] 与主源**并行**发、谁先下完好算谁的。
- * 代理只用应用里配的那个（[WebProxyManager]）；没配就走 JDK 默认（系统属性 /
- * 直连），见 [proxyFor]。
+ * 代理只用应用里配的那个（[WebProxyManager]）；配了代理时每个源把「代理」与
+ * 「直连」两条线路并行竞速，没配则只走直连，见 [routesFor]。
  */
 @Service
 class TagDictionaryService(
@@ -71,6 +73,12 @@ class TagDictionaryService(
 
     /** 上次成功导入的源 head.sha，用来跳过无变化的重复导入。 */
     private val lastSourceSha = AtomicLong(0)
+
+    /** 上次「源是活的」（导入成功或 sha 无变化）的 epoch 毫秒；0 = 从未成功。 */
+    internal val lastSuccessAt = AtomicLong(0)
+
+    /** 上次下载/解析失败的 epoch 毫秒；与 [lastSuccessAt] 配合判断 1 小时失败重试。 */
+    internal val lastFailureAt = AtomicLong(0)
 
     /** 同一时刻只允许一次刷新（定时与手动按钮会撞车）。 */
     private val refreshLock = ReentrantLock()
@@ -139,27 +147,34 @@ class TagDictionaryService(
     }
 
     private fun refreshLocked(): Int {
+        val now = System.currentTimeMillis()
         val body = runCatching { downloadFromAny() }.getOrElse { t ->
             logger.warn("tag dictionary download failed: {}", t.message)
+            lastFailureAt.set(now)
             return 0
         }
         val root = runCatching { json.readTree(body) }.getOrElse { t ->
             logger.warn("tag dictionary parse failed: {}", t.message)
+            lastFailureAt.set(now)
             return 0
         }
         val sha = root.path("head").path("sha").asText("")
         if (sha.isNotEmpty() && sha.hashCode().toLong() == lastSourceSha.get()) {
             logger.debug("tag dictionary unchanged (sha {})", sha)
+            // 源是活的（只是没变化）：算成功，24h 大周期从此刻重计。
+            lastSuccessAt.set(now)
             return 0
         }
 
         val rows = buildRows(root)
         if (rows.isEmpty()) {
             logger.warn("tag dictionary parsed to 0 entries, keeping previous")
+            lastFailureAt.set(now)
             return 0
         }
         self.replaceAll(rows)
         lastSourceSha.set(sha.hashCode().toLong())
+        lastSuccessAt.set(now)
         logger.info("tag dictionary refreshed: {} entries", rows.size)
         return rows.size
     }
@@ -191,7 +206,12 @@ class TagDictionaryService(
     }
 
     /**
-     * 并行把所有源都拉一遍（[MIRRORS] + [sourceUrl]），第一条完整下完的胜出。
+     * 并行把所有源按所有可用线路都拉一遍（[MIRRORS] + [sourceUrl] × [routesFor]），第一条完整下完的胜出。
+     *
+     * 配了代理时每个源再竞速一条直连线路：nas143 上 v2rayA 代理到 jsdelivr 系实测
+     * 只有 16-19 KB/s（45 秒才拉 0.73-0.86 MB，4.3 MB 词库永远下不完），
+     * 同一时刻直连 cdn.jsdelivr.net 7.5 秒、gcore.jsdelivr.net 4.4 秒下完全量
+     * （2026-12-26 01:10 nas143 实测）。
      *
      * 不能改成串行：这几条线路的速度差着数量级，而且**每次都不一样**——
      * 同一个 jsDelivr 地址，141 上先是 4 秒、后来 9.9 KB/s（90 秒才 1.3 MB），
@@ -202,25 +222,30 @@ class TagDictionaryService(
      * 的 DNS 错）会误判成"源坏了"，而真正的原因可能只是所有线路都慢。
      */
     private fun downloadFromAny(): ByteArray {
-        val urls = (mirrors + sourceUrl).distinct()
-        // key 用整条 url 而不是 host：测试（以及未来的同域多路径）里两条源可以
+        val attempts = (mirrors + sourceUrl).distinct().flatMap { url ->
+            routesFor(url).map { via -> url to via }
+        }
+        // key 用 url+线路而不是 host：测试（以及未来的同域多路径）里两条源可以
         // 同 host，用 host 覆盖会让完成计数永远差一，latch 就此永远不放开。
         val failures = ConcurrentHashMap<String, String>()
+        val failedCount = AtomicInteger(0)
         val latch = CountDownLatch(1)
         val result = AtomicReference<ByteArray>()
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         try {
-            for (url in urls) {
+            for ((url, via) in attempts) {
                 scope.launch {
                     if (result.get() != null) return@launch
-                    runCatching { download(url) }
+                    runCatching { download(url, via) }
                         .onSuccess {
                             // 只认第一条：后来的即使也下完了也不需要。
                             if (result.compareAndSet(null, it)) latch.countDown()
                         }
                         .onFailure {
-                            failures[url] = it.message ?: it.javaClass.simpleName
-                            if (failures.size == urls.size) latch.countDown()
+                            failures[attemptKey(url, via)] = it.message ?: it.javaClass.simpleName
+                            // 计数必须用原子量：两条腿同时失败时 failures.size 可能
+                            // 都读到差对方的值，谁都到不了总数，latch 就永远挂住。
+                            if (failedCount.incrementAndGet() == attempts.size) latch.countDown()
                         }
                 }
             }
@@ -229,18 +254,23 @@ class TagDictionaryService(
             scope.cancel()
         }
         return result.get() ?: throw IllegalStateException(
-            "all sources failed (${failures.entries.joinToString("; ") { "${hostOf(it.key)}: ${it.value}" }})"
+            "all sources failed (${failures.entries.joinToString("; ") { "${it.key}: ${it.value}" }})"
         )
     }
 
     private fun hostOf(url: String): String = runCatching { URI(url).host }.getOrNull() ?: url
 
-    private fun download(url: String): ByteArray {
+    /** 失败汇总里的线路标识，让日志一眼看出死的是代理腿还是直连腿。 */
+    private fun attemptKey(url: String, via: Proxy?): String {
+        val route = if (via == null) "direct" else "proxy ${via.address() ?: "?"}"
+        return "${hostOf(url)}($route)"
+    }
+
+    private fun download(url: String, via: Proxy?): ByteArray {
         // HttpURLConnection 的 proxy 只能在开连接时给，事后赋值无效。
         val target = URI(url).toURL()
-        // proxyFor 回 null = 强制 NO_PROXY（绕开 JAVA_TOOL_OPTIONS 塞进来的
-        // 系统属性代理）；非 null = 应用里配的那个。
-        val via = proxyFor(url)
+        // via==null = 直连（NO_PROXY，绕开 JAVA_TOOL_OPTIONS 塞进来的系统属性
+        // 代理）；非 null = 应用里配的那个。两条线路由 [downloadFromAny] 并行竞速。
         val connection = (if (via != null) target.openConnection(via) else target.openConnection(Proxy.NO_PROXY))
             as HttpURLConnection
         return try {
@@ -271,32 +301,75 @@ class TagDictionaryService(
     }
 
     /**
-     * 该走哪个代理：应用里配的 > 强制 NO_PROXY（绕开 JVM 全局属性代理）。
+     * 这条 url 的可用线路。应用配了代理时**代理与直连并行**（[downloadFromAny]
+     * 一起发，先后无所谓）；没配代理、或本机回环（测试用，否则本地 HTTP server
+     * 连不上）时只走直连。
      *
-     * `JAVA_TOOL_OPTIONS` 里的 `-Dhttp(s).proxyHost` 会被 JDK 默认
-     * `ProxySelector.getDefault()` 自动拾取；141 上那条代理实测比直连慢一个
-     * 数量级（走它 60 秒 652 KB，直连 18.8 秒拿完全量），因此无配置时**显式
-     * 传 `Proxy.NO_PROXY`** 强制直连，而不是传 null（null 会走 ProxySelector
-     * 默认 = 读系统属性 = 又绕回去）。
+     * 为什么不是只用配置的代理：nas143 上 v2rayA 到 jsdelivr 系的线路实测只有
+     * 16-19 KB/s，45 秒才拉 0.73-0.86 MB，词库永远下不完；同一时刻直连
+     * cdn.jsdelivr.net 7.5 秒、gcore.jsdelivr.net 4.4 秒下完完全量（2026-12-26
+     * 01:10 实测）。代理节点本身不慢（google generate_204 走它 2.3 秒回 204），
+     * 是这几个 CDN/GitHub 域名在它里面走了差路径 —— 2026-12-26 的生产三连败
+     * （00:36/00:47/00:53）即此因：应用配着 v2rayA 代理，旧 proxyFor() 让所有
+     * 源全走代理，四条腿全部 45 秒超时截断。
      *
-     * 本机回环（测试用）也不走代理，否则 `127.0.0.1` 上的本地 HTTP server 连不上。
+     * 为什么不是只走直连（141 上的老办法）：直连可用性不稳定 ——
+     * raw.githubusercontent.com 直连能连上（200）但只有 ~10 KB/s 涓流
+     * （45 秒 456 KB，2026-12-26 实测），一样下不完；GFW 对 jsdelivr 系域名
+     * 的状态也随时间波动（141 上同一地址先是 4 秒、后来 9.9 KB/s）。两条都
+     * 竞速则谁快用谁；直连被墙时那条腿尽早失败（connect 超时 10 秒封顶），
+     * 不拖垮竞速。
+     *
+     * `JAVA_TOOL_OPTIONS` 里的 `-Dhttp(s).proxyHost` 只被 JDK 默认
+     * `ProxySelector` 拾取；这里显式给 `openConnection` 传线路，不吃那套属性。
      */
-    private fun proxyFor(url: String): Proxy? {
-        val configured = proxyManager.activeProxy() ?: return null
+    internal fun routesFor(url: String): List<Proxy?> {
         val host = hostOf(url)
-        if (host == "127.0.0.1" || host == "localhost") return null
-        return configured
+        if (host == "127.0.0.1" || host == "localhost") return listOf(null)
+        val configured = proxyManager.activeProxy() ?: return listOf(null)
+        return listOf(configured, null)
     }
 
     /**
-     * 每 24 小时刷一次。启动后 30 秒才第一次，是为了不和站点会话、缓存预热
-     * 抢启动期 IO；若词库为空则任其尽早（补全首装即不可用比 30 秒更重要）。
+     * 调度心跳：每 [SCHEDULER_TICK_MS]（30 分钟）醒来看一眼 [shouldRefreshNow]，
+     * 到点才真拉。
+     *
+     * 为什么不再用 `fixedDelay = 24h` 的大周期直挂：那样全部源失败后没有独立
+     * 退避，词库一直 stale 到明天同一时刻（2026-12-26 生产 00:36/00:47/00:53
+     * 三连败即无 sooner 重试）。现在正常仍按 24 小时刷新（以上次成功起算，
+     * 心跳粒度带来至多 30 分钟漂移），失败则 1 小时后独立重试。启动后 30 秒
+     * 才第一次不变：不和站点会话、缓存预热抢启动期 IO；若词库为空则任其尽早
+     * （补全首装即不可用比 30 秒更重要）。
      */
-    @Scheduled(initialDelay = 30_000, fixedDelay = REFRESH_INTERVAL_MS)
+    @Scheduled(initialDelay = 30_000, fixedDelay = SCHEDULER_TICK_MS)
     fun scheduledRefresh() {
+        if (!shouldRefreshNow(System.currentTimeMillis())) return
         if (!isPopulated()) logger.info("tag dictionary empty, initial fetch")
         runCatching { refresh() }
             .onFailure { logger.warn("scheduled tag dictionary refresh failed: {}", it.message) }
+    }
+
+    /**
+     * 现在是否该发起一次刷新：
+     *  1. 首轮（从未成功也没失败过，含重启后第一次心跳）→ 必须拉；
+     *  2. 距上次成功 ≥ [REFRESH_INTERVAL_MS]（24h）→ 正常周期；
+     *  3. 上次成功**之后**出过失败（或从未成功过但已有失败记录），且距该失败
+     *     ≥ [FAILURE_RETRY_MS]（1h）→ 失败后的独立重试：不等 24h 大周期，
+     *     也不每个心跳都重试。
+     *
+     * 失败重试取固定 1 小时而非指数递增：词库是补全主路径，每次失败抓取里
+     * 各并行线路自带超时封顶（每腿 ≤45s 上下），成本可控；换上游故障后尽快
+     * 恢复补全。手动刷新（refresh()）不受此门限制，随时可强制拉。
+     */
+    internal fun shouldRefreshNow(now: Long): Boolean {
+        val lastSuccess = lastSuccessAt.get()
+        val lastFailure = lastFailureAt.get()
+        // 首轮（或重启后第一次心跳）：还没拉过，必须试。
+        if (lastSuccess == 0L && lastFailure == 0L) return true
+        // 正常 24h 大周期（以上次成功起算）。
+        if (lastSuccess > 0L && now - lastSuccess >= REFRESH_INTERVAL_MS) return true
+        // 失败重试：上次成功之后出过失败（或从未成功但失败过），且距失败 ≥1h。
+        return lastFailure > lastSuccess && now - lastFailure >= FAILURE_RETRY_MS
     }
 
     companion object {
@@ -316,6 +389,14 @@ class TagDictionaryService(
          */
         private const val TOTAL_TIMEOUT_MS = 45_000L
         private const val REFRESH_INTERVAL_MS = 24L * 60 * 60 * 1000
+
+        /**
+         * 调度心跳与失败退避。心跳 30 分钟：正常 24h 周期容忍至多 30 分钟漂移；
+         * 失败退避 1 小时：全部源失败后下一轮抓取提前到 1 小时后，而不是等
+         * 明天同一时刻（2026-12-26 三连败的教训）。
+         */
+        private const val SCHEDULER_TICK_MS = 30L * 60 * 1000
+        private const val FAILURE_RETRY_MS = 60L * 60 * 1000
         private const val USER_AGENT = "AnotherViewer/1.2 (+tag-dictionary)"
         private const val SOURCE_URL =
             "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json"
@@ -327,8 +408,10 @@ class TagDictionaryService(
          * 没有意义：同一条 jsDelivr 地址在 141 上先是 4 秒、隔十分钟变成 9.9 KB/s，
          * 官方源则在"能连但只有 6 KB/s"和"连不上"之间横跳。
          *
-         * `raw.githubusercontent.com` 在国内多数线路是"能连上但几 KB/s"，
-         * `raw.gitmirror.com` 干脆握手就断（141 实测）。
+         * `raw.githubusercontent.com` 在国内多数线路是"能连上但几 KB/s"
+         * （2026-12-26 nas143 直连实测 ~10 KB/s）；`raw.gitmirror.com`
+         * 当前两条线路都已死（直连 DNS 解析不了、走代理 TLS 握手被断，
+         * 2026-12-26 实测），留在列表里只是快速失败（1-3 秒），不占竞速时间。
          */
         private val MIRRORS = listOf(
             "https://cdn.jsdelivr.net/gh/EhTagTranslation/DatabaseReleases@master/db.text.json",
