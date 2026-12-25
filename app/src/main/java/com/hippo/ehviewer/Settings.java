@@ -542,12 +542,55 @@ public class Settings {
     public static final String KEY_SHOW_TAG_TRANSLATIONS = "show_tag_translations";
     private static final boolean DEFAULT_SHOW_TAG_TRANSLATIONS = true;
 
+    public static final String KEY_TAG_DISPLAY_MODE = "tag_display_mode";
+    public static final int TAG_DISPLAY_MODE_EN = 0;
+    public static final int TAG_DISPLAY_MODE_ZH = 1;
+    public static final int TAG_DISPLAY_MODE_ZH_EN = 2;
+
+    public static final String KEY_SHOW_LIST_PREVIEW_TAGS = "show_list_preview_tags";
+    private static final boolean DEFAULT_SHOW_LIST_PREVIEW_TAGS = true;
+
+    public static int sanitizeTagDisplayMode(@Nullable String raw, boolean legacyShowTranslations) {
+        if (raw != null) {
+            String trimmed = raw.trim();
+            if ("0".equals(trimmed) || "en".equalsIgnoreCase(trimmed)) {
+                return TAG_DISPLAY_MODE_EN;
+            }
+            if ("1".equals(trimmed) || "zh".equalsIgnoreCase(trimmed)) {
+                return TAG_DISPLAY_MODE_ZH;
+            }
+            if ("2".equals(trimmed) || "zh+en".equalsIgnoreCase(trimmed) || "zh_en".equalsIgnoreCase(trimmed)) {
+                return TAG_DISPLAY_MODE_ZH_EN;
+            }
+        }
+        return legacyShowTranslations ? TAG_DISPLAY_MODE_ZH : TAG_DISPLAY_MODE_EN;
+    }
+
+    public static int getTagDisplayMode() {
+        String raw = sSettingsPre.getString(KEY_TAG_DISPLAY_MODE, null);
+        boolean legacy = getBoolean(KEY_SHOW_TAG_TRANSLATIONS, DEFAULT_SHOW_TAG_TRANSLATIONS);
+        return sanitizeTagDisplayMode(raw, legacy);
+    }
+
+    public static void putTagDisplayMode(int mode) {
+        int safe = (mode == TAG_DISPLAY_MODE_EN || mode == TAG_DISPLAY_MODE_ZH_EN)
+                ? mode : TAG_DISPLAY_MODE_ZH;
+        sSettingsPre.edit()
+                .putString(KEY_TAG_DISPLAY_MODE, String.valueOf(safe))
+                .putBoolean(KEY_SHOW_TAG_TRANSLATIONS, safe != TAG_DISPLAY_MODE_EN)
+                .apply();
+    }
+
+    public static boolean getShowListPreviewTags() {
+        return getBoolean(KEY_SHOW_LIST_PREVIEW_TAGS, DEFAULT_SHOW_LIST_PREVIEW_TAGS);
+    }
+
     /**
      * 是否展示翻译的标签
      * @return boolean
      */
     public static boolean getShowTagTranslations() {
-        return getBoolean(KEY_SHOW_TAG_TRANSLATIONS, DEFAULT_SHOW_TAG_TRANSLATIONS);
+        return getTagDisplayMode() != TAG_DISPLAY_MODE_EN;
     }
 
     public static final String KEY_DEFAULT_CATEGORIES = "default_categories";

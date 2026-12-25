@@ -74,6 +74,7 @@ import com.hippo.ehviewer.client.EhClient;
 import com.hippo.ehviewer.client.EhFilter;
 import com.hippo.ehviewer.client.EhRequest;
 import com.hippo.ehviewer.client.EhTagDatabase;
+import com.hippo.ehviewer.util.TagTranslationUtil;
 import com.hippo.ehviewer.client.EhUrl;
 import com.hippo.ehviewer.client.EhUtils;
 import com.hippo.ehviewer.client.data.GalleryComment;
@@ -306,6 +307,8 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
 
     @State
     private int mState = STATE_INIT;
+
+    private int mLastTagDisplayMode = Settings.TAG_DISPLAY_MODE_ZH;
 
     private boolean mModifingFavorites;
 
@@ -695,6 +698,9 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
         GalleryInfo info = getGalleryInfo();
         if (info != null && mGalleryDetail != null && mPages != null) {
             bindReadProgress(info);
+        }
+        if (mGalleryDetail != null && mLastTagDisplayMode != Settings.getTagDisplayMode()) {
+            bindTags(mGalleryDetail.tags);
         }
     }
 
@@ -1103,7 +1109,9 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
             mNoTags.setVisibility(View.GONE);
         }
 
-        ehTags = Settings.getShowTagTranslations() ? EhTagDatabase.getInstance(context) : null;
+        int tagDisplayMode = Settings.getTagDisplayMode();
+        mLastTagDisplayMode = tagDisplayMode;
+        ehTags = (tagDisplayMode != Settings.TAG_DISPLAY_MODE_EN) ? EhTagDatabase.getInstance(context) : null;
 
         int colorTag = AttrResources.getAttrColor(context, R.attr.tagBackgroundColor);
         int colorName = AttrResources.getAttrColor(context, R.attr.tagGroupBackgroundColor);
@@ -1112,20 +1120,10 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
             ll.setOrientation(LinearLayout.HORIZONTAL);
             mTags.addView(ll);
 
-            String readableTagName = null;
-            if (ehTags != null) {
-                readableTagName = ehTags.getTranslation("n:" + tg.groupName);
-            }
-
             TextView tgName = (TextView) inflater.inflate(R.layout.item_gallery_tag, ll, false);
             ll.addView(tgName);
-            tgName.setText(readableTagName != null ? readableTagName : tg.groupName);
+            tgName.setText(TagTranslationUtil.formatNamespace(tg.groupName, ehTags, tagDisplayMode));
             tgName.setBackgroundDrawable(new RoundSideRectDrawable(colorName));
-
-            String prefix = EhTagDatabase.namespaceToPrefix(tg.groupName);
-            if (prefix == null) {
-                prefix = "";
-            }
 
             AutoWrapLayout awl = new AutoWrapLayout(context);
             ll.addView(awl, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1134,12 +1132,7 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
                 awl.addView(tag);
                 String tagStr = tg.getTagAt(j);
 
-                String readableTag = null;
-                if (ehTags != null) {
-                    readableTag = ehTags.getTranslation(prefix + tagStr);
-                }
-
-                tag.setText(readableTag != null ? readableTag : tagStr);
+                tag.setText(TagTranslationUtil.formatTagBody(tg.groupName, tagStr, ehTags, tagDisplayMode));
                 tag.setBackgroundDrawable(new RoundSideRectDrawable(colorTag));
                 tag.setTag(R.id.tag, tg.groupName + ":" + tagStr);
                 tag.setOnClickListener(this);

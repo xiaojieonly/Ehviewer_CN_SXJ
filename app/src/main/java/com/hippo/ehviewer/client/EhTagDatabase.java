@@ -457,4 +457,8 @@ public class EhTagDatabase {
     public List<Tag> getTagList() {
         return tagList;
     }
+
+    public int getTagCount() {
+        return tagList != null ? tagList.size() : 0;
+    }
 }

@@ -176,6 +176,8 @@ public final class GalleryListScene extends BaseScene
     private static final long ANIMATE_TIME = 300L;
 
     private boolean showReadProgress = false;
+    private int mLastTagDisplayMode = Settings.getTagDisplayMode();
+    private boolean mLastShowListPreviewTags = Settings.getShowListPreviewTags();
     private boolean filterOpen = false;
     private final List<String> filterTagList = new ArrayList<>();
 
@@ -1190,6 +1192,13 @@ public final class GalleryListScene extends BaseScene
     @Override
     public void onResume() {
         super.onResume();
+        int currentMode = Settings.getTagDisplayMode();
+        boolean currentShowPreview = Settings.getShowListPreviewTags();
+        if (mAdapter != null && (currentMode != mLastTagDisplayMode || currentShowPreview != mLastShowListPreviewTags)) {
+            mLastTagDisplayMode = currentMode;
+            mLastShowListPreviewTags = currentShowPreview;
+            mAdapter.notifyDataSetChanged();
+        }
         if (mBookmarksDraw == null) {
             return;
         }

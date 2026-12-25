@@ -150,6 +150,8 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
 
     private var mFavLocalCount = 0
     private var mFavCountSum = 0
+    private var mLastTagDisplayMode = Settings.TAG_DISPLAY_MODE_ZH
+    private var mLastShowListPreviewTags = true
 
     private var mHasFirstRefresh = false
     private var mSearchMode = false
@@ -197,6 +199,8 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
         mFavCountArray = Settings.getFavCount()
         mFavLocalCount = Settings.getFavLocalCount()
         mFavCountSum = Settings.getFavCloudCount()
+        mLastTagDisplayMode = Settings.getTagDisplayMode()
+        mLastShowListPreviewTags = Settings.getShowListPreviewTags()
 
         if (savedInstanceState == null) {
             onInit()
@@ -415,6 +419,17 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
 
         // Save recent fav cat
         Settings.putRecentFavCat(mUrlBuilder!!.getFavCat())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val mode = Settings.getTagDisplayMode()
+        val showPreview = Settings.getShowListPreviewTags()
+        if (mode != mLastTagDisplayMode || showPreview != mLastShowListPreviewTags) {
+            mLastTagDisplayMode = mode
+            mLastShowListPreviewTags = showPreview
+            mAdapter?.notifyDataSetChanged()
+        }
     }
 
     override fun onDestroyView() {

@@ -62,32 +62,28 @@ public class BookmarksDraw {
         AssertUtils.assertNotNull(context);
 
         List<QuickSearch> quickSearchList = EhDB.getAllQuickSearch();
-        //汉化标签
-        final boolean judge = Settings.getShowTagTranslations();
-        if (judge && !quickSearchList.isEmpty()) {
-            for (int i = 0; i < quickSearchList.size(); i++) {
-                String name = quickSearchList.get(i).getName();
-                //重设标签名称,并跳过已翻译的标签
-                if (name != null && 2 == name.split(":").length) {
-                    quickSearchList.get(i).setName(TagTranslationUtil.getTagCN(name.split(":"), ehTags));
-                    EhDB.updateQuickSearch(quickSearchList.get(i));
-                }
-            }
-        } else if (!judge && !quickSearchList.isEmpty()) {
-            for (int i = 0; i < quickSearchList.size(); i++) {
-                String name = quickSearchList.get(i).getName();
-                //重设标签名称,并跳过未翻译的标签
-                if (null != name && 1 == name.split(":").length) {
-                    quickSearchList.get(i).setName(quickSearchList.get(i).getKeyword());
-                    EhDB.updateQuickSearch(quickSearchList.get(i));
-                }
-            }
-        }
-
-
+        final int tagDisplayMode = Settings.getTagDisplayMode();
         final List<QuickSearch> list = quickSearchList;
 
-        final ArrayAdapter<QuickSearch> adapter = new ArrayAdapter<>(context, R.layout.item_simple_list, list);
+        final ArrayAdapter<QuickSearch> adapter = new ArrayAdapter<QuickSearch>(context, R.layout.item_simple_list, list) {
+            @NonNull
+            @Override
+            public View getView(int position, View convertView, @NonNull android.view.ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                QuickSearch qs = getItem(position);
+                if (qs != null && v instanceof TextView) {
+                    String display = qs.getName();
+                    String kw = qs.getKeyword();
+                    if (kw != null && kw.split(":").length == 2 && !kw.contains(" ")) {
+                        display = TagTranslationUtil.formatTag(kw.replace("\"", "").replace("$", ""), ehTags, tagDisplayMode);
+                    } else if (display != null && display.split(":").length == 2 && !display.contains(" ")) {
+                        display = TagTranslationUtil.formatTag(display, ehTags, tagDisplayMode);
+                    }
+                    ((TextView) v).setText(display);
+                }
+                return v;
+            }
+        };
         listView.setAdapter(adapter);
         //快速搜索点击tag事件监听
         listView.setOnItemClickListener((parent, view1, position, id) -> {

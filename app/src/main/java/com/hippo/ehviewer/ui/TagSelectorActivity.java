@@ -401,20 +401,12 @@ public class TagSelectorActivity extends EhActivity {
                     if (searchKey == null || !searchKey.startsWith(group.namespace + ":")) continue;
 
                     String shortName = searchKey.contains(":") ? searchKey.substring(searchKey.indexOf(":") + 1) : searchKey;
-
-                    if (!activity.isChineseSystem) {
-                        // Force English on non-Chinese systems
-                        // 非中文系统，强制显示英文
-                        displayName = shortName.substring(0, 1).toUpperCase() + shortName.substring(1);
-                    } else {
-                        // Use translation if available
-                        // 有翻译用翻译，没有就用英文
-                        if (TextUtils.isEmpty(displayName) || displayName.equals(searchKey)) {
-                            displayName = shortName.substring(0, 1).toUpperCase() + shortName.substring(1);
-                        } else if (displayName.contains(":")) {
-                            displayName = displayName.substring(displayName.indexOf(":") + 1);
-                        }
+                    int tagDisplayMode = com.hippo.ehviewer.Settings.getTagDisplayMode();
+                    String zhBody = displayName;
+                    if (!TextUtils.isEmpty(zhBody) && zhBody.contains(":")) {
+                        zhBody = zhBody.substring(zhBody.indexOf(":") + 1);
                     }
+                    displayName = com.hippo.ehviewer.util.TagTranslationUtil.formatValue(shortName, zhBody, tagDisplayMode);
 
                     // Skip CJK-only garbage tags
                     // 跳过一些纯中文的脏数据
