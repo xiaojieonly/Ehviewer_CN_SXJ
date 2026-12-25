@@ -65,6 +65,7 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhClient
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhRequest
+import com.hippo.ehviewer.client.EhTagDatabase
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.client.data.GalleryInfo
@@ -419,6 +420,15 @@ class FavoritesScene : BaseScene(), EasyRecyclerView.OnItemClickListener,
 
         // Save recent fav cat
         Settings.putRecentFavCat(mUrlBuilder!!.getFavCat())
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        EhTagDatabase.observeUpdates(viewLifecycleOwner) {
+            if (Settings.getShowListPreviewTags() && Settings.getShowTagTranslations()) {
+                mAdapter?.notifyDataSetChanged()
+            }
+        }
     }
 
     override fun onResume() {

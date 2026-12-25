@@ -31,8 +31,6 @@ public class BookmarksDraw {
     private final Context context;
     private final LayoutInflater inflater;
 
-    private final EhTagDatabase ehTags;
-
     private static final String QUICK_SEARCH_DRAW_SCROLL_Y = "QuickSearchDrawScrollY";
     private static final String QUICK_SEARCH_DRAW_SCROLL_POS = "QuickSearchDrawScrollPos";
 
@@ -40,13 +38,9 @@ public class BookmarksDraw {
 
     private ListView listView;
 
-    public BookmarksDraw(@NonNull Context context, LayoutInflater inflater, EhTagDatabase ehTags) {
+    public BookmarksDraw(@NonNull Context context, LayoutInflater inflater) {
         this.context = context;
         this.inflater = inflater;
-        if (ehTags == null) {
-            ehTags = EhTagDatabase.getInstance(context);
-        }
-        this.ehTags = ehTags;
         ehApplication = (EhApplication) context.getApplicationContext();
     }
 
@@ -61,9 +55,7 @@ public class BookmarksDraw {
 
         AssertUtils.assertNotNull(context);
 
-        List<QuickSearch> quickSearchList = EhDB.getAllQuickSearch();
-        final int tagDisplayMode = Settings.getTagDisplayMode();
-        final List<QuickSearch> list = quickSearchList;
+        final List<QuickSearch> list = EhDB.getAllQuickSearch();
 
         final ArrayAdapter<QuickSearch> adapter = new ArrayAdapter<QuickSearch>(context, R.layout.item_simple_list, list) {
             @NonNull
@@ -72,14 +64,8 @@ public class BookmarksDraw {
                 View v = super.getView(position, convertView, parent);
                 QuickSearch qs = getItem(position);
                 if (qs != null && v instanceof TextView) {
-                    String display = qs.getName();
-                    String kw = qs.getKeyword();
-                    if (kw != null && kw.split(":").length == 2 && !kw.contains(" ")) {
-                        display = TagTranslationUtil.formatTag(kw.replace("\"", "").replace("$", ""), ehTags, tagDisplayMode);
-                    } else if (display != null && display.split(":").length == 2 && !display.contains(" ")) {
-                        display = TagTranslationUtil.formatTag(display, ehTags, tagDisplayMode);
-                    }
-                    ((TextView) v).setText(display);
+                    ((TextView) v).setText(TagTranslationUtil.formatQuickSearchName(
+                            qs.getName(), qs.getKeyword(), EhTagDatabase.getInstance(context), Settings.getTagDisplayMode()));
                 }
                 return v;
             }
@@ -136,6 +122,10 @@ public class BookmarksDraw {
 
 
         return bookmarksView;
+    }
+
+    void refreshLabels() {
+        listView.invalidateViews();
     }
 
     public void resume() {

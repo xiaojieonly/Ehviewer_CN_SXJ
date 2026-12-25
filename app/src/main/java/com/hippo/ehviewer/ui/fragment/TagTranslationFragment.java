@@ -3,17 +3,18 @@ package com.hippo.ehviewer.ui.fragment;
 import android.app.Activity;
 import android.content.Context;
 import android.os.Bundle;
+import android.view.View;
 import android.widget.Toast;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.preference.Preference;
-
-import com.hippo.preference.ListPreference;
 
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.EhTagDatabase;
 import com.hippo.ehviewer.util.TagTranslationUtil;
+import com.hippo.preference.ListPreference;
 
 public class TagTranslationFragment extends BasePreferenceFragmentCompat
         implements Preference.OnPreferenceChangeListener, Preference.OnPreferenceClickListener {
@@ -53,14 +54,21 @@ public class TagTranslationFragment extends BasePreferenceFragmentCompat
                 getPreferenceScreen().removePreference(sourcePref);
             }
         }
+    }
 
-        updateModeSummary(currentMode);
-        updateDbStatus();
+    @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+        EhTagDatabase.observeUpdates(getViewLifecycleOwner(), this::refreshStatus);
     }
 
     @Override
     public void onResume() {
         super.onResume();
+        refreshStatus();
+    }
+
+    private void refreshStatus() {
         updateDbStatus();
         updateModeSummary(Settings.getTagDisplayMode());
     }
@@ -75,7 +83,7 @@ public class TagTranslationFragment extends BasePreferenceFragmentCompat
             );
             Settings.putTagDisplayMode(mode);
             if (mode != Settings.TAG_DISPLAY_MODE_EN) {
-                EhTagDatabase.update(getActivity());
+                EhTagDatabase.update(requireContext());
             }
             updateModeSummary(mode);
             Activity activity = getActivity();
@@ -106,7 +114,6 @@ public class TagTranslationFragment extends BasePreferenceFragmentCompat
             }
             Toast.makeText(context, R.string.settings_tag_db_updating, Toast.LENGTH_SHORT).show();
             EhTagDatabase.update(context);
-            updateDbStatus();
             return true;
         }
         return false;

@@ -30,6 +30,7 @@ import com.google.android.flexbox.FlexboxLayout;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.EhTagDatabase;
+import com.hippo.ehviewer.util.TagTranslationUtil;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -46,7 +47,7 @@ import java.util.Map;
  *
  * Key logic / 核心逻辑:
  * 1. Pins common languages to the top. (常用语言置顶)
- * 2. Checks system locale to prevent Chinese tags on English devices. (根据系统语言强制切英文，防止乱码或违和感)
+ * 2. Formats pinned and dynamic tags using the selected tag display mode.
  * 3. Uses lazy loading for large tag lists. (数据量太大，采用了懒加载)
  */
 public class TagSelectorActivity extends EhActivity {
@@ -88,7 +89,7 @@ public class TagSelectorActivity extends EhActivity {
     private EhTagDatabase ehTags;
 
     private boolean isDarkMode = false;
-    private boolean isChineseSystem = true;
+    private int tagDisplayMode;
 
     // Search prefixes for incremental loading (0-9, a-z)
     // 数据库查询前缀，用于分批加载数据
@@ -103,10 +104,9 @@ public class TagSelectorActivity extends EhActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_tag_selector);
 
-        // Check locale first, this affects how we display tag names.
-        // 先检查语言，这决定了后面是显示中文还是英文
-        checkSystemEnvironment();
-
+        int nightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        isDarkMode = nightMode == Configuration.UI_MODE_NIGHT_YES;
+        tagDisplayMode = Settings.getTagDisplayMode();
         ehTags = EhTagDatabase.getInstance(this);
 
         initView();
@@ -131,14 +131,15 @@ public class TagSelectorActivity extends EhActivity {
         updateInfo();
     }
 
-    private void checkSystemEnvironment() {
-        int nightModeFlags = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        isDarkMode = (nightModeFlags == Configuration.UI_MODE_NIGHT_YES);
-
-        // Strict check: Only "zh" gets Chinese tags.
-        // 严格检查：只有系统语言是中文(zh)才显示中文标签，其他一律英文
-        String lang = Settings.getAppLanguage();
-        isChineseSystem = lang.contains("zh");
+    @Override
+    protected void onResume() {
+        super.onResume();
+        int mode = Settings.getTagDisplayMode();
+        if (mode != tagDisplayMode) {
+            tagDisplayMode = mode;
+            adapter.notifyDataSetChanged();
+            refreshSelectedPanel();
+        }
     }
 
     private void initView() {
@@ -228,7 +229,7 @@ public class TagSelectorActivity extends EhActivity {
                 list = new ArrayList<>();
                 byNs.put(ns, list);
             }
-            list.add(Pair.create(e.getKey(), e.getValue()));
+            list.add(Pair.create(e.getKey(), formatLabel(e.getKey(), e.getValue())));
         }
         List<String> ordered = new ArrayList<>();
         for (TagGroup g : allGroups) {
@@ -279,7 +280,7 @@ public class TagSelectorActivity extends EhActivity {
         );
 
         for (String key : top12Langs) {
-            lang.addPinned(key, getDisplayLanguage(key));
+            lang.addPinned(key, getPinnedLanguageTranslation(key));
         }
 
         lang.initialCount = 12;
@@ -306,19 +307,12 @@ public class TagSelectorActivity extends EhActivity {
         }
     }
 
-    /**
-     * Determines the display string for a tag.
-     * 决定标签显示什么文字（中文还是英文）。
-     */
-    private String getDisplayLanguage(String key) {
-        if (!isChineseSystem) {
-            // Capitalize first letter for English
-            // 英文环境：首字母大写
-            return key.substring(0, 1).toUpperCase() + key.substring(1);
-        }
+    private String formatLabel(String key, String translation) {
+        String body = key.substring(key.indexOf(':') + 1);
+        return TagTranslationUtil.formatValue(body, translation, tagDisplayMode);
+    }
 
-        // Mapping for pinned languages
-        // 常用语言的硬编码翻译
+    private static String getPinnedLanguageTranslation(String key) {
         switch (key) {
             case "chinese": return "中文";
             case "japanese": return "日语";
@@ -332,7 +326,7 @@ public class TagSelectorActivity extends EhActivity {
             case "polish": return "波兰语";
             case "thai": return "泰语";
             case "vietnamese": return "越南语";
-            default: return key.substring(0, 1).toUpperCase() + key.substring(1);
+            default: return null;
         }
     }
 
@@ -383,36 +377,16 @@ public class TagSelectorActivity extends EhActivity {
             List<TagItem> newItems = new ArrayList<>();
             EhTagDatabase db = activity.ehTags;
 
-            // DB returns raw results, we need to parse them
-            List<Pair<String, String>> resultPairs = db.suggest(prefixToSearch);
-
-            if (resultPairs != null) {
-                for (Pair<String, String> pair : resultPairs) {
-                    String val1 = pair.first; String val2 = pair.second;
-                    String searchKey;
-                    String displayName;
-
-                    // Normalize data (key vs translation position varies)
-                    // 数据库返回的 key/value 位置可能不固定，这里做下标准化
-                    if (val1 != null && val1.startsWith(group.namespace + ":")) { searchKey = val1; displayName = val2; }
-                    else if (val2 != null && val2.startsWith(group.namespace + ":")) { searchKey = val2; displayName = val1; }
-                    else { searchKey = val1; displayName = val2; }
-
-                    if (searchKey == null || !searchKey.startsWith(group.namespace + ":")) continue;
-
-                    String shortName = searchKey.contains(":") ? searchKey.substring(searchKey.indexOf(":") + 1) : searchKey;
-                    int tagDisplayMode = com.hippo.ehviewer.Settings.getTagDisplayMode();
-                    String zhBody = displayName;
-                    if (!TextUtils.isEmpty(zhBody) && zhBody.contains(":")) {
-                        zhBody = zhBody.substring(zhBody.indexOf(":") + 1);
-                    }
-                    displayName = com.hippo.ehviewer.util.TagTranslationUtil.formatValue(shortName, zhBody, tagDisplayMode);
-
-                    // Skip CJK-only garbage tags
-                    // 跳过一些纯中文的脏数据
-                    if (isChinese(searchKey)) continue;
-                    newItems.add(new TagItem(searchKey, displayName, false));
+            String prefix = group.namespace + ":";
+            for (Pair<String, String> pair : db.suggest(prefixToSearch)) {
+                String key = pair.second;
+                if (key == null || !key.startsWith(prefix) || isChinese(key)) continue;
+                if (EhTagDatabase.normalizeTag(key.substring(prefix.length())).isEmpty()) continue;
+                String translation = pair.first;
+                if (translation != null && translation.contains(":")) {
+                    translation = translation.substring(translation.indexOf(':') + 1);
                 }
+                newItems.add(new TagItem(key, translation));
             }
             return newItems;
         }
@@ -473,10 +447,19 @@ public class TagSelectorActivity extends EhActivity {
 
         void addPinned(String k, String d) {
             String full = namespace + ":" + k;
-            if (!addedKeys.contains(full)) { loadedTags.add(new TagItem(full, d, true)); addedKeys.add(full); }
+            if (!addedKeys.contains(full)) { loadedTags.add(new TagItem(full, d)); addedKeys.add(full); }
         }
     }
-    static class TagItem { String key; String show; boolean isPinned; TagItem(String k, String s, boolean p) { key = k; show = s; isPinned = p;} }
+    static class TagItem {
+        final String key;
+        final String translation;
+
+        TagItem(String key, String translation) {
+            this.key = key;
+            this.translation = translation;
+        }
+    }
+
     static class FooterItem { TagGroup group; FooterItem(TagGroup g) { group = g; } }
     static class SelectedTagGroup {
         final String title;
@@ -601,7 +584,7 @@ public class TagSelectorActivity extends EhActivity {
             else if (type == TYPE_ITEM) {
                 final TagItem item = (TagItem) obj;
                 final TagViewHolder vh = (TagViewHolder) holder;
-                vh.tv.setText(item.show);
+                vh.tv.setText(formatLabel(item.key, item.translation));
 
                 final boolean isSelected = selectedTags.containsKey(item.key);
 
@@ -625,7 +608,7 @@ public class TagSelectorActivity extends EhActivity {
                         selectedTags.remove(item.key);
                         animateTagSelection(vh.itemView, vh.tv, false);
                     } else {
-                        selectedTags.put(item.key, item.show);
+                        selectedTags.put(item.key, item.translation);
                         animateTagSelection(vh.itemView, vh.tv, true);
                     }
                     updateInfo();

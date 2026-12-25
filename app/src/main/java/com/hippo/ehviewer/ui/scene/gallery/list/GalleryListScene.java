@@ -234,8 +234,6 @@ public final class GalleryListScene extends BaseScene
 
     private JumpDateSelector mJumpDateSelector;
 
-    private EhTagDatabase ehTags;
-
     private ExecutorService executorService;
 
     private BookmarksDraw mBookmarksDraw;
@@ -414,10 +412,6 @@ public final class GalleryListScene extends BaseScene
             }
         };
         mFavouriteStatusRouter.addListener(mFavouriteStatusRouterListener);
-        if (ehTags == null) {
-            ehTags = EhTagDatabase.getInstance(context);
-        }
-
 
         if (savedInstanceState == null) {
             onInit();
@@ -729,6 +723,18 @@ public final class GalleryListScene extends BaseScene
         return view;
     }
 
+    @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+        EhTagDatabase.observeUpdates(getViewLifecycleOwner(), () -> {
+            if (mBookmarksDraw != null) {
+                mBookmarksDraw.refreshLabels();
+            }
+            if (mAdapter != null && Settings.getShowListPreviewTags() && Settings.getShowTagTranslations()) {
+                mAdapter.notifyDataSetChanged();
+            }
+        });
+    }
 
     private void onThumbItemClick(int position, View view, GalleryInfo gi) {
         LoadImageViewNew thumb = view.findViewById(R.id.thumb_new);
@@ -747,7 +753,10 @@ public final class GalleryListScene extends BaseScene
             popupWindow.dismiss();
         }
 
-        if (gi != null && (gi.tgList == null || gi.tgList.isEmpty())) {
+        if (gi == null) {
+            return;
+        }
+        if (gi.tgList == null || gi.tgList.isEmpty()) {
             onItemClick(view, gi);
             return;
         }
@@ -756,6 +765,10 @@ public final class GalleryListScene extends BaseScene
 
             @SuppressLint("InflateParams") LinearLayout popView = (LinearLayout) getLayoutInflater().inflate(R.layout.list_thumb_popupwindow, null);
             ChipGroup tagFlowLayout = buildChipGroup(gi, popView.findViewById(R.id.tab_tag_flow));
+            if (tagFlowLayout.getChildCount() == 0) {
+                onItemClick(view, gi);
+                return;
+            }
 
             popupWindow = new PopupWindow(popView, view.getWidth() - thumb.getWidth(), thumb.getHeight());
             popupWindow.setOutsideTouchable(true);
@@ -775,40 +788,28 @@ public final class GalleryListScene extends BaseScene
     }
 
     private ChipGroup buildChipGroup(GalleryInfo gi, ChipGroup tagFlowLayout) {
-        int colorTag = AttrResources.getAttrColor(getContext(), R.attr.tagBackgroundColor);
-        if (null == gi.tgList) {
-            String tagName = "暂无预览标签";
-            @SuppressLint("InflateParams") Chip chip = (Chip) getLayoutInflater().inflate(R.layout.item_chip_tag, null);
-            chip.setChipBackgroundColor(ColorStateList.valueOf(colorTag));
-            chip.setTextColor(Color.WHITE);
-            if (Settings.getShowTagTranslations()) {
-                if (ehTags == null) {
-                    ehTags = EhTagDatabase.getInstance(getContext());
-                }
-                chip.setText(TagTranslationUtil.getTagCNBody(tagName.split(":"), ehTags));
-            } else {
-                String[] tagSplit = tagName.split(":");
-                chip.setText(tagSplit.length > 1 ? tagSplit[1] : tagSplit[0]);
-            }
-            tagFlowLayout.addView(chip, 0);
+        Context context = tagFlowLayout.getContext();
+        if (gi.tgList == null || gi.tgList.isEmpty()) {
+            Chip empty = (Chip) getLayoutInflater().inflate(R.layout.item_chip_tag, tagFlowLayout, false);
+            empty.setText(R.string.gallery_list_no_preview_tag);
+            tagFlowLayout.addView(empty);
             return tagFlowLayout;
         }
-        for (int i = 0; i < gi.tgList.size(); i++) {
-            String tagName = gi.tgList.get(i);
-            @SuppressLint("InflateParams") Chip chip = (Chip) getLayoutInflater().inflate(R.layout.item_chip_tag, null);
-            chip.setChipBackgroundColor(ColorStateList.valueOf(colorTag));
-            chip.setTextColor(Color.WHITE);
-            if (Settings.getShowTagTranslations()) {
-                if (ehTags == null) {
-                    ehTags = EhTagDatabase.getInstance(getContext());
-                }
-                chip.setText(TagTranslationUtil.getTagCNBody(tagName.split(":"), ehTags));
-            } else {
-                chip.setText(tagName.split(":")[1]);
+        int mode = Settings.getTagDisplayMode();
+        EhTagDatabase db = mode == Settings.TAG_DISPLAY_MODE_EN ? null : EhTagDatabase.getInstance(context);
+        ColorStateList color = ColorStateList.valueOf(AttrResources.getAttrColor(context, R.attr.tagBackgroundColor));
+        for (String tagName : gi.tgList) {
+            String label = TagTranslationUtil.formatPreviewChipLabel(tagName, db, mode);
+            if (label.isEmpty()) {
+                continue;
             }
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.item_chip_tag, tagFlowLayout, false);
+            chip.setChipBackgroundColor(color);
+            chip.setTextColor(Color.WHITE);
+            chip.setText(label);
             chip.setOnClickListener(l -> onTagClick(tagName));
             chip.setOnLongClickListener(l -> onTagLongClick(tagName));
-            tagFlowLayout.addView(chip, i);
+            tagFlowLayout.addView(chip);
         }
 
         return tagFlowLayout;
@@ -818,11 +819,8 @@ public final class GalleryListScene extends BaseScene
         if (tagDialog == null) {
             tagDialog = new GalleryListSceneDialog(this);
         }
-        if (ehTags == null) {
-            ehTags = EhTagDatabase.getInstance(getContext());
-        }
         tagDialog.setTagName(tagName);
-        tagDialog.showTagLongPressDialog(ehTags);
+        tagDialog.showTagLongPressDialog(EhTagDatabase.getInstance(requireContext()));
         return true;
     }
 
@@ -971,10 +969,6 @@ public final class GalleryListScene extends BaseScene
 
     void showAddQuickSearchDialog(final List<QuickSearch> list,
                                   final ArrayAdapter<QuickSearch> adapter, final ListView listView, final TextView tip) {
-        boolean translation = Settings.getShowTagTranslations();
-//        if (translation){
-//            String translationString = getTagCN();
-//        }
         Context context = getEHContext();
         final ListUrlBuilder urlBuilder = mUrlBuilder;
         if (null == context || null == urlBuilder) {
@@ -1020,34 +1014,7 @@ public final class GalleryListScene extends BaseScene
             builder.setError(null);
             dialog.dismiss();
             QuickSearch quickSearch = urlBuilder.toQuickSearch();
-
-            //汉化or不汉化
-            if (translation) {
-                if (ehTags == null) {
-                    ehTags = EhTagDatabase.getInstance(context);
-                }
-                //根据‘：’分割字符串为组名和标签名
-                //String[] tags = text.split(":");
-                //quickSearch.name = TagTranslationUtil.getTagCN(tags, ehTags);
-//                String[] parts = text.split("(?=(?:(?:[^\"]*\"){2})*[^\"]*$)\\s+");
-                String[] parts = text.split("  ");
-                StringBuilder newText = new StringBuilder();
-                for (String part : parts) {
-                    String[] tags = part.split(":");
-                    for (int j = 0; j < tags.length; j++) {
-                        tags[j] = tags[j].replace("\"", "").replace("$", "");
-                    }
-                    String trans = TagTranslationUtil.getTagCN(tags, ehTags);
-                    if (newText.length() == 0) {
-                        newText.append(trans);
-                    } else {
-                        newText.append("  ").append(trans);
-                    }
-                }
-                quickSearch.name = newText.toString();
-            } else {
-                quickSearch.name = text;
-            }
+            quickSearch.name = text;
             EhDB.insertQuickSearch(quickSearch);
             list.add(quickSearch);
             adapter.notifyDataSetChanged();
@@ -1086,13 +1053,23 @@ public final class GalleryListScene extends BaseScene
         return view;
     }
 
+    @Override
+    public void onDestroyDrawerView() {
+        super.onDestroyDrawerView();
+        mBookmarksDraw = null;
+        mSubscriptionDraw = null;
+        bookmarksView = null;
+        subscriptionView = null;
+        drawPager = null;
+    }
+
     @SuppressLint({"RtlHardcoded", "NonConstantResourceId"})
     private View bookmarksViewBuild(LayoutInflater inflater) {
         Context context = getEHContext();
         if (context == null) {
             return new View(null);
         }
-        mBookmarksDraw = new BookmarksDraw(getEHContext(), inflater, ehTags);
+        mBookmarksDraw = new BookmarksDraw(context, inflater);
         return mBookmarksDraw.onCreate(this);
     }
 
@@ -1101,7 +1078,7 @@ public final class GalleryListScene extends BaseScene
         if (context == null) {
             return null;
         }
-        mSubscriptionDraw = new SubscriptionDraw(getEHContext(), inflater, mClient, getTag(), ehTags);
+        mSubscriptionDraw = new SubscriptionDraw(context, inflater, mClient, getTag(), EhTagDatabase.getInstance(context));
         return mSubscriptionDraw.onCreate(drawPager, getActivity2(), this);
     }
 
@@ -1154,7 +1131,7 @@ public final class GalleryListScene extends BaseScene
      */
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onQuickSearchDataChanged(SomethingNeedRefresh refresh) {
-        if (!refresh.isBookmarkDrawNeed()) {
+        if (drawPager == null || !refresh.isBookmarkDrawNeed()) {
             return;
         }
         LayoutInflater inflater = getLayoutInflater();
@@ -1194,6 +1171,9 @@ public final class GalleryListScene extends BaseScene
         super.onResume();
         int currentMode = Settings.getTagDisplayMode();
         boolean currentShowPreview = Settings.getShowListPreviewTags();
+        if (currentMode != mLastTagDisplayMode && mBookmarksDraw != null) {
+            mBookmarksDraw.refreshLabels();
+        }
         if (mAdapter != null && (currentMode != mLastTagDisplayMode || currentShowPreview != mLastShowListPreviewTags)) {
             mLastTagDisplayMode = currentMode;
             mLastShowListPreviewTags = currentShowPreview;

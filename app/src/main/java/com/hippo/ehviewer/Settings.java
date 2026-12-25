@@ -74,6 +74,11 @@ public class Settings {
     }
 
     private static void fixDefaultValue() {
+        // Migrate before the display mode preference can persist its XML default.
+        if (!sSettingsPre.contains(KEY_TAG_DISPLAY_MODE) && sSettingsPre.contains(KEY_SHOW_TAG_TRANSLATIONS)) {
+            putTagDisplayMode(getTagDisplayMode());
+        }
+
         // Enable builtin hosts if the country is CN
         if (!sSettingsPre.contains(KEY_BUILT_IN_HOSTS)) {
             if ("CN".equals(Locale.getDefault().getCountry())) {

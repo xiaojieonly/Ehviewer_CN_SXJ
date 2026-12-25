@@ -321,7 +321,6 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
     private MainActivity activity;
 
     private ExecutorService executorService;
-    private EhTagDatabase ehTags;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -690,6 +689,11 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
     @Override
     public void onViewCreated(View view, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
+        EhTagDatabase.observeUpdates(getViewLifecycleOwner(), () -> {
+            if (mGalleryDetail != null && Settings.getShowTagTranslations()) {
+                bindTags(mGalleryDetail.tags);
+            }
+        });
     }
 
     @Override
@@ -1111,33 +1115,45 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
 
         int tagDisplayMode = Settings.getTagDisplayMode();
         mLastTagDisplayMode = tagDisplayMode;
-        ehTags = (tagDisplayMode != Settings.TAG_DISPLAY_MODE_EN) ? EhTagDatabase.getInstance(context) : null;
+        EhTagDatabase ehTags = tagDisplayMode != Settings.TAG_DISPLAY_MODE_EN ? EhTagDatabase.getInstance(context) : null;
 
         int colorTag = AttrResources.getAttrColor(context, R.attr.tagBackgroundColor);
         int colorName = AttrResources.getAttrColor(context, R.attr.tagGroupBackgroundColor);
         for (GalleryTagGroup tg : tagGroups) {
+            String groupLabel = TagTranslationUtil.formatNamespace(tg.groupName, ehTags, tagDisplayMode);
+            if (groupLabel.isEmpty()) {
+                continue;
+            }
             LinearLayout ll = (LinearLayout) inflater.inflate(R.layout.gallery_tag_group, mTags, false);
             ll.setOrientation(LinearLayout.HORIZONTAL);
-            mTags.addView(ll);
 
             TextView tgName = (TextView) inflater.inflate(R.layout.item_gallery_tag, ll, false);
             ll.addView(tgName);
-            tgName.setText(TagTranslationUtil.formatNamespace(tg.groupName, ehTags, tagDisplayMode));
+            tgName.setText(groupLabel);
             tgName.setBackgroundDrawable(new RoundSideRectDrawable(colorName));
 
             AutoWrapLayout awl = new AutoWrapLayout(context);
             ll.addView(awl, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             for (int j = 0, z = tg.size(); j < z; j++) {
+                String tagStr = tg.getTagAt(j);
+                String label = TagTranslationUtil.formatTagBody(tg.groupName, tagStr, ehTags, tagDisplayMode);
+                if (label.isEmpty()) {
+                    continue;
+                }
                 TextView tag = (TextView) inflater.inflate(R.layout.item_gallery_tag, awl, false);
                 awl.addView(tag);
-                String tagStr = tg.getTagAt(j);
-
-                tag.setText(TagTranslationUtil.formatTagBody(tg.groupName, tagStr, ehTags, tagDisplayMode));
+                tag.setText(label);
                 tag.setBackgroundDrawable(new RoundSideRectDrawable(colorTag));
                 tag.setTag(R.id.tag, tg.groupName + ":" + tagStr);
                 tag.setOnClickListener(this);
                 tag.setOnLongClickListener(this);
             }
+            if (awl.getChildCount() > 0) {
+                mTags.addView(ll);
+            }
+        }
+        if (mTags.getChildCount() == 1) {
+            mNoTags.setVisibility(View.VISIBLE);
         }
     }
 
@@ -1699,11 +1715,8 @@ public class GalleryDetailScene extends BaseScene implements View.OnClickListene
         if (tagDialog == null) {
             tagDialog = new GalleryListSceneDialog(this);
         }
-        if (ehTags == null) {
-            ehTags = EhTagDatabase.getInstance(mContext);
-        }
         tagDialog.setTagName(tag);
-        tagDialog.showTagLongPressDialog(ehTags);
+        tagDialog.showTagLongPressDialog(EhTagDatabase.getInstance(mContext));
     }
 
     @Override
