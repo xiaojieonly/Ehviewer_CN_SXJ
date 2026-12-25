@@ -155,7 +155,14 @@ public class SiteEngine {
 
         if (e instanceof ParseException) {
             if (body != null && !body.contains("<")) {
-                throw new SiteException(body);
+                // 诊断：空/非 HTML body 时带上 HTTP 状态码与请求 URL——原先直接
+                // throw new SiteException(body)，body 为空串时日志只剩 "SiteException: "
+                // （空消息），状态码在此分支被吞掉，根因不可定位（2026-12-26 事故）。
+                String url = (call != null && call.request() != null)
+                        ? call.request().url().toString() : "<no-url>";
+                String snippet = body.length() > 120 ? body.substring(0, 120) + "…" : body;
+                throw new SiteException("HTTP " + code + " non-HTML body for " + url
+                        + (snippet.isEmpty() ? " (empty)" : ": " + snippet));
             } else if (TextUtil.isEmpty(body)) {
                 throw new SiteException(GetText.getString(R.string.error_empty_html));
             } else {

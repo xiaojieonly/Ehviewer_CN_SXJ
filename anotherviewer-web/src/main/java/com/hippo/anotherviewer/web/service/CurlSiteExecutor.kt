@@ -161,6 +161,21 @@ class CurlSiteExecutor(
             val headersRaw = headerFile.readText()
             rawSetCookies(headersRaw).forEach { responseHeaders.add("Set-Cookie", it) }
 
+            // 诊断日志：非 2xx 或空 body 时记录状态码/最终 URL/body 长度/重定向轨迹。
+            // 此前这类响应在下游日志里只剩 "SiteException: "（空消息），状态码被
+            // SiteEngine 的 ParseException 分支吞掉，根因不可定位（2026-12-26 生产
+            // 事故：detail 请求全部空 body、curl 退出码 0、无任何状态信息可见）。
+            if (code !in 200..299 || bytes.isEmpty()) {
+                val hops = headersRaw.lineSequence()
+                    .filter { it.startsWith("HTTP/") || it.trim().lowercase().startsWith("location:") }
+                    .joinToString(" | ") { it.trim() }
+                logger.warn(
+                    "Gallery Site response anomaly: url={} code={} effectiveUrl={} bodyLen={} " +
+                        "contentType={} hops=[{}]",
+                    request.url, code, effectiveUrl, bytes.size, contentType, hops.take(800),
+                )
+            }
+
             // 跟随完重定向后仍落在 remoteapi.php（或响应头暴露了该跳转）＝存储的
             // 会话 cookie 已被 EH 拒绝。合成响应本身带 body（挑战页/跳转页），
             // 不再是空 body，解析器至少能拿到可识别的页面；同时触发会话失效回调
