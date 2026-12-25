@@ -2,6 +2,7 @@ package com.hippo.anotherviewer.web.config
 
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.validation.ConstraintViolationException
+import org.apache.catalina.connector.ClientAbortException
 import org.slf4j.LoggerFactory
 import org.slf4j.MDC
 import org.springframework.http.HttpStatus
@@ -14,6 +15,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException
 import org.springframework.web.bind.MissingServletRequestParameterException
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException
 import org.springframework.web.servlet.NoHandlerFoundException
 import org.springframework.web.servlet.resource.NoResourceFoundException
@@ -38,9 +40,27 @@ class GlobalExceptionHandler {
     fun handleUncaught(ex: Exception): ResponseEntity<ApiErrorEnvelope> {
         val traceId = newTraceId()
         MDC.putCloseable(MDC_TRACE_KEY, traceId).use {
-            log.error("Uncaught exception, traceId={}", traceId, ex)
+            if (isClientDisconnect(ex)) {
+                // 浏览器在响应写出中途断开（关页/切走/代理超时）：连接已死，
+                // 无法再回写信封，降为单行 DEBUG，不刷 ERROR 堆栈。
+                log.debug("Client disconnected before response completed: {}", ex.toString())
+            } else {
+                log.error("Uncaught exception, traceId={}", traceId, ex)
+            }
         }
         return error(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Internal server error", traceId)
+    }
+
+    /**
+     * 浏览器断开（SSE/流式/大响应写出途中关页、切走或代理超时）：响应已不可用，
+     * 任何错误信封都送不出去，再写一次只会再触发一次 flush 失败。Spring 6.2 起
+     * 这类断连被包装为 [AsyncRequestNotUsableException]（继承 IOException）。
+     * 返回 null = 已处理且无响应体可写（不落入 [handleUncaught] 的 500 ERROR）。
+     */
+    @ExceptionHandler(AsyncRequestNotUsableException::class)
+    fun handleClientDisconnect(ex: AsyncRequestNotUsableException): ResponseEntity<ApiErrorEnvelope>? {
+        log.debug("Client disconnected (async response no longer usable): {}", ex.message)
+        return null
     }
 
     @ExceptionHandler(MethodArgumentNotValidException::class)
@@ -99,6 +119,27 @@ class GlobalExceptionHandler {
     @ExceptionHandler(HttpMediaTypeNotSupportedException::class)
     fun handleMediaTypeNotSupported(ex: HttpMediaTypeNotSupportedException): ResponseEntity<ApiErrorEnvelope> =
         error(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", ex.message ?: "Unsupported media type")
+
+    /**
+     * 客户端断连家族判定（仅用于日志降级，不改变响应语义）：Tomcat 的
+     * [ClientAbortException]，或原因链中存在消息为典型断连（Broken pipe /
+     * Connection reset）的 IOException。AsyncRequestTimeoutException 等非断连
+     * 异常不匹配——它们仍按 ERROR+堆栈上报。
+     */
+    private fun isClientDisconnect(ex: Throwable): Boolean {
+        var current: Throwable? = ex
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (current is ClientAbortException) return true
+            if (current is java.io.IOException) {
+                val message = current.message.orEmpty()
+                if (message.contains("Broken pipe") || message.contains("Connection reset")) return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
 
     private fun error(
         status: HttpStatus,

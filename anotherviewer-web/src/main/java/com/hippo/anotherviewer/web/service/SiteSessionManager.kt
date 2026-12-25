@@ -218,8 +218,13 @@ class SiteSessionManager(
      * Startup restore (ADR-0004 D4): load the live persisted session, decrypt and
      * rehydrate the in-memory cookie store. Bad / undecryptable rows are skipped
      * rather than failing startup.
+     *
+     * Invoked exactly once per boot from [initGallerySite] — the single
+     * @PostConstruct entry point of this component. This method used to carry
+     * its own @PostConstruct as well, which made Spring run the restore twice
+     * on every startup (duplicate "Restored persisted Gallery Site session"
+     * log lines observed in production). Do not re-add the annotation.
      */
-    @PostConstruct
     fun restorePersistedSession() {
         val entity = ehSessionRepository.findByUsername(EH_SESSION_OWNER) ?: return
         if (entity.deleted) return
