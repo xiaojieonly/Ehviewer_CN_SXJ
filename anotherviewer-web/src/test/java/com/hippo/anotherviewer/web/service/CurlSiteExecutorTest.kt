@@ -3,6 +3,9 @@ package com.hippo.anotherviewer.web.service
 import okhttp3.CookieJar
 import okhttp3.Request
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -71,5 +74,60 @@ class CurlSiteExecutorTest {
 
         val maxTimeIdx = cmd.indexOf("--max-time")
         assertEquals("60", cmd[maxTimeIdx + 1])
+    }
+
+    // ── 重定向跟随（-L --max-redirs）────────────────────────────
+
+    @Test
+    fun `curl command follows redirects with a bounded hop count`(@TempDir tmp: File) {
+        val outFile = File(tmp, "out.bin")
+        val headerFile = File(tmp, "hdr.txt")
+
+        val cmd = executor.buildCommand(request(), outFile, headerFile, null)
+
+        assertTrue("-L" in cmd)
+        val maxRedirsIdx = cmd.indexOf("--max-redirs")
+        assertTrue(maxRedirsIdx >= 0)
+        assertEquals("5", cmd[maxRedirsIdx + 1])
+    }
+
+    // ── remoteapi.php 会话挑战检测 ──────────────────────────────
+
+    @Test
+    fun `write-out template carries the effective url for challenge detection`() {
+        // %{url_effective} 是跟随重定向后判定 remoteapi.php 落点的依据。
+        assertTrue(CurlSiteExecutor.RESPONSE_TEMPLATE_FOR_TEST.contains("%{url_effective}"))
+    }
+
+    @Test
+    fun `challenge detection flags remoteapi effective url and location header`() {
+        // 最终 URL 落在 remoteapi.php：会话挑战。
+        assertTrue(CurlSiteExecutor.isSessionChallengeForTest(
+            effectiveUrl = "https://forums.e-hentai.org/remoteapi.php?ex=abc",
+            headersRaw = "",
+        ))
+        // -L 跟完后头文件里仍暴露 remoteapi Location（如超限/中间跳）。
+        assertTrue(CurlSiteExecutor.isSessionChallengeForTest(
+            effectiveUrl = "https://e-hentai.org/g/1/t1/",
+            headersRaw = "Location: https://forums.e-hentai.org/remoteapi.php?ex=abc\r\n",
+        ))
+        // 正常画廊页：不是挑战。
+        assertFalse(CurlSiteExecutor.isSessionChallengeForTest(
+            effectiveUrl = "https://e-hentai.org/g/1/t1/",
+            headersRaw = "Location: https://e-hentai.org/g/2/t2/\r\n",
+        ))
+    }
+
+    @Test
+    fun `challenge callback constructor accepts the invalidation hook`() {
+        // 回调注入路径（SiteSessionManager 接线用）：构造不炸、默认 no-op 不触发。
+        var fired = false
+        val executorWithCallback = CurlSiteExecutor(
+            CookieJar.NO_COOKIES,
+            proxy = { null },
+            onSessionChallenge = { fired = true },
+        )
+        assertNotNull(executorWithCallback)
+        assertFalse(fired)
     }
 }

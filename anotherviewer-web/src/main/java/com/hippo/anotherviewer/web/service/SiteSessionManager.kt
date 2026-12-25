@@ -86,7 +86,17 @@ class SiteSessionManager(
             // 原始 HTML 归档必须在 CurlSiteExecutor 外层（先注册）：站点流量由 curl
             // 合成响应，只有外层拦截器才看得到最终 body。
             .addInterceptor(com.hippo.anotherviewer.web.crawler.CrawlRawCaptureInterceptor(rawArchive))
-            .addInterceptor(CurlSiteExecutor(cookieStore, proxy = { proxyManager.activeProxy() }))
+            // remoteapi.php 会话挑战 → signOut()（清共享 cookie + 落 tombstone），
+            // 让既有重登录机制接管；CurlSiteExecutor 自身只持有 CookieJar，故经回调注入。
+            .addInterceptor(CurlSiteExecutor(
+                cookieStore,
+                proxy = { proxyManager.activeProxy() },
+                onSessionChallenge = {
+                    runCatching { signOut() }.onFailure {
+                        logger.warn("Session challenge sign-out failed: {}", it.message)
+                    }
+                },
+            ))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
