@@ -64,7 +64,6 @@ class DownloadAlbumImporter(private val mHost: Host) {
     fun importLocalAlbum(folderPickerLauncher: ActivityResultLauncher<Intent?>) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         intent.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
 
         try {
@@ -86,22 +85,7 @@ class DownloadAlbumImporter(private val mHost: Host) {
 
         val context: Context = mHost.eHContext ?: return
 
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-            Log.d(TAG, "Successfully obtained persistent URI permission for: $uri")
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Failed to obtain persistent URI permission for: $uri", e)
-            Toast.makeText(context, R.string.import_album_failed, Toast.LENGTH_LONG).show()
-            return
-        } catch (e: Exception) {
-            Log.e(TAG, "Unexpected error when obtaining URI permission for: $uri", e)
-            Toast.makeText(context, R.string.import_album_failed, Toast.LENGTH_SHORT).show()
-            return
-        }
-
+        // 图片会复制到下载目录，读取源目录只需选择器授予的临时权限。
         Toast.makeText(context, R.string.import_album_processing, Toast.LENGTH_LONG).show()
         Thread(Runnable { processAlbumFolder(uri) }).start()
     }
@@ -170,7 +154,8 @@ class DownloadAlbumImporter(private val mHost: Host) {
             }
 
             val copiedCount = copyImages(images, downloadDir)
-            if (copiedCount == 0) {
+            // 复制期间临时权限可能失效，源目录已不可访问时不能把残缺的相册标为完成。
+            if (copiedCount == 0 || (copiedCount < images.size && !sourceDir.isDirectory())) {
                 cleanupFailedImport(gid, downloadDir)
                 showFailed()
                 return
