@@ -591,15 +591,18 @@ class EhImportService(
         val cookies = if (isSqlite(bytes)) readCookieDb(bytes) else parseCookieJson(bytes)
         var siteDomain = 0
         var imported = 0
+        val importedNames = mutableSetOf<String>()
         cookies.forEach { c ->
             progress.row("Cookie")
             if (!isSiteDomain(c.domain)) return@forEach
             siteDomain++
+            importedNames.add(c.name)
             buildOkHttpCookie(c)?.let {
                 sessionManager.cookieStore.addCookie(it)
                 imported++
             }
         }
+        maybePurgeStaleIgneous(importedNames)
         // ADR-0004：导入即持久化，重启后经 ehSession 恢复（不再会话级失效）。
         if (imported > 0) sessionManager.saveSessionSnapshot()
         return EhCookieImportResult(imported = imported, siteDomain = siteDomain)
@@ -626,6 +629,7 @@ class EhImportService(
                 if (name.lowercase() in COOKIE_ATTRIBUTE_NAMES) return@forEach
                 pairs[name] = value
             }
+        maybePurgeStaleIgneous(pairs.keys)
         var imported = 0
         pairs.forEach { (name, value) ->
             PASTE_FANOUT_DOMAINS.forEach { domain ->
@@ -638,6 +642,25 @@ class EhImportService(
         // ADR-0004：导入即持久化（与备份导入的 cookie 段一致）。
         if (imported > 0) sessionManager.saveSessionSnapshot()
         return EhCookieImportResult(imported = imported, siteDomain = imported)
+    }
+
+    /**
+     * 导入集合一致性：集合带身份 cookie 但不带 igneous 时，存储里残留的 igneous
+     * 必然不属于本次会话（正典：stale igneous 令 exhentai 空 200 软阻断；身份-only
+     * 反而会在首个已认证 GET 被补发新值），一次性清除以免导入后继续静默软阻断。
+     */
+    private fun maybePurgeStaleIgneous(names: Set<String>) {
+        val hasIdentity = names.any { it.equals(SiteSessionManager.KEY_IPB_MEMBER_ID, true) } &&
+            names.any { it.equals(SiteSessionManager.KEY_IPB_PASS_HASH, true) }
+        val hasIgneous = names.any { it.equals(SiteSessionManager.KEY_IGNEOUS, true) }
+        if (!hasIdentity || hasIgneous) return
+        val removed = sessionManager.purgeCookiesByName(setOf(SiteSessionManager.KEY_IGNEOUS))
+        if (removed > 0) {
+            logger.warn(
+                "Import set carries identity but no igneous: purged {} stale igneous cookie(s)",
+                removed,
+            )
+        }
     }
 
     private fun isSqlite(bytes: ByteArray): Boolean =

@@ -534,6 +534,40 @@ class SiteSessionManagerTest {
         assertTrue(store.getAll().isEmpty())
     }
 
+    @Test
+    fun `purgeCookiesByName removes named cookies and keeps the rest`() {
+        addValidSession()
+        val future = System.currentTimeMillis() + 3_600_000L
+        manager.cookieStore.addCookie(identityCookie(SiteSessionManager.KEY_IGNEOUS, future))
+        manager.cookieStore.addCookie(
+            Cookie.Builder().name("sk").value("v").domain("exhentai.org").path("/").build()
+        )
+
+        assertEquals(1, manager.purgeCookiesByName(setOf(SiteSessionManager.KEY_IGNEOUS)))
+        assertEquals(2, manager.cookieStore.getAll()["e-hentai.org"]?.size)
+        assertEquals(1, manager.cookieStore.getAll()["exhentai.org"]?.size)
+        // 幂等：再 purge 一次返回 0
+        assertEquals(0, manager.purgeCookiesByName(setOf(SiteSessionManager.KEY_IGNEOUS)))
+    }
+
+    @Test
+    fun `purgeIgneousOnSoftBlock fires only on soft-block signature`() {
+        addValidSession()
+        val future = System.currentTimeMillis() + 3_600_000L
+        manager.cookieStore.addCookie(identityCookie(SiteSessionManager.KEY_IGNEOUS, future))
+
+        assertFalse(manager.purgeIgneousOnSoftBlock(null))
+        assertFalse(manager.purgeIgneousOnSoftBlock("HTTP 509"))
+        assertFalse(manager.purgeIgneousOnSoftBlock("SiteException: HTTP 200 non-HTML body (no empty marker)"))
+        assertEquals(1, manager.cookieStore.getAll()["e-hentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
+
+        val softBlock = "SiteException: HTTP 200 non-HTML body for https://exhentai.org/g/4382450/abc/ (empty)"
+        assertTrue(manager.purgeIgneousOnSoftBlock(softBlock))
+        assertEquals(0, manager.cookieStore.getAll()["e-hentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
+        // 幂等：igneous 已不在则再次返回 false
+        assertFalse(manager.purgeIgneousOnSoftBlock(softBlock))
+    }
+
     private class PersistFakeChain(
         private val request: Request,
         private val response: Response,

@@ -288,6 +288,41 @@ class EhImportServiceTest {
         assertTrue("session" !in names)
     }
 
+    @Test
+    fun `pasted identity-only cookie set purges stale igneous from the store`() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        sessionManager.cookieStore.addCookie(
+            okhttp3.Cookie.Builder().name(SiteSessionManager.KEY_IGNEOUS).value("stale")
+                .domain("exhentai.org").path("/").expiresAt(future).build()
+        )
+        val result = service.importPastedCookies("ipb_member_id=123; ipb_pass_hash=abc; event=xyz")
+        assertEquals(3, result.imported)
+        assertEquals(0, sessionManager.cookieStore.getAll()["exhentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
+    }
+
+    @Test
+    fun `pasted set carrying igneous overwrites the stored one instead of purging`() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        sessionManager.cookieStore.addCookie(
+            okhttp3.Cookie.Builder().name(SiteSessionManager.KEY_IGNEOUS).value("stale")
+                .domain("exhentai.org").path("/").expiresAt(future).build()
+        )
+        service.importPastedCookies("ipb_member_id=1; ipb_pass_hash=2; igneous=fresh17charsvalue")
+        val ig = sessionManager.cookieStore.getAll()["exhentai.org"]?.first { it.name == SiteSessionManager.KEY_IGNEOUS }
+        assertEquals("fresh17charsvalue", ig?.value)
+    }
+
+    @Test
+    fun `paste without identity cookies does not purge igneous`() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        sessionManager.cookieStore.addCookie(
+            okhttp3.Cookie.Builder().name(SiteSessionManager.KEY_IGNEOUS).value("stale")
+                .domain("exhentai.org").path("/").expiresAt(future).build()
+        )
+        service.importPastedCookies("sk=onlyone")
+        assertEquals(1, sessionManager.cookieStore.getAll()["exhentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
+    }
+
     // ==================== 异步 Job worker（B2 异步化） ====================
 
     @Test

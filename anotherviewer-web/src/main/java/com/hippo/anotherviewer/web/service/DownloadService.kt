@@ -2738,6 +2738,8 @@ class DownloadService(
                     logger.warn("EH banned while fetching page count for gid={}", gid)
                     return null
                 }
+                // 软阻断自愈：空 200 签名 → 清除残留 igneous，下次重试改身份-only 重新 bootstrap。
+                sessionManager.purgeIgneousOnSoftBlock(e.message)
                 // P2-1：首次原样打印（含异常栈），窗口内重复只计数进汇总。
                 if (anomalyAggregator.report("gid=$gid", DownloadAnomalyAggregator.FORM_PAGE_COUNT)) {
                     logger.warn("Failed to fetch page count for gid=$gid (attempt ${attempt + 1})", e)
@@ -2768,6 +2770,8 @@ class DownloadService(
                     return null
                 }
                 lastError = "${e.javaClass.simpleName}: ${e.message ?: "no message"}"
+                // 软阻断自愈：空 200 签名 → 清除残留 igneous，下次重试改身份-only 重新 bootstrap。
+                sessionManager.purgeIgneousOnSoftBlock(e.message)
                 // P2-1：attempt n/N 与 after-N-attempts 共用同一 key（gid+fetchImageUrl），
                 // 首次原样打印，窗口内重复只计数进汇总。
                 if (anomalyAggregator.report("gid=${task.gid}", DownloadAnomalyAggregator.FORM_IMAGE_URL, page)) {

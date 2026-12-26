@@ -308,6 +308,43 @@ class SiteSessionManager(
         logger.info("Gallery Site session cleared")
     }
 
+    /**
+     * 按名字跨站点域清除 cookie（与 [restoreCookies] 同语义：清空后重加其余）。
+     * 返回被清除的条数；0 表示存储里本就没有该名字。
+     */
+    fun purgeCookiesByName(names: Set<String>): Int {
+        val all = cookieStore.getAll()
+        var removed = 0
+        all.values.forEach { list -> removed += list.count { it.name in names } }
+        if (removed == 0) return 0
+        cookieStore.clear()
+        all.values.flatten().filterNot { it.name in names }.forEach { cookie ->
+            runCatching { cookieStore.addCookie(cookie) }
+        }
+        return removed
+    }
+
+    /**
+     * 软阻断自愈（cookie-diagnosis 正典：stale igneous 令 exhentai 回 HTTP 200 +
+     * 空 body；而 igneous 缺失时首个已认证 GET 会以 Set-Cookie 补发新值——见
+     * [signIn] bootstrap 注释）。调用方异常带软阻断签名时一次性清除 igneous 并
+     * 持久化快照（防重启复活 stale 值）；下一次重试即身份-only 请求，可完成 bootstrap。
+     *
+     * @return true 当且仅当本次确实清除了至少一条 igneous。
+     */
+    fun purgeIgneousOnSoftBlock(errorMessage: String?): Boolean {
+        val msg = errorMessage ?: return false
+        if (!msg.contains("non-HTML body") || !msg.contains("(empty)")) return false
+        val removed = purgeCookiesByName(setOf(KEY_IGNEOUS))
+        if (removed == 0) return false
+        runCatching { saveSessionSnapshot() }
+        logger.warn(
+            "Soft-block self-heal: purged {} stale igneous cookie(s); next attempt bootstraps identity-only",
+            removed,
+        )
+        return true
+    }
+
     // ---------------------------------------------------------------------
     // ADR-0004: persisted-session bridge (encrypted at rest + sync accessors)
     // ---------------------------------------------------------------------
