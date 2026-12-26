@@ -11,6 +11,7 @@ import com.hippo.anotherviewer.web.entity.TriageDecisionEntity
 import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionMetaRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
+import com.hippo.anotherviewer.web.repository.SubscriptionSeenRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import org.slf4j.LoggerFactory
 import org.springframework.data.domain.PageRequest
@@ -59,6 +60,7 @@ import kotlin.math.roundToInt
 class SubscriptionJudgmentService(
     private val metaRepository: SubscriptionMetaRepository,
     private val triageRepository: TriageDecisionRepository,
+    private val seenRepository: SubscriptionSeenRepository,
     private val ruleRepository: SubscriptionRuleRepository,
     private val downloadInfoRepository: DownloadInfoRepository,
     private val downloadService: DownloadService,
@@ -81,7 +83,14 @@ class SubscriptionJudgmentService(
      */
     @Scheduled(fixedDelayString = "\${anotherviewer.subscription.judgment.scan-interval-ms:600000}")
     fun judgmentTick() {
-        if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false)) return
+        if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false)) {
+            // 判定关闭 ≠ 无事可做（2026-12-26 P1）：判定开启期间 refresh 只采集
+            // 并 markSeen 不判定不下载，关闭后「已评分未入队」的行会两头堵死。
+            // 关闭期心跳顺带释放这批积压，避免静默滞留（见 releaseJudgmentBacklog）。
+            runCatching { releaseJudgmentBacklog() }
+                .onFailure { logger.warn("判定时期积压释放失败：{}", it.message) }
+            return
+        }
         if (!running.compareAndSet(false, true)) return
         try {
             val result = judgeRound()
@@ -151,9 +160,12 @@ class SubscriptionJudgmentService(
         val now = System.currentTimeMillis()
 
         val existing = triageRepository.findByGid(meta.gid)
-        if (existing != null && existing.actedOn != null) {
-            // 已经入过队的行不回改判定——保留「当时接受了什么」的可追溯性；
+        if (existing != null && existing.actedOn != null && !existing.deleted) {
+            // 已经入过队且未软删的行不回改判定——保留「当时接受了什么」的可追溯性；
             // 但要补 score 让它退出待评分队列，否则每轮都会被重新捞出来空转。
+            // 软删行视同不存在（2026-12-26 P2#1，与 findPendingJudgment 的
+            // deleted=false 过滤同口径）：落到下面的覆写分支重评并复活，
+            // 否则软删的已评分行每轮都被重新捞出、又永远不复活，空转。
             existing.score = score
             existing.lastModified = syncClock.next()
             triageRepository.save(existing)
@@ -173,7 +185,7 @@ class SubscriptionJudgmentService(
         row.rating = meta.rating
         row.pages = meta.pages
         row.subscriptionId = meta.subscriptionId
-        row.source = "judgment"
+        row.source = SOURCE_JUDGMENT
         row.verdict = verdict.verdict.name
         row.confidence = if (verdict.verdict == SubscriptionRuleEngine.RuleVerdict.ACCEPT) 1f else 0f
         row.score = score
@@ -181,6 +193,10 @@ class SubscriptionJudgmentService(
         row.model = null
         row.costTokens = 0
         row.lastModified = syncClock.next()
+        // 软删行复活（2026-12-26 P2#1）：findPendingJudgment 已按 deleted=false
+        // 过滤，软删的已评分行不再挡重评；这里不复活的话该行下一轮仍被捞出，
+        // 永远空转。新行本来就 false，幂等写。
+        row.deleted = false
         triageRepository.save(row)
     }
 
@@ -315,6 +331,9 @@ class SubscriptionJudgmentService(
             "metaRows" to metaRepository.count(),
             "scoredRows" to triageRepository.countByScoreIsNotNull(),
             "queuedAccepts" to queued,
+            // 判定时期积压（judgment 来源、已评分、未入队）：判定开启期间它是
+            // 配额排队中的正常存量；关闭后由 releaseJudgmentBacklog 经心跳消费。
+            "judgmentBacklog" to metaRepository.countJudgmentBacklog(),
             "dailyQuota" to dailyQuota(),
             "dailyUsed" to dailyUsed(),
         )
@@ -325,10 +344,86 @@ class SubscriptionJudgmentService(
         if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false)) {
             return mapOf("skipped" to "disabled", "judged" to 0, "enqueued" to 0)
         }
-        return judgeRound()
+        // 与判定心跳共用同一把 running CAS（2026-12-26 P2#2）：手动触发与调度
+        // tick 并发会双耗当日配额——incrementDailyUsed 按轮累加，同一批 ACCEPT
+        // 行可能被两条链路各计一次。冲突时直接告知调用方，不排队。
+        if (!running.compareAndSet(false, true)) {
+            return mapOf("skipped" to "already_running", "judged" to 0, "enqueued" to 0)
+        }
+        try {
+            return judgeRound()
+        } finally {
+            running.set(false)
+        }
+    }
+
+    /**
+     * 释放「判定时期积压」（2026-12-26 P1）。仅在判定层**关闭**时由心跳调用；
+     * 开启时本方法不执行，判定层行为与之前完全一致。
+     *
+     * ## 积压是什么
+     *
+     * 判定层开启期间，refresh 对每条新发现条目只 markSeen + 缓存元数据（见
+     * SubscriptionRefreshService / SubscriptionBackfillService 的判定分支），
+     * 判定层评分后只有 ACCEPT 且配额允许的行会被入队（actedOn 落下载行 id）。
+     * 配额耗尽、规则停用或整层关闭时，大量 judgment 来源的行停在「已评分、
+     * actedOn=null」状态。
+     *
+     * ## 为什么关闭后会死
+     *
+     * 关闭判定层后：① 这批条目已被 markSeen，规则引擎永远不会重评它们
+     * （「关闭恢复原行为」只对关闭后新发现的条目成立）；② 离线批筛
+     * （findPendingEvaluation）排除有任何存活判定行的 gid，判定层重评
+     * （findPendingJudgment）排除已评分行——两头都进不去，唯一消费路径是
+     * 重开判定层。
+     *
+     * ## 释放 = 硬删判定行 + 解除 seen 标记
+     *
+     * 删掉 judgment 来源、actedOn IS NULL、已评分、未软删的 triage 行，并删除
+     * 对应 (subscriptionId, gid) 的 seen 水位行。效果：列表窗口内的条目被
+     * refresh 重新发现、按规则引擎原链路重评重下载；窗口外的条目回到
+     * findPendingEvaluation 队列，离线批筛可覆盖。已入队（actedOn 非空）的行
+     * 不动——下载既成事实，判定记录保留可追溯性。
+     *
+     * 硬删而非软删：SubscriptionMetaCacheService.recordDecision 按 gid 命中即
+     * 跳过重记且不区分软删，软删残留会让离线批筛对同一条目无限重审；且这些
+     * 行的 score/verdict 反正可由元数据重算，删除不损失信息。
+     */
+    private fun releaseJudgmentBacklog() {
+        // 廉价探测先行：关闭期心跳每 10 分钟一次，无积压时只做一次 COUNT。
+        if (metaRepository.countJudgmentBacklog() <= 0L) return
+        val ruleIds = ruleRepository.findAll().map { it.id }
+        if (ruleIds.isEmpty()) return
+        val backlog = triageRepository.findBySubscriptionIdInAndDeletedFalse(ruleIds)
+            .filter { it.source == SOURCE_JUDGMENT && it.actedOn == null && it.score != null }
+        if (backlog.isEmpty()) return
+        val gids = backlog.map { it.gid }
+        for (row in backlog) {
+            triageRepository.delete(row)
+        }
+        // 解除 seen 标记：按行所属规则分组逐条删（仓库无按 (ruleId, gid) 删除的
+        // 派生方法；seen 行数按规则可控，只在确有积压时走这条路）。
+        for ((ruleId, ruleGids) in backlog.groupBy({ it.subscriptionId }, { it.gid })) {
+            if (ruleId == null) continue
+            val targets = ruleGids.toSet()
+            for (seen in seenRepository.findBySubscriptionId(ruleId)) {
+                if (seen.gid in targets) seenRepository.delete(seen)
+            }
+        }
+        logger.warn(
+            "判定层已关闭：释放判定时期积压 {} 条——删除 judgment 来源未入队判定行并解除 seen 标记，" +
+                "条目回流规则引擎重评（列表窗口内）或离线批筛（窗口外）：gids={}",
+            backlog.size, gids.take(BACKLOG_LOG_PREVIEW),
+        )
     }
 
     private companion object {
         const val DAY_MS = 24 * 60 * 60 * 1000L
+
+        /** 判定层行的 source 标记（写入与释放扫描共用同一常量）。 */
+        const val SOURCE_JUDGMENT = "judgment"
+
+        /** 积压释放日志的 gid 预览上限（防积压过大时全量刷屏）。 */
+        const val BACKLOG_LOG_PREVIEW = 20
     }
 }

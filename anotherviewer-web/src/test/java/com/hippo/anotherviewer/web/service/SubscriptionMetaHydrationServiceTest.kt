@@ -27,6 +27,7 @@ class SubscriptionMetaHydrationServiceTest {
     private val tagService = mock(GalleryTagService::class.java)
     private val availability = mock(EhAvailabilityService::class.java)
     private val serverConfig = mock(ServerConfigService::class.java)
+    private val budget = mock(SubscriptionBudgetService::class.java)
 
     private val service = SubscriptionMetaHydrationService(
         metaRepository = metaRepository,
@@ -111,5 +112,39 @@ class SubscriptionMetaHydrationServiceTest {
         assertEquals(0, service.hydrateOnce())
 
         verify(metaRepository, never()).findPendingDetail(PageRequest.of(0, 20))
+    }
+
+    private fun gatedService() = SubscriptionMetaHydrationService(
+        metaRepository = metaRepository,
+        lookupService = lookupService,
+        tagService = tagService,
+        availability = availability,
+        serverConfig = serverConfig,
+        budget = budget,
+    )
+
+    @Test
+    fun `rate-limited cooldown skips the hydration round`() {
+        val gated = gatedService()
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(budget.isRateLimited()).thenReturn(true)
+
+        assertEquals(0, gated.hydrateOnce())
+
+        verify(metaRepository, never()).findPendingDetail(PageRequest.of(0, 20))
+    }
+
+    @Test
+    fun `hydration proceeds once the cooldown is over`() {
+        val gated = gatedService()
+        `when`(availability.isBlocked()).thenReturn(false)
+        `when`(budget.isRateLimited()).thenReturn(false)
+        stubConfig()
+        `when`(metaRepository.findPendingDetail(PageRequest.of(0, 20)))
+            .thenReturn(PageImpl(emptyList()))
+
+        assertEquals(0, gated.hydrateOnce())
+
+        verify(metaRepository).findPendingDetail(PageRequest.of(0, 20))
     }
 }

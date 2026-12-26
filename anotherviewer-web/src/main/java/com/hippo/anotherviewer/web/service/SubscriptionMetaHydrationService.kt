@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   统一 client 并受 [com.hippo.anotherviewer.web.crawler.EhTrafficGovernor]
  *   的 3-5s/页节拍约束；
  * - EH DOWN 时整轮跳过；连续失败达到上限的行标 `failed`，不无限重试；
+ * - 限流冷却（2026-12-26 P2#4，与刷新路径同口径）：冷却期内心跳轮与补全轮
+ *   都直接跳过，不再持续打详情页；
  * - 独立单线程执行器：补全一批要 1-2 分钟，不能占住调度心跳线程。
  */
 @Service
@@ -39,6 +41,12 @@ class SubscriptionMetaHydrationService(
     private val tagService: GalleryTagService,
     private val availability: EhAvailabilityService,
     private val serverConfig: ServerConfigService,
+    /**
+     * 限流冷却门（2026-12-26 P2#4）：刷新链路撞 509/限流后 noteRateLimited 记的
+     * 冷却期。可空默认 = 依赖缺席时门不生效（governor/audit 同款可选依赖口径）；
+     * Spring 注入时恒为真实 bean。
+     */
+    private val budget: SubscriptionBudgetService? = null,
     private val audit: CrawlAuditLogger? = null,
 ) {
 
@@ -59,6 +67,12 @@ class SubscriptionMetaHydrationService(
     @Scheduled(fixedDelayString = "\${anotherviewer.subscription.detail.scan-interval-ms:60000}")
     fun hydrateTick() {
         if (!serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_DETAIL_ENABLED, false)) return
+        // 限流冷却门（2026-12-26 P2#4）：与 SubscriptionScheduler.periodicScan 的
+        // 刷新路径同口径——上游已回 509/限流时，详情页补全也不该继续打上游。
+        if (budget?.isRateLimited() == true) {
+            logger.debug("元数据补全跳过：限流冷却中")
+            return
+        }
         if (!running.compareAndSet(false, true)) return
         executor.execute {
             try {
@@ -98,6 +112,13 @@ class SubscriptionMetaHydrationService(
     fun hydrateOnce(): Int {
         if (availability.isBlocked()) {
             logger.info("元数据补全跳过：EH 当前不可用")
+            return 0
+        }
+        // 冷却门第二道（2026-12-26 P2#4）：心跳门到实际执行之间冷却可能刚开始；
+        // 手动触发同样受限——与刷新链路同口径（refreshRule 对每页都查
+        // budget.canFetch，不区分触发来源）。
+        if (budget?.isRateLimited() == true) {
+            logger.info("元数据补全跳过：限流冷却中")
             return 0
         }
         val batchSize = serverConfig.getLong(ServerConfigService.KEY_SUBSCRIPTION_DETAIL_BATCH_SIZE, 20L)
