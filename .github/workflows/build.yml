@@ -66,7 +66,10 @@ jobs:
       - name: Frontend gates (typecheck / vitest)
         run: |
           npm run typecheck --prefix web-frontend
-          npx vitest run --root web-frontend
+          # 走 package.json 的 test 脚本（vitest run），确保用 web-frontend/node_modules
+          # 里的本地 vitest + happy-dom；根目录没有 node_modules，npx vitest 会去
+          # npm 缓存现装一个最新版，缺 happy-dom 直接报 ERR_MODULE_NOT_FOUND。
+          npm test --prefix web-frontend
 
       - name: Publish test reports
         uses: actions/upload-artifact@v4
