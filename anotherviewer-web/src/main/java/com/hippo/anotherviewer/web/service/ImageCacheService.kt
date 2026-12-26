@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.Caffeine
 import com.github.benmanes.caffeine.cache.RemovalCause
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.CacheStatsResponse
+import com.hippo.anotherviewer.web.util.ThumbnailScaler
 import jakarta.annotation.PostConstruct
 import org.slf4j.LoggerFactory
 import org.springframework.scheduling.annotation.Scheduled
@@ -32,6 +33,8 @@ data class CacheClearOutcome(
  *   {cachePath}/enhanced/{galleryId}/{page}.{ext} — 处理管线直写派生
  *   {cachePath}/_url/{sha256}              — URL-keyed 条目（活路径：全部
  *     /proxy 流量经 urlKey=sha256 走它）
+ *   {cachePath}/_thumb/{sha256}            — 缩略图（w=）产物专用命名空间：
+ *     结构性豁免磁盘逐出（见 [cacheThumbnail]）
  */
 @Service
 class ImageCacheService(
@@ -44,6 +47,14 @@ class ImageCacheService(
         /** 默认内存层字节上限（64MB）；可经 anotherviewer.download.cache-memory-mb 调整。 */
         private const val DEFAULT_MAX_MEMORY_MB = 64L
         private const val URL_DIR = "_url"
+
+        /**
+         * 缩略图（w=）产物专用命名空间：结构性豁免磁盘逐出——写入序队列入队/
+         * 重建、深度驱逐扫描与队列驱逐删除点全部跳过本目录（用户原则：元数据
+         * 与缩略图需长期持久存储，不得逐出后按需回源重抓）。唯一例外是
+         * [clearCache]（管理员全清 = total reset）。
+         */
+        private const val THUMB_DIR = "_thumb"
 
         /**
          * P-S9：写入序候选队列软上限。队列是纯内存结构，条目仅在驱逐弹出或
@@ -187,6 +198,51 @@ class ImageCacheService(
 
     fun getOrFetch(url: String): ByteArray? = getCachedImage(url)
 
+    // ── thumbnail API（dedicated `_thumb/` namespace）──────────
+
+    /**
+     * 缩略图产物读取：专用 `_thumb/` 命名空间 → 旧版 `_url/` 兼容回退。
+     *
+     * 键派生与旧路径完全一致（`thumb:w{n}:{url}` 的 [urlKey]），故旧版落在
+     * `_url/` 下的缩略图仍按同一哈希可寻址。读序：
+     * 1. 内存层（key = urlKey(thumbKey)，与旧实现同口径）；
+     * 2. `{cachePath}/_thumb/{hash}` —— 新命名空间命中，直接服务；
+     * 3. `{cachePath}/_url/{hash}` —— 旧缩略图兼容命中（namespace 拆分前的
+     *    存量产物）：**原样服务、绝不改写或迁移**——它们仍受常规 `_url/`
+     *    逐出约束，直至同宽度请求重新回源并把产物重灌进 `_thumb/`。
+     *
+     * 内存层语义不变：缩略图的内存逐出照常允许（内存层不在本次改动范围）；
+     * 豁免的是磁盘持久化——`_thumb/` 产物永不被磁盘逐出。
+     */
+    fun getCachedThumbnail(url: String, width: Int): ByteArray? {
+        val key = urlKey(ThumbnailScaler.thumbnailCacheKey(url, width))
+        getFromMemory(key)?.let { return it }
+        getFromDisk(thumbDiskPath(key))?.let {
+            promoteToMemory(key, it)
+            return it
+        }
+        // Legacy compatibility: pre-split thumbnails live under `_url/` with the
+        // identical hash. Serve without migrating (see KDoc for the rationale).
+        return getFromDisk(urlDiskPath(key))?.also { promoteToMemory(key, it) }
+    }
+
+    /**
+     * 缩略图产物写入：**只**落专用 `_thumb/` 命名空间（绝不写 `_url/`）。
+     * 字节格式与旧版 `cacheImage(thumbKey, ...)` 写入完全一致（raw scaled
+     * bytes）；键派生同旧路径，新旧产物共享同一哈希空间。
+     *
+     * 计数/逐出口径：写入照走 [putToDisk]——字节/条目计入 diskSizeBytes/
+     * diskEntryCount（诚实指标）并可触发 [evictDiskIfNeeded]，但产物永不成为
+     * 删除候选：写入序队列（入队 + 重建）与深度驱逐扫描全部跳过 `_thumb/`。
+     * 全局上限在其余命名空间耗尽后仍被 `_thumb/` 字节顶破时，沿用既有放弃
+     * 语义（留待下次落盘/调度再试）——缩略图只是永不做删除候选。
+     */
+    fun cacheThumbnail(url: String, width: Int, data: ByteArray) {
+        val key = urlKey(ThumbnailScaler.thumbnailCacheKey(url, width))
+        putToMemory(key, data)
+        putToDisk(thumbDiskPath(key), data)
+    }
+
     // ── gallery/page-keyed API ─────────────────────────────────
 
     fun getCachedImageByKey(galleryId: Long, page: Int): ByteArray? {
@@ -228,6 +284,12 @@ class ImageCacheService(
 
     /**
      * Delete all cached images (memory + disk) for [galleryId].
+     *
+     * Never touches `_thumb/`: thumbnail keys are URL-keyed, not
+     * gallery-attributable (no gid → thumbnail mapping exists to delete by);
+     * legacy `_url/` thumbnails are untouched as well — this method only
+     * deletes the `{gid}/` subtree.
+     *
      * @return true if any data was removed.
      */
     fun clearGalleryCache(galleryId: Long): Boolean {
@@ -268,6 +330,10 @@ class ImageCacheService(
      *
      * 边删边修正磁盘计数（与 clearGalleryCache 同款）。调用方通常在覆写后紧接
      * `cacheImage(newUrl, freshBytes)` 重灌 URL 条目。
+     *
+     * `_thumb/` 与旧版 `_url/` 缩略图条目均不受影响：thumb 键按 URL 派生、
+     * 不可归属到 gid；[evictUrlEntry] 只哈希真实 sourceUrls（绝不是 thumb
+     * 键），故本方法结构上碰不到 `_thumb/`。
      *
      * @param apiPage 阅读端点口径的 0-based 页号（pageKey 同口径）。
      * @return true if any data was removed.
@@ -340,6 +406,11 @@ class ImageCacheService(
 
     /**
      * 清空内存 + 磁盘两级缓存，边删边计数。
+     *
+     * 管理员全清语义 = total reset：**包括 `_thumb/`**——缩略图命名空间的
+     * 结构性豁免只约束常规逐出路径，不约束管理员显式清缓存。删空后
+     * `_thumb/` 空壳由下方壳清理一并移除；计数按重扫结果 SET，壳存壳亡
+     * 两种结果下均与磁盘一致。
      *
      * @param handle 异步 Job 进度句柄（可选）：先 collectFiles 得 total，
      *   逐文件删除 processed++ 并上报 `progress("删除缓存文件", ...)`；
@@ -463,6 +534,12 @@ class ImageCacheService(
      *   ——因窗口上限而未入队的老文件（生产规模：比 5 万窗口更老）在此恢复
      *   驱逐资格。这是队列之外唯一的删除授权；对账本身依旧一个文件都不删。
      *
+     * `_thumb/` 结构性豁免：缩略图产物永不作删除候选——入队/重建不入队
+     * （[enqueueWriteCandidate] / [rebuildWriteOrderQueue] 过滤），队列弹出
+     * 删除点与深度驱逐扫描再各挡一道。全局上限在其余命名空间耗尽后仍被
+     * `_thumb/` 字节顶破时，沿用既有放弃语义（留待下次落盘/调度再试）——
+     * 缩略图只是永不做删除候选。
+     *
      * 并发约定：pollFirst 原子弹出（多个驱逐线程不会处理同一候选）；仅当
      * delete() 返回 true 才递减计数（重复路径条目 / 竞态下不双扣）。与旧实现
      * 一样按 best-effort 处理，微小竞态导致的字节口径漂移由对账收敛。
@@ -485,6 +562,9 @@ class ImageCacheService(
             }
             // 条目对应的文件已被 evictPage/覆写/外部删除 → 跳过并丢弃该条目。
             if (!candidate.isFile) continue
+            // Structural-exemption guard（defense in depth）：thumb 永不会入队；
+            // 万一将来某代码路径漏入，此拒绝删除。
+            if (isThumbFile(candidate)) continue
             val size = candidate.length()
             if (candidate.delete()) {
                 diskSizeBytes.addAndGet(-size)
@@ -521,6 +601,9 @@ class ImageCacheService(
      * （Windows 在用句柄等）→ 跳过，计数仅在删除成功时递减（与队列驱逐同
      * 口径）。频率被对账频控天然封顶（每窗口至多一轮）；被删文件的队列条目
      * 成为陈旧条目，由既有「弹出时按文件已不存在跳过」机制消化。
+     *
+     * `_thumb/` 豁免：扫描清单中位于缩略图专用命名空间的文件一律跳过
+     * （即使最旧且超限）——结构性豁免产物永不做删除候选。
      */
     private fun evictOldestFromScan(scanned: List<File>) {
         if (diskSizeBytes.get() <= maxDiskBytes) return
@@ -530,6 +613,7 @@ class ImageCacheService(
         for (file in ordered) {
             if (diskSizeBytes.get() <= maxDiskBytes) break
             if (!file.isFile) continue
+            if (isThumbFile(file)) continue // `_thumb/` structural exemption
             val size = file.length()
             if (file.delete()) {
                 diskSizeBytes.addAndGet(-size)
@@ -585,6 +669,10 @@ class ImageCacheService(
      * （与 clearCache 同款，只删空目录壳）。
      * 并发写入增量的归一口径与 [clearCache] 一致：以扫描时的磁盘实际为准，
      * 由此引入的微小漂移由下次对账收敛。
+     *
+     * `_thumb/` 计数口径：全树扫描天然计入缩略图字节/条目（诚实指标）；
+     * 删空的 `_thumb/` 空壳可被下方壳清理移除——计数按扫描结果 SET，壳存
+     * 壳亡两种结果下均与磁盘一致。对账绝不删文件的红线不变。
      *
      * @return 本轮全量扫描清单（供 [evictOldestFromScan] 作深度驱逐候选源）；
      *   null = 本轮被频控挡下（调用方应放弃本轮驱逐，留待下次落盘再试）。
@@ -669,8 +757,10 @@ class ImageCacheService(
      * 落盘成功后入写入序队列尾；超过软上限 [maxWriteQueueEntries] 时丢弃最老
      * 候选（内存封顶）。被丢弃的候选不再永久失去驱逐资格：对账校准证明真超限
      * 后由 [evictOldestFromScan] 兜底回收。
+     * `_thumb/` 缩略图不入队（结构性豁免，见 [THUMB_DIR]）。
      */
     private fun enqueueWriteCandidate(file: File) {
+        if (isThumbFile(file)) return // `_thumb/` structural exemption: never a queue candidate
         writeOrderQueue.addLast(file)
         if (writeQueueApproxSize.incrementAndGet() > maxWriteQueueEntries) {
             pollWriteCandidate()
@@ -725,7 +815,10 @@ class ImageCacheService(
         writeOrderQueue.clear()
         writeQueueApproxSize.set(0)
         val cap = maxWriteQueueEntries.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        files.sortedBy { it.lastModified() }
+        // `_thumb/` structural exemption：全树扫描（init/对账/clearCache）过滤
+        // 缩略图——与运行时入队口径一致。
+        files.filterNot { isThumbFile(it) }
+            .sortedBy { it.lastModified() }
             .takeLast(cap)
             .forEach { file ->
                 writeOrderQueue.addLast(file)
@@ -743,6 +836,17 @@ class ImageCacheService(
     private fun pageKey(galleryId: Long, page: Int): String = "$galleryId:$page"
 
     private fun urlDiskPath(hash: String): File = File(cacheDir, "$URL_DIR/$hash")
+
+    /** 缩略图产物磁盘路径：`{cachePath}/_thumb/{hash}`（hash = `thumb:w{n}:{url}` 的 urlKey）。 */
+    private fun thumbDiskPath(hash: String): File = File(cacheDir, "$THUMB_DIR/$hash")
+
+    /**
+     * [file] 是否位于专用 `_thumb/` 命名空间内（按路径组件前缀判定——
+     * `_thumb_backup` 等兄弟目录不会误中）。所有逐出资格路径以此谓词跳过
+     * 缩略图产物。
+     */
+    private fun isThumbFile(file: File): Boolean =
+        file.toPath().startsWith(File(cacheDir, THUMB_DIR).toPath())
 
     private fun pageDiskPath(galleryId: Long, page: Int, ext: String): File =
         File(cacheDir, "$galleryId/$page.$ext")

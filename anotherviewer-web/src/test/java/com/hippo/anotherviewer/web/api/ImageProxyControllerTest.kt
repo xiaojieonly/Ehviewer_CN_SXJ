@@ -562,10 +562,11 @@ class ImageProxyControllerTest {
         org.junit.jupiter.api.Assertions.assertEquals(100, decoded.width)
         org.junit.jupiter.api.Assertions.assertEquals(50, decoded.height, "高度按比例缩放")
 
-        // 全尺寸回填行为不变 + 缩放产物写入独立 w 键（不同宽度互不污染）。
+        // 全尺寸回填行为不变 + 缩放产物走 cacheThumbnail（只落 `_thumb/`，
+        // 结构性豁免磁盘逐出；不同宽度互不污染）。
         verify(imageCacheService).cacheImage(eq(url), argThatK<ByteArray> { it.contentEquals(full) })
-        verify(imageCacheService).cacheImage(
-            eq(ThumbnailScaler.thumbnailCacheKey(url, 100)),
+        verify(imageCacheService).cacheThumbnail(
+            eq(url), eq(100),
             argThatK<ByteArray> {
                 val img = ImageIO.read(ByteArrayInputStream(it))
                 img.width == 100 && img.height == 50
@@ -574,10 +575,56 @@ class ImageProxyControllerTest {
     }
 
     @Test
+    fun `proxyImage two different w values share one upstream fetch and write two _thumb products`() {
+        val url = "https://e-hentai.org/t/1001/cover.jpg"
+        val full = solidImageBytes("jpeg", 400, 200)
+        `when`(imageCacheService.getCachedImage(url)).thenReturn(null)
+        // getCachedThumbnail 对两个宽度默认 null（miss）→ 两请求都走在途合并路径。
+        val upstreamEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseUpstream = java.util.concurrent.CountDownLatch(1)
+        site = FakeSite { req ->
+            upstreamEntered.countDown()
+            releaseUpstream.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            cannedBytes(req, 200, "image/jpeg", full)
+        }
+        setUpClient(site)
+
+        fun perform(width: Int) = Thread {
+            try {
+                mockMvc.perform(get("/api/v1/image/proxy").param("url", url).param("w", "$width"))
+                    .andExpect(status().isOk)
+            } catch (e: Exception) {
+                throw RuntimeException(e)
+            }
+        }
+
+        val first = perform(100).apply { start() }
+        // upstreamEntered 触发 ⇒ 首个 future 已注册在途，第二个请求必然命中合并。
+        org.junit.jupiter.api.Assertions.assertTrue(upstreamEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        val second = perform(50).apply { start() }
+        Thread.sleep(200) // 等第二个请求进入 join 等待
+        releaseUpstream.countDown()
+        first.join(10_000)
+        second.join(10_000)
+
+        org.junit.jupiter.api.Assertions.assertEquals(1, site.callCount, "same url different widths must share one upstream fetch")
+        // 原尺寸回填一次 + 两个宽度各自独立缩放、各写一个 `_thumb/` 产物。
+        verify(imageCacheService).cacheImage(eq(url), argThatK<ByteArray> { it.contentEquals(full) })
+        verify(imageCacheService).cacheThumbnail(eq(url), eq(100), argThatK<ByteArray> {
+            val img = ImageIO.read(ByteArrayInputStream(it))
+            img.width == 100 && img.height == 50
+        })
+        verify(imageCacheService).cacheThumbnail(eq(url), eq(50), argThatK<ByteArray> {
+            val img = ImageIO.read(ByteArrayInputStream(it))
+            img.width == 50 && img.height == 25
+        })
+    }
+
+    @Test
     fun `proxyImage w serves a scaled cache hit without consulting the upstream or the full entry`() {
         val url = "https://e-hentai.org/t/1001/cover.jpg"
         val scaled = solidImageBytes("jpeg", 80, 60)
-        `when`(imageCacheService.getCachedImage(ThumbnailScaler.thumbnailCacheKey(url, 80))).thenReturn(scaled)
+        `when`(imageCacheService.getCachedThumbnail(url, 80)).thenReturn(scaled)
         site = FakeSite { cannedBytes(it, 200, "image/jpeg", ByteArray(0)) }
         setUpClient(site)
 
@@ -591,6 +638,7 @@ class ImageProxyControllerTest {
         org.junit.jupiter.api.Assertions.assertEquals(0, site.callCount, "缩放缓存命中绝不触发上游")
         verify(imageCacheService, never()).getCachedImage(url)
         verify(imageCacheService, never()).cacheImage(any(), any())
+        verify(imageCacheService, never()).cacheThumbnail(any(), anyInt(), any())
     }
 
     @Test
@@ -622,6 +670,7 @@ class ImageProxyControllerTest {
             bytesCaptor.allValues.all { it.contentEquals(full) },
             "回退路径写入缓存的仍是全尺寸字节"
         )
+        verify(imageCacheService, never()).cacheThumbnail(any(), anyInt(), any())
     }
 
     @Test
@@ -641,9 +690,8 @@ class ImageProxyControllerTest {
             "缩放失败回退原字节，绝不 4xx/5xx"
         )
         verify(imageCacheService).cacheImage(eq(url), any())
-        verify(imageCacheService, never()).cacheImage(
-            eq(ThumbnailScaler.thumbnailCacheKey(url, 100)), argThatK<ByteArray> { true }
-        )
+        // 缩放失败 → 回退原字节：同样不写任何 `_thumb/` 产物（既有语义保留）。
+        verify(imageCacheService, never()).cacheThumbnail(eq(url), eq(100), any())
     }
 
     @Test
@@ -755,7 +803,7 @@ class ImageProxyControllerTest {
 
         // 缩放缓存命中路径不碰任何存储——不过闸。
         val hitGate = RecordingGate(Int.MAX_VALUE)
-        `when`(imageCacheService.getCachedImage(ThumbnailScaler.thumbnailCacheKey(url, 80)))
+        `when`(imageCacheService.getCachedThumbnail(url, 80))
             .thenReturn(solidImageBytes("jpeg", 80, 60))
         mockMvc = buildMvc(gate = hitGate)
         mockMvc.perform(get("/api/v1/image/proxy").param("url", url).param("w", "80"))
@@ -1040,7 +1088,7 @@ class ImageProxyControllerTest {
 
         // w= 变体各自 ETag（thumb 键派生，与原尺寸互不命中）。
         val scaledKey = ThumbnailScaler.thumbnailCacheKey(url, 80)
-        `when`(imageCacheService.getCachedImage(scaledKey)).thenReturn(solidImageBytes("jpeg", 80, 60))
+        `when`(imageCacheService.getCachedThumbnail(url, 80)).thenReturn(solidImageBytes("jpeg", 80, 60))
         val scaledEtag = "W/\"$scaledKey\""
         mockMvc.perform(get("/api/v1/image/proxy").param("url", url).param("w", "80"))
             .andExpect(status().isOk)

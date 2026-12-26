@@ -196,9 +196,11 @@ class ImageProxyController(
         val thumbWidth = ThumbnailScaler.parseThumbnailWidth(w)
 
         // 缩放结果缓存命中（w 并入缓存键，不同宽度互不污染，原尺寸条目不动）。
+        // 读取走专用 `_thumb/` 命名空间（结构性豁免磁盘逐出），内含旧版
+        // `_url/` 存量缩略图的兼容回退——见 ImageCacheService.getCachedThumbnail。
         if (thumbWidth != null) {
             val scaledKey = ThumbnailScaler.thumbnailCacheKey(url, thumbWidth)
-            imageCacheService.getCachedImage(scaledKey)?.let { scaled ->
+            imageCacheService.getCachedThumbnail(url, thumbWidth)?.let { scaled ->
                 // P-S2: 缩放缓存命中路径的 304 判定（各 w= 变体各自 ETag）。
                 val etag = HttpCacheSupport.weakEtagForKey(scaledKey)
                 if (HttpCacheSupport.ifNoneMatchMatches(ifNoneMatch, etag)) {
@@ -319,8 +321,11 @@ class ImageProxyController(
 
     /**
      * V4 W1: 缩放 [source] 并把产物写入 `w` 派生缓存键（原尺寸条目保持不动）。
-     * 缩放不可能时（非 JPEG/PNG、动图 GIF、只放不缩、解码失败）原样返回，
-     * 且不写缩放缓存——后续同 w 请求再试一次，代价只是缓存字节的一次重解码。
+     * 产物落专用 `_thumb/` 命名空间（结构性豁免磁盘逐出；键派生同旧路径，
+     * 见 [ImageCacheService.cacheThumbnail]）。缩放不可能时（非 JPEG/PNG、
+     * 动图 GIF、只放不缩、解码失败）原样返回，**且不写任何缩略图产物**
+     * （既有语义保留：失败的缩放不留 `_thumb/` 条目）——后续同 w 请求再试
+     * 一次，代价只是缓存字节的一次重解码。
      *
      * P-S2: 成功响应补 `Cache-Control` + ETag——缩放成功用 `thumb:` 变体键派生
      * （各变体各自 ETag），回退原尺寸字节则用原尺寸键派生（响应字节即原字节）。
@@ -345,7 +350,8 @@ class ImageProxyController(
                     .header(HttpHeaders.CONTENT_TYPE, sourceMime)
                     .body(source)
             }
-        imageCacheService.cacheImage(ThumbnailScaler.thumbnailCacheKey(url, width), scaled.bytes)
+        // 缩略图产物只落 `_thumb/`（结构性豁免磁盘逐出）；etag 仍按 thumb 键派生。
+        imageCacheService.cacheThumbnail(url, width, scaled.bytes)
         val etag = HttpCacheSupport.weakEtagForKey(ThumbnailScaler.thumbnailCacheKey(url, width))
         if (HttpCacheSupport.ifNoneMatchMatches(ifNoneMatch, etag)) {
             return HttpCacheSupport.notModified(etag, PROXY_CACHE_CONTROL)
