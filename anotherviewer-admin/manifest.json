@@ -1,0 +1,30 @@
+{
+  "name": "anotherviewer-admin",
+  "version": "1.0.0",
+  "requires": {
+    "cockpit": "265"
+  },
+  "menu": {
+    "index": {
+      "label": "AnotherViewer 管理",
+      "order": 80,
+      "keywords": [
+        { "matches": ["anotherviewer", "anotherviewer", "漫画", "gallery", "web"] }
+      ],
+      "docs": [
+        {
+          "label": "AnotherViewer 管理文档",
+          "url": "#"
+        }
+      ]
+    },
+    "logs": {
+      "label": "AnotherViewer 日志",
+      "order": 81,
+      "keywords": [
+        { "matches": ["log", "journal", "日志", "anotherviewer"] }
+      ]
+    }
+  },
+  "preload": ["index", "logs"]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "anotherviewer-admin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AnotherViewer server management Cockpit plugin: systemd service, JVM memory, data directory, service user, logs, app settings.",
+  "license": "UNLICENSED"
+}

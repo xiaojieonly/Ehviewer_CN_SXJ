@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html id="anotherviewer-admin-index" lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>AnotherViewer 管理</title>
+  <meta name="description" content="AnotherViewer 服务器管理面板（Cockpit 插件）" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="style.css" />
+  <link href="../../static/branding.css" rel="stylesheet" />
+  <script src="../base1/cockpit.js"></script>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-left">
+    <span class="brand">AnotherViewer 管理</span>
+    <span id="svc-badge" class="badge badge-gray">未知</span>
+    <span id="svc-uptime" class="uptime"></span>
+  </div>
+  <nav class="topbar-nav">
+    <a href="index.html" class="nav-active">服务管理</a>
+    <a href="logs.html">日志</a>
+  </nav>
+</div>
+
+<div id="banner" class="banner banner-error hidden"></div>
+
+<main class="grid">
+
+  <!-- 服务状态 -->
+  <section class="card">
+    <h2>服务状态 <span class="card-sub">anotherviewer-web.service · systemd 与应用健康三源合并（规格 §5.5）</span></h2>
+    <p id="svc-hint" class="hint"></p>
+    <dl class="kv">
+      <dt>ActiveState</dt><dd id="st-active" class="mono">—</dd>
+      <dt>SubState</dt><dd id="st-sub" class="mono">—</dd>
+      <dt>MainPID</dt><dd id="st-pid" class="mono">—</dd>
+      <dt>服务用户</dt><dd id="st-user" class="mono">—</dd>
+      <dt>服务端口</dt><dd id="st-port" class="mono">—</dd>
+      <dt>工作目录</dt><dd id="st-wd" class="mono">—</dd>
+      <dt>应用健康</dt><dd id="st-health">尚未获取</dd>
+    </dl>
+    <div class="btn-row">
+      <button id="btn-start" class="btn primary" type="button">启动</button>
+      <button id="btn-stop" class="btn" type="button">停止</button>
+      <button id="btn-restart" class="btn" type="button">重启</button>
+      <button id="btn-kill9" class="btn danger" type="button" title="SIGKILL，仅在优雅停止无效时使用">强制终止</button>
+    </div>
+  </section>
+
+  <!-- 内存（-Xmx） -->
+  <section class="card">
+    <h2>内存（-Xmx） <span class="card-sub">JVM 堆参数（规格 §5.3）与 cgroup 上限联动</span></h2>
+    <dl class="kv">
+      <dt>-Xms</dt><dd id="mem-xms-val" class="mono">未设置</dd>
+      <dt>-Xmx</dt><dd id="mem-xmx-val" class="mono">未设置</dd>
+      <dt>当前 RSS</dt><dd id="mem-rss-val" class="mono">—</dd>
+      <dt>MemoryHigh</dt><dd id="mem-high-val" class="mono">—</dd>
+      <dt>MemoryMax</dt><dd id="mem-max-val" class="mono">—</dd>
+      <dt>主机总内存</dt><dd id="mem-total-val" class="mono">—</dd>
+      <dt>主机可用</dt><dd id="mem-avail-val" class="mono">—</dd>
+    </dl>
+    <div id="mem-warn" class="warn-box hidden"></div>
+    <fieldset class="cfg">
+      <form id="mem-form">
+        <div class="form-row">
+          <label for="mem-xmx-preset">-Xmx 预设</label>
+          <select id="mem-xmx-preset">
+            <option value="">请选择…</option>
+            <option value="512m">512m</option>
+            <option value="1g">1g</option>
+            <option value="2g">2g</option>
+            <option value="4g">4g</option>
+            <option value="8g">8g</option>
+            <option value="custom">自定义…</option>
+          </select>
+        </div>
+        <div id="mem-custom-row" class="form-row hidden">
+          <label>自定义 -Xmx</label>
+          <span>
+            <input id="mem-custom-num" type="number" min="256" step="1" style="width:96px" />
+            <select id="mem-custom-unit">
+              <option value="m">m</option>
+              <option value="g">g</option>
+            </select>
+          </span>
+        </div>
+        <div class="form-row">
+          <label for="mem-xms">-Xms（可选）</label>
+          <input id="mem-xms" type="text" placeholder="如 512m；留空保持当前" style="width:200px" />
+        </div>
+        <p class="hint">修改 JVM 参数需重启服务后生效（规格 §9）。若新 -Xmx 超过 MemoryHigh，将同步上调 MemoryHigh/MemoryMax（以主机内存为上限）。</p>
+        <div id="mem-msg" class="form-msg"></div>
+        <div class="btn-row">
+          <button id="mem-submit" class="btn primary" type="submit">应用内存设置</button>
+        </div>
+      </form>
+    </fieldset>
+  </section>
+
+  <!-- 数据目录 -->
+  <section class="card">
+    <h2>数据目录 <span class="card-sub">三源交叉核对（规格 §5.2）与迁移</span></h2>
+    <table class="src-table">
+      <thead><tr><th>来源</th><th>路径</th></tr></thead>
+      <tbody id="dd-sources"></tbody>
+    </table>
+    <p id="dd-consistency" class="hint"></p>
+    <fieldset class="cfg">
+      <form id="dd-form">
+        <div class="form-row">
+          <label for="dd-newpath">新目录</label>
+          <input id="dd-newpath" type="text" class="grow" placeholder="/绝对路径（不支持空格）" />
+        </div>
+        <div class="form-row checkbox-row">
+          <input id="dd-migrate" type="checkbox" checked />
+          <label for="dd-migrate">迁移现有数据（rsync -a，无 rsync 时回退 cp -a）</label>
+        </div>
+        <p id="dd-migrate-note" class="hint"></p>
+        <p class="hint">将写入 drop-in 91-data-dir.conf（Environment=ANOTHERVIEWER_DATA_DIR 与 ReadWritePaths）；文件名以 91- 开头，不影响既有 10-proxy.conf。</p>
+        <div id="dd-msg" class="form-msg"></div>
+        <div class="btn-row">
+          <button id="dd-submit" class="btn primary" type="submit">应用数据目录</button>
+        </div>
+      </form>
+    </fieldset>
+  </section>
+
+  <!-- 服务用户 -->
+  <section class="card">
+    <h2>服务用户 <span class="card-sub">systemd User/Group（规格 §5.1）</span></h2>
+    <dl class="kv">
+      <dt>当前</dt><dd id="user-current" class="mono">—</dd>
+    </dl>
+    <fieldset class="cfg">
+      <form id="user-form">
+        <div class="form-row">
+          <label for="user-new">新用户</label>
+          <input id="user-new" type="text" placeholder="如 anotherviewer；留空保持不变" style="width:220px" />
+        </div>
+        <div class="form-row">
+          <label for="user-newgroup">新用户组</label>
+          <input id="user-newgroup" type="text" placeholder="留空则使用该用户的主组" style="width:220px" />
+        </div>
+        <p class="hint">写入 drop-in 92-user.conf（User=/Group=），递归 chown 数据目录，并在重启后核验进程 UID/GID。</p>
+        <div id="user-msg" class="form-msg"></div>
+        <div class="btn-row">
+          <button id="user-submit" class="btn primary" type="submit">应用服务用户</button>
+        </div>
+      </form>
+    </fieldset>
+  </section>
+
+  <!-- 快速指标 -->
+  <section class="card">
+    <h2>快速指标 <span class="card-sub">只读 · /api/v1/metrics/dashboard 与 /api/v1/metrics</span></h2>
+    <div id="metrics-body"></div>
+    <p id="metrics-note" class="hint"></p>
+  </section>
+
+  <!-- 应用设置（规格 §9 覆盖项：应用内配置管理） -->
+  <section id="settings-card" class="card card-wide">
+    <h2>应用设置 <span class="card-sub">GET/PUT /api/v1/settings · Bearer 令牌 · 热配置项保存后立即生效</span></h2>
+    <p class="hint">令牌仅保存在本浏览器 localStorage（键 av-admin-token），不写入模块代码或仓库。密码类字段（代理密码、处理服务令牌）为只写字段，不在本面板显示或编辑。</p>
+
+    <div>
+      <div class="section-label">连接与认证</div>
+      <div class="form-row">
+        <label for="set-server">服务器地址</label>
+        <input id="set-server" type="text" class="grow" placeholder="默认 http://127.0.0.1:&lt;检测端口&gt;，可覆盖为完整地址" />
+      </div>
+      <div class="form-row">
+        <label for="set-token">Bearer 令牌</label>
+        <input id="set-token" type="password" class="grow" placeholder="粘贴 API 令牌，或点击下方「登录获取令牌」" />
+      </div>
+      <div class="form-row">
+        <label>账号登录</label>
+        <span>
+          <input id="set-username" type="text" placeholder="用户名" style="width:140px" />
+          <input id="set-password" type="password" placeholder="密码" style="width:140px" />
+          <button id="btn-set-login" class="btn" type="button">登录获取令牌</button>
+        </span>
+      </div>
+      <div class="btn-row">
+        <button id="btn-set-test" class="btn" type="button">测试连接</button>
+        <button id="btn-set-load" class="btn" type="button">读取配置</button>
+        <button id="btn-set-clear" class="btn" type="button">清除令牌</button>
+        <span id="set-token-state" class="hint"></span>
+      </div>
+      <div id="set-conn-msg" class="form-msg"></div>
+    </div>
+
+    <div id="set-form-wrap" class="hidden">
+      <div id="set-fields"></div>
+      <div id="set-msg" class="form-msg"></div>
+      <div class="btn-row">
+        <button id="btn-set-save" class="btn primary" type="button">保存变更</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 操作日志 -->
+  <section class="card card-wide">
+    <h2>操作日志 <span class="card-sub">本页面写操作的执行记录（最多保留 15 条）</span></h2>
+    <div id="ops-list"></div>
+  </section>
+
+</main>
+
+<div id="modal-root" class="modal-overlay hidden">
+  <div id="modal-box" class="modal"></div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

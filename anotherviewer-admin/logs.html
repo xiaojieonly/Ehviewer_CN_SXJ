@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html id="anotherviewer-admin-logs" lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>AnotherViewer 日志</title>
+  <meta name="description" content="AnotherViewer 服务日志（journald 只读）" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="style.css" />
+  <link href="../../static/branding.css" rel="stylesheet" />
+  <script src="../base1/cockpit.js"></script>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-left">
+    <span class="brand">AnotherViewer 管理</span>
+  </div>
+  <nav class="topbar-nav">
+    <a href="index.html">服务管理</a>
+    <a href="logs.html" class="nav-active">日志</a>
+  </nav>
+</div>
+
+<main style="padding:14px 18px 24px">
+  <div class="card">
+    <h2>服务日志 <span class="card-sub">journald 只读 · journalctl -u anotherviewer-web（规格 §5.4）</span></h2>
+
+    <div class="log-toolbar">
+      <div class="log-tabs">
+        <button id="btn-live" class="btn active" type="button">实时跟随</button>
+        <button id="btn-query" class="btn" type="button">执行查询</button>
+        <button id="btn-clear" class="btn" type="button">清空</button>
+      </div>
+      <div class="log-tabs">
+        <label class="checkbox-row" style="margin:0">
+          <input id="chk-autoscroll" type="checkbox" checked />
+          <span>自动滚动</span>
+        </label>
+        <button id="btn-export-log" class="btn" type="button">导出 .log</button>
+        <button id="btn-export-jsonl" class="btn" type="button">导出 .jsonl</button>
+      </div>
+    </div>
+
+    <div class="log-toolbar">
+      <span class="hint" style="margin:0">查询参数（作用于「执行查询」）：</span>
+      <input id="log-since" type="text" placeholder="起始时间，如 2小时前 / 2026-12-26 10:00" style="width:210px" />
+      <input id="log-until" type="text" placeholder="结束时间，可留空" style="width:190px" />
+      <select id="log-priority">
+        <option value="all">级别：全部</option>
+        <option value="debug">最低 debug</option>
+        <option value="info">最低 info</option>
+        <option value="warning">最低 warning</option>
+        <option value="err">最低 err</option>
+      </select>
+      <input id="log-lines" type="number" min="1" max="5000" value="500" style="width:90px" title="最大行数（-n）" />
+      <input id="log-keyword" type="text" class="grow" placeholder="关键字过滤（实时与查询均生效，不区分大小写）" />
+      <input id="log-event" type="text" placeholder="事件名过滤，如 download.task" style="width:190px" />
+    </div>
+
+    <div class="log-toolbar">
+      <span class="hint" style="margin:0">级别过滤：</span>
+      <label class="checkbox-row" style="margin:0"><input id="chk-ERROR" type="checkbox" checked /><span class="ll-lvl lvl-ERROR">ERROR</span></label>
+      <label class="checkbox-row" style="margin:0"><input id="chk-WARN" type="checkbox" checked /><span class="ll-lvl lvl-WARN">WARN</span></label>
+      <label class="checkbox-row" style="margin:0"><input id="chk-INFO" type="checkbox" checked /><span class="ll-lvl lvl-INFO">INFO</span></label>
+      <label class="checkbox-row" style="margin:0"><input id="chk-DEBUG" type="checkbox" checked /><span class="ll-lvl lvl-DEBUG">DEBUG</span></label>
+      <span id="log-count" class="hint" style="margin:0"></span>
+    </div>
+
+    <div id="log-view" class="log-view"></div>
+    <div id="log-status" class="log-status"><span id="log-status-text">准备中…</span><span id="log-status-error" class="st-error"></span></div>
+  </div>
+</main>
+
+<script type="module" src="logs.js"></script>
+</body>
+</html>
