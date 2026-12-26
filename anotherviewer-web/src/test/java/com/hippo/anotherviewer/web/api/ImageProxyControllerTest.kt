@@ -1099,4 +1099,68 @@ class ImageProxyControllerTest {
         org.junit.jupiter.api.Assertions.assertEquals(etag, notModified.headers.getFirst("ETag"))
         org.junit.jupiter.api.Assertions.assertEquals("max-age=60", notModified.headers.getFirst("Cache-Control"))
     }
+
+    // ------------------------------------------------------------------
+    // P1-fix D: Content-Type 口径一致性（缓存命中路径魔数嗅探）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `proxy cache hit content-type follows the bytes instead of a hardcoded jpeg`() {
+        val pngUrl = "https://e-hentai.org/t/6001/cover.png"
+        `when`(imageCacheService.getCachedImage(pngUrl)).thenReturn(solidImageBytes("png", 60, 40))
+        val jpgUrl = "https://e-hentai.org/t/6002/cover.jpg"
+        `when`(imageCacheService.getCachedImage(jpgUrl)).thenReturn(solidImageBytes("jpeg", 60, 40))
+        val oddUrl = "https://e-hentai.org/t/6003/raw.bin"
+        `when`(imageCacheService.getCachedImage(oddUrl)).thenReturn(byteArrayOf(1, 2, 3))
+        site = FakeSite { canned(it, 200, "image/jpeg", "") }
+        setUpClient(site)
+
+        // PNG 缓存条目命中 → image/png（旧行为硬编码 image/jpeg——同一条目
+        // 首次 fetch-on-miss 返回 png、命中时返回 jpeg 的不一致在此闭合）。
+        mockMvc.perform(get("/api/v1/image/proxy").param("url", pngUrl))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Content-Type", "image/png"))
+        // JPEG 字节 → image/jpeg（口径不变）。
+        mockMvc.perform(get("/api/v1/image/proxy").param("url", jpgUrl))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Content-Type", "image/jpeg"))
+        // 不可识别字节 → 回退 image/jpeg（绝不谎报具体类型）。
+        mockMvc.perform(get("/api/v1/image/proxy").param("url", oddUrl))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Content-Type", "image/jpeg"))
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, site.callCount)
+        verify(imageCacheService, never()).cacheImage(any(), any())
+    }
+
+    @Test
+    fun `proxy w fallback to original png bytes reports png content-type`() {
+        val url = "https://e-hentai.org/t/6004/cover.png"
+        `when`(imageCacheService.getCachedImage(url)).thenReturn(solidImageBytes("png", 60, 40))
+        site = FakeSite { canned(it, 200, "image/jpeg", "") }
+        setUpClient(site)
+
+        // w=100 ≥ 原宽 60 → 只缩不放 → serveScaledOrOriginal 回退原字节，
+        // sourceMime 应为嗅探所得 image/png（旧行为硬编码 jpeg）。
+        mockMvc.perform(get("/api/v1/image/proxy").param("url", url).param("w", "100"))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Content-Type", "image/png"))
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, site.callCount)
+    }
+
+    @Test
+    fun `page byte cache hit content-type sniffs the bytes`() {
+        `when`(imageCacheService.findCachedPageFile(777L, 0)).thenReturn(null)
+        `when`(imageCacheService.getCachedImageByKey(777L, 0)).thenReturn(solidImageBytes("png", 30, 20))
+        site = FakeSite { canned(it, 200, "image/jpeg", "") }
+        setUpClient(site)
+
+        // 阅读端点内存层字节命中 → 嗅探真实类型（旧行为硬编码 jpeg）。
+        mockMvc.perform(get("/api/v1/image/777/0"))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Content-Type", "image/png"))
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, site.callCount)
+    }
 }

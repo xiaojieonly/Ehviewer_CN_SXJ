@@ -63,6 +63,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   optional `w` thumbnail-width parameter: scaled variants are cached under
  *   a `w`-derived key and any invalid/unscaleable case falls back to the
  *   original bytes (never 4xx). See [ThumbnailScaler] for the contract.
+ *
+ * P1-fix D: Content-Type 口径统一——缓存命中路径（/proxy 原尺寸命中、w= 变体
+ * 回退、阅读端点字节命中）不再硬编码 image/jpeg，改为魔数嗅探
+ * [sniffContentType]（无法识别回退 image/jpeg）；fetch-on-miss 维持上游声明头
+ * （真实图片下两种口径一致）。
  * - `GET /api/v1/image/cache/status`, `POST /api/v1/image/cache/clear`.
  *
  * W3-P 存储形态自适应（设计定稿 §二）：所有页 serve（阅读端点含上游拉取、
@@ -127,6 +132,13 @@ class ImageProxyController(
             "webp" to "image/webp",
             "gif" to MediaType.IMAGE_GIF_VALUE,
         )
+
+        /** P1-fix D: 缓存命中路径统一 Content-Type 嗅探的魔数签名（覆盖面与 [IMAGE_MIME_BY_EXT] 对齐）。 */
+        private val JPEG_MAGIC = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+        private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        private val GIF_MAGIC = "GIF8".toByteArray()
+        private val RIFF_MAGIC = "RIFF".toByteArray()
+        private val WEBP_MAGIC = "WEBP".toByteArray()
     }
 
     private val okHttpClient get() = sessionManager.okHttpClient
@@ -194,7 +206,8 @@ class ImageProxyController(
                 }
                 return ResponseEntity.ok()
                     .proxyCacheHeaders(etag)
-                    .header(HttpHeaders.CONTENT_TYPE, ThumbnailScaler.sniffMime(scaled) ?: MediaType.IMAGE_JPEG_VALUE)
+                    // P1-fix D: 缩放命中字节必为 jpeg/png 重编码产物，统一走魔数嗅探。
+                    .header(HttpHeaders.CONTENT_TYPE, sniffContentType(scaled))
                     .body(scaled)
             }
         }
@@ -209,10 +222,13 @@ class ImageProxyController(
                 }
                 return ResponseEntity.ok()
                     .proxyCacheHeaders(etag)
-                    .header(HttpHeaders.CONTENT_TYPE, MediaType.IMAGE_JPEG_VALUE)
+                    // P1-fix D: 原尺寸缓存命中不再硬编码 jpeg——同一条 PNG 缓存条目
+                    // 首次 fetch-on-miss 返回 png、命中时曾返回 jpeg 的不一致在此闭合。
+                    .header(HttpHeaders.CONTENT_TYPE, sniffContentType(cached))
                     .body(cached)
             }
-            return serveScaledOrOriginal(cached, MediaType.IMAGE_JPEG_VALUE, url, thumbWidth, ifNoneMatch)
+            // P1-fix D: 缩放失败回退原字节时的 sourceMime 同样嗅探（png 源不再谎报 jpeg）。
+            return serveScaledOrOriginal(cached, sniffContentType(cached), url, thumbWidth, ifNoneMatch)
         }
 
         // W3 R4-13 fetch-on-miss (acceptance addition for the Tier-2 thumbnail
@@ -443,7 +459,8 @@ class ImageProxyController(
         }
         val cached = imageCacheService.getCachedImageByKey(galleryId, page)
         if (cached != null) {
-            return serveBytes(cached, MediaType.IMAGE_JPEG_VALUE, range)
+            // P1-fix D: 字节命中（内存层）同样嗅探真实类型，不再硬编码 jpeg。
+            return serveBytes(cached, sniffContentType(cached), range)
         }
 
         // 1.5. App-pushed download fallback: downloads/<gid>/%04d.<ext> (1-based).
@@ -975,6 +992,28 @@ class ImageProxyController(
             "image/webp" -> "webp"
             "image/gif" -> "gif"
             else -> "jpg"
+        }
+    }
+
+    /**
+     * P1-fix D: 缓存命中路径的统一 Content-Type 口径——魔数嗅探（覆盖面与
+     * [IMAGE_MIME_BY_EXT] 对齐：jpeg/png/gif/webp），无法识别回退 image/jpeg
+     * （与旧硬编码口径一致，绝不谎报具体类型）。
+     *
+     * 只服务「缓存字节命中」路径：fetch-on-miss 维持上游声明的 Content-Type
+     * 头（真实图片下嗅探与头一致）；文件命中走 [IMAGE_MIME_BY_EXT] 扩展名
+     * 映射，不经过本函数。
+     */
+    private fun sniffContentType(bytes: ByteArray): String {
+        fun ByteArray.startsWithMagic(magic: ByteArray): Boolean =
+            size >= magic.size && magic.indices.all { this[it] == magic[it] }
+        return when {
+            bytes.startsWithMagic(JPEG_MAGIC) -> MediaType.IMAGE_JPEG_VALUE
+            bytes.startsWithMagic(PNG_MAGIC) -> MediaType.IMAGE_PNG_VALUE
+            bytes.startsWithMagic(GIF_MAGIC) -> MediaType.IMAGE_GIF_VALUE
+            bytes.size >= 12 && bytes.startsWithMagic(RIFF_MAGIC) &&
+                bytes.copyOfRange(8, 12).contentEquals(WEBP_MAGIC) -> "image/webp"
+            else -> MediaType.IMAGE_JPEG_VALUE
         }
     }
 
