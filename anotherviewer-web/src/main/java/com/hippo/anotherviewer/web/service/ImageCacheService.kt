@@ -446,6 +446,8 @@ class ImageCacheService(
     private fun evictDiskIfNeeded() {
         if (diskSizeBytes.get() <= maxDiskBytes) return
 
+        var evictedFiles = 0
+        var evictedBytes = 0L
         while (diskSizeBytes.get() > maxDiskBytes) {
             val candidate = pollWriteCandidate() ?: run {
                 // 队列耗尽仍超限 → 频控全量对账（P1-1：只校准计数器 + 重建
@@ -463,10 +465,23 @@ class ImageCacheService(
             if (candidate.delete()) {
                 diskSizeBytes.addAndGet(-size)
                 diskEntryCount.decrementAndGet()
+                evictedFiles++
+                evictedBytes += size
                 // 任务B：删文件后顺带清理空目录壳（顶层 {gid}/ 等；写路径
                 // mkdirs 会重建误删的壳）。
                 cleanupEmptyShell(candidate.parentFile)
             }
+        }
+        // P2 可观测性：驱逐删除是破坏性操作，此前全程静默（生产首清
+        // 35G→11G 无任何日志行可查）。每轮实际发生删除时记一行 INFO。
+        if (evictedFiles > 0) {
+            logger.info(
+                "ImageCache queue eviction: removed {} file(s), freed {} MB; disk {} MB / limit {} MB",
+                evictedFiles,
+                Math.round(evictedBytes * 10.0 / (1024 * 1024)) / 10.0,
+                diskSizeBytes.get() / (1024 * 1024),
+                maxDiskBytes / (1024 * 1024),
+            )
         }
     }
 
@@ -486,6 +501,8 @@ class ImageCacheService(
     private fun evictOldestFromScan(scanned: List<File>) {
         if (diskSizeBytes.get() <= maxDiskBytes) return
         val ordered = scanned.sortedWith(compareBy({ it.lastModified() }, { it.absolutePath }))
+        var deletedFiles = 0
+        var freedBytes = 0L
         for (file in ordered) {
             if (diskSizeBytes.get() <= maxDiskBytes) break
             if (!file.isFile) continue
@@ -493,8 +510,20 @@ class ImageCacheService(
             if (file.delete()) {
                 diskSizeBytes.addAndGet(-size)
                 diskEntryCount.decrementAndGet()
+                deletedFiles++
+                freedBytes += size
                 cleanupEmptyShell(file.parentFile)
             }
+        }
+        // P2 可观测性：与队列驱逐同口径——深度驱逐每轮实际删除时记一行。
+        if (deletedFiles > 0) {
+            logger.info(
+                "ImageCache deep eviction (over limit after reconcile): removed {} file(s), freed {} MB; disk {} MB / limit {} MB",
+                deletedFiles,
+                Math.round(freedBytes * 10.0 / (1024 * 1024)) / 10.0,
+                diskSizeBytes.get() / (1024 * 1024),
+                maxDiskBytes / (1024 * 1024),
+            )
         }
     }
 
