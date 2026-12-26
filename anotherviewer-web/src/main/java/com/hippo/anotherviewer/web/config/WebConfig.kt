@@ -22,6 +22,19 @@ class WebConfig(
         // through as the wildcard.
         val origins = corsOrigins.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         val patterns = if (origins.contains("*")) listOf("*") else origins
+        // 伴随浏览器扩展（eh-cookie-sync）从 chrome-extension:// origin 发起
+        // fetch；解包扩展的 ID 随加载路径变化，故按 scheme 通配而非硬编码 ID。
+        // 仅放行两个低敏感端点（Cookie 导入 + 公开状态探测），/api/** 其余
+        // 端点保持回环白名单不变。CorsRegistry 按注册顺序首个匹配生效，
+        // 故窄映射必须先于宽映射注册。
+        val extensionPatterns = (patterns + "chrome-extension://*").toTypedArray()
+        for (path in listOf("/api/v1/auth/eh-cookies", "/api/v1/auth/status")) {
+            registry.addMapping(path)
+                .allowedOriginPatterns(*extensionPatterns)
+                .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
+                .allowedHeaders("*")
+                .allowCredentials(true)
+        }
         registry.addMapping("/api/**")
             .allowedOriginPatterns(*patterns.toTypedArray())
             .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
