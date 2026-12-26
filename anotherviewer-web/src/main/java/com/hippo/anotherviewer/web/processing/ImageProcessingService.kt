@@ -5,6 +5,7 @@ import com.hippo.anotherviewer.web.processing.ep.EpException
 import com.hippo.anotherviewer.web.processing.providers.ProcessingProviderCatalog
 import com.hippo.anotherviewer.web.service.DownloadDirIndex
 import com.hippo.anotherviewer.web.service.GalleryLookupService
+import com.hippo.anotherviewer.web.service.ImageCacheService
 import com.hippo.anotherviewer.web.service.SqliteLockRetry
 import kotlinx.coroutines.*
 import org.slf4j.LoggerFactory
@@ -13,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Service
 import org.springframework.transaction.support.TransactionSynchronizationManager
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -56,7 +58,13 @@ class ImageProcessingService(
      * 配置驱动的处理能力目录（providers 包 registry 实现）；null = 未装配目录，
      * 沿用 Spring 注入的 [processors]（旧测试/旧装配路径行为不变）。
      */
-    private val catalog: ProcessingProviderCatalog? = null
+    private val catalog: ProcessingProviderCatalog? = null,
+    /**
+     * NEW-1：磁盘缓存计数门面——enhanced 直写登记入写入序队列与计数器
+     * （[ImageCacheService.registerDirectWrite]）；null = 未装配（旧测试
+     * 路径），直写行为不变（只影响计数，不阻断处理）。
+     */
+    private val imageCache: ImageCacheService? = null
 ) : DisposableBean {
     private val logger = LoggerFactory.getLogger(ImageProcessingService::class.java)
 
@@ -329,12 +337,29 @@ class ImageProcessingService(
                 // Honor the configured outputPath: write the enhanced image to
                 // {cachePath}/enhanced/{galleryId}/{page}.{format} so the image
                 // endpoint can serve it via ?enhanced=1.
-                val resultPath = processor.process(inputPath, options)
                 val outputPath = outputDir.resolve("$page.${options.outputFormat}")
+                // NEW-1：直写前快照（0 = 不存在）——处理器契约允许直写
+                // outputPath（resultPath == outputPath），快照必须在 process()
+                // 之前取；供 registerDirectWrite 做条目/字节差校准（previous
+                // == 0 → 新条目 +1；覆写 → 仅字节差，不重复登记）。
+                val preWriteSizeBytes = runCatching {
+                    if (Files.exists(outputPath)) Files.size(outputPath) else 0L
+                }.getOrDefault(0L)
+                val resultPath = processor.process(inputPath, options)
                 if (resultPath != outputPath) {
                     Files.deleteIfExists(outputPath)
                     Files.copy(resultPath, outputPath)
                 }
+                // NEW-1：直写登记入缓存计数（入写入序队列尾 + 计数增量 +
+                // 驱逐检查）；null = 未装配（旧测试路径），跳过。best-effort：
+                // 登记失败仅告警，绝不阻断处理。
+                runCatching { imageCache?.registerDirectWrite(File(outputPath.toString()), preWriteSizeBytes) }
+                    .onFailure {
+                        logger.warn(
+                            "Enhanced direct-write cache registration failed (best-effort): {}: {}",
+                            outputPath, it.message
+                        )
+                    }
                 // 临时产物清理（EntryPointProcessor 契约：process 返回的 Path 生命周期
                 // 归调用方）。守卫：resultPath 即 outputPath（处理器直写产物位）或即
                 // inputPath（Noop 同扩展名原路径返回）时绝不删——防误删源图。

@@ -7,11 +7,13 @@ import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.CacheStatsResponse
 import jakarta.annotation.PostConstruct
 import org.slf4j.LoggerFactory
+import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Service
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 /** 全量清缓存结果：removed = 实际删除文件数，total = 清前磁盘文件数。 */
 data class CacheClearOutcome(
@@ -58,6 +60,16 @@ class ImageCacheService(
 
         /** P-S9：全量对账频控默认间隔（60s 内最多一次）。 */
         private const val DEFAULT_RECONCILE_MIN_INTERVAL_MS = 60_000L
+
+        /**
+         * NEW-3：真异常漂移阈值。对账时计数器与磁盘真相的字节差：|差| > 阈值
+         * → 真异常（计数 bug 领地：evictPage 先减后删不验成功、evict/覆写
+         * TOCTOU、生产 GB 级漂移）→ WARN；阈值内 → 常规校准（含正常队列耗尽
+         * 路径——50k+ 文件规模下属正常）→ INFO。256MB 远大于良性竞态（扫描
+         * 期间并发写入增量，KB~MB 级），远小于真异常。internal：供测试构造
+         * 边界场景引用。
+         */
+        internal const val DRIFT_WARN_THRESHOLD_BYTES = 256L * 1024 * 1024
     }
 
     private val maxMemoryEntries: Long get() = DEFAULT_MAX_MEMORY_ENTRIES
@@ -580,17 +592,65 @@ class ImageCacheService(
             if (lastReconcileAtNanos.compareAndSet(last, now)) break
         }
         reconcileCount.incrementAndGet()
-        logger.warn("Disk cache counter drift detected, reconciling counters on {}", cacheDir.absolutePath)
         // 扫描结果即真相：计数器直接对齐磁盘实际，一个文件都不删。
         val files = if (cacheDir.isDirectory) collectFiles(cacheDir) else emptyList()
-        diskSizeBytes.set(files.sumOf { it.length() })
-        diskEntryCount.set(files.size.toLong())
+        // NEW-3：日志移到扫描之后，级别按实际漂移量判定——此前无条件 WARN，
+        // 常规队列耗尽路径（50k+ 文件规模下属正常）每次对账都打 = 噪音。
+        val previousBytes = diskSizeBytes.get()
+        val previousEntries = diskEntryCount.get()
+        val actualBytes = files.sumOf { it.length() }
+        val actualEntries = files.size.toLong()
+        diskSizeBytes.set(actualBytes)
+        diskEntryCount.set(actualEntries)
         rebuildWriteOrderQueue(files)
+        // NEW-3：分级日志——|字节漂移| > 阈值 → 真异常 WARN；否则常规校准 INFO。
+        // 仅字节定级：驱逐按字节驱动（maxDiskBytes），条目漂移只影响展示统计。
+        val driftBytes = previousBytes - actualBytes
+        val driftEntries = previousEntries - actualEntries
+        val driftSummary = "counter was off by {} bytes / {} entries vs disk truth (now {} file(s), {} MB)"
+        if (abs(driftBytes) > DRIFT_WARN_THRESHOLD_BYTES) {
+            logger.warn(
+                "Disk cache counter drift anomaly reconciled on {}: $driftSummary",
+                cacheDir.absolutePath, driftBytes, driftEntries, actualEntries, actualBytes / (1024 * 1024),
+            )
+        } else {
+            logger.info(
+                "Disk cache reconciled on {}: $driftSummary",
+                cacheDir.absolutePath, driftBytes, driftEntries, actualEntries, actualBytes / (1024 * 1024),
+            )
+        }
         // 空目录清理（只删已无任何子项的目录壳；与 clearCache 同款）。
         cacheDir.listFiles()
             ?.filter { it.isDirectory && (it.listFiles()?.isEmpty() != false) }
             ?.forEach { it.delete() }
         return files
+    }
+
+    /**
+     * NEW-2：周期性对账触发——队列耗尽触发点（[evictDiskIfNeeded]）在 50k
+     * 写入序队列未装满时永不触发（生产实测队列 11054 ≪ 50k 帽），漂移收敛
+     * 长期悬空：计数器与真实磁盘系统性漂移 ~1G 而不收敛。此处挂低频调度
+     * （默认每 30 分钟，anotherviewer.download.cache-reconcile-interval-ms 可调）：
+     * - 复用 [reconcileDiskState] 既有 60s 频控 + CAS 单飞：与队列耗尽触发
+     *   共存，频控窗口内至多执行一次，不双跑。
+     * - 30 分钟理由：对账是全树扫描（O(文件数) IO，生产 10 万+ 文件规模秒-
+     *   分钟级），30 分钟频率下摊薄成本可忽略，漂移收敛延迟可接受；与代码库
+     *   既有低频调度一致（Tier2PageService 30 分钟刷新）。
+     * - 对账校准后仍超限 → 深度驱逐（与 [evictDiskIfNeeded] 队列耗尽路径同
+     *   分支）：否则计数校准到真相证明真超限后，驱逐要等下次落盘才触发。
+     * - initialDelay 同为一周期：[init] 启动刚做完全量清点，计数新鲜，无需
+     *   开机即重复扫描。
+     */
+    @Scheduled(
+        initialDelayString = "\${anotherviewer.download.cache-reconcile-interval-ms:1800000}",
+        fixedDelayString = "\${anotherviewer.download.cache-reconcile-interval-ms:1800000}",
+    )
+    internal fun scheduledReconcile() {
+        // null = 被频控挡下（队列耗尽路径刚在本窗口对过账）→ 跳过。
+        val scanned = reconcileDiskState() ?: return
+        if (diskSizeBytes.get() > maxDiskBytes) {
+            evictOldestFromScan(scanned)
+        }
     }
 
     /**
@@ -608,6 +668,37 @@ class ImageCacheService(
     /** 原子弹出队头候选（pollFirst 原子性保证多驱逐线程不重复处理同一条目）。 */
     private fun pollWriteCandidate(): File? =
         writeOrderQueue.pollFirst()?.also { writeQueueApproxSize.decrementAndGet() }
+
+    /**
+     * NEW-1：登记绕过 [putToDisk] 的直写（enhanced 管线直写落盘等）。
+     * ImageProcessingService 的 enhanced 派生管线经 Files.copy 直写
+     * {cachePath}/enhanced/...，不经本服务入队/计数 → 计数与真实磁盘系统性
+     * 漂移（生产实测 ~1G），且收敛点（对账）只在队列耗尽触发，长期不收敛。
+     * 直写成功后调用方调本方法登记：
+     * - 字节校准：计数 += 文件当前大小 - [previousSizeBytes]（调用方写前
+     *   快照，0 = 写前文件不存在，即新文件）。
+     * - 条目校准：仅 previousSizeBytes == 0（写前不存在）时 +1——覆写/重写
+     *   场景条目已被计过，不重复登记。
+     * - 队列成员：入写入序队列尾（[enqueueWriteCandidate]）——刚产出文件
+     *   最安全，驱逐弹队头不会误逐；覆写时同路径重复入队与 [putToDisk]
+     *   语义一致（陈旧条目弹出时按「文件已不存在」跳过）。
+     * - 驱逐检查：登记后同 [putToDisk] 调 [evictDiskIfNeeded]。
+     * - best-effort：文件不存在（写入失败/并发删除）→ 直接跳过；TOCTOU
+     *   竞态的残余微漂移由 [reconcileDiskState] 收敛——对账按全量扫描的
+     *   磁盘真相 SET 计数，本登记的增量只是 interim 精度，对账后不翻倍。
+     *
+     * @param file 直写落盘的文件。
+     * @param previousSizeBytes 写入前该文件的字节快照；0 = 写前不存在。
+     *   调用方必须在**写动作之前**完成快照。
+     */
+    fun registerDirectWrite(file: File, previousSizeBytes: Long) {
+        if (!file.isFile) return // 写入未产出文件/已被并发删除 → 不计数不入队
+        val previous = previousSizeBytes.coerceAtLeast(0L)
+        diskSizeBytes.addAndGet(file.length() - previous)
+        if (previous == 0L) diskEntryCount.incrementAndGet()
+        enqueueWriteCandidate(file)
+        evictDiskIfNeeded()
+    }
 
     /**
      * 清空并按 lastModified 升序重建写入序候选队列（init / 对账 / clearCache 共用）。

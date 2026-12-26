@@ -3,6 +3,7 @@ package com.hippo.anotherviewer.web.processing
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.processing.ep.EpException
 import com.hippo.anotherviewer.web.service.DownloadDirIndex
+import com.hippo.anotherviewer.web.service.ImageCacheService
 import com.hippo.anotherviewer.web.service.PageRef
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
@@ -50,11 +51,12 @@ class ImageProcessingServiceTest {
         service.destroy()
     }
 
-    /** 统一构造：可注入 fake store / 自定处理器 / DownloadDirIndex mock。 */
+    /** 统一构造：可注入 fake store / 自定处理器 / DownloadDirIndex / 缓存计数门面（NEW-1）。 */
     private fun newService(
         processors: List<ImageProcessor>,
         store: ProcessingTaskStore? = fakeStore,
         dirIndex: DownloadDirIndex? = null,
+        imageCache: ImageCacheService? = null,
     ): ImageProcessingService = ImageProcessingService(
         processors = processors,
         eventPublisher = testPublisher,
@@ -64,7 +66,8 @@ class ImageProcessingServiceTest {
         config = SiteCoreConfigProperties().apply { download.cachePath = tempDir.toString() },
         concurrency = 1,
         taskTtlMs = 60000,
-        maxTasks = 100
+        maxTasks = 100,
+        imageCache = imageCache,
     )
 
     /** 在缓存目录造一张「已缓存原图」。 */
@@ -165,6 +168,38 @@ class ImageProcessingServiceTest {
         assertEquals(0, status.failedPages)
         assertNotNull(status.startedAt)
         assertNotNull(status.completedAt)
+    }
+
+    // ------------------------------------------------------------------
+    // NEW-1：enhanced 直写缓存计数登记（管线 × ImageCacheService 集成）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `enhanced direct write is registered with disk cache counters without drift`() {
+        seedCachePage(88888, 0)
+        seedCachePage(88888, 1)
+        // 同缓存目录的真实 ImageCacheService：init 全量清点播种 2 张输入原图。
+        val cacheSvc = ImageCacheService(
+            SiteCoreConfigProperties().apply { download.cachePath = tempDir.toString() }
+        ).apply { init() }
+        assertEquals(2L, cacheSvc.getDiskEntryCount())
+
+        // 丢弃 setUp 实例，换挂缓存门面的管线。
+        service.destroy()
+        service = newService(listOf(noopProcessor), imageCache = cacheSvc)
+
+        val taskId = service.submitGallery(88888, 0..1)
+        val status = awaitDone(taskId)
+        assertEquals(TaskState.DONE, status!!.state)
+        assertEquals(2, status.processedPages)
+
+        // enhanced 产物由管线直写落盘（绕过 putToDisk）→ NEW-1 登记后：
+        // 计数 = 磁盘真相（2 输入原图 + 2 enhanced 产物），无漂移。
+        val live = Files.walk(tempDir).filter { Files.isRegularFile(it) }.toList()
+        assertEquals(4, live.size, "2 输入原图 + 2 enhanced 产物")
+        val liveBytes = live.sumOf { Files.size(it) }
+        assertEquals(liveBytes, cacheSvc.getCacheStats().diskCacheSizeBytes)
+        assertEquals(4L, cacheSvc.getDiskEntryCount())
     }
 
     @Test
