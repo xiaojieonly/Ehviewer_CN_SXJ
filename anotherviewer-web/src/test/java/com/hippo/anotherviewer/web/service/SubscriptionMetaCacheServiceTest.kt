@@ -13,6 +13,7 @@ import com.hippo.anotherviewer.web.repository.DownloadInfoRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionMetaRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.anyLong
@@ -145,5 +146,99 @@ class SubscriptionMetaCacheServiceTest {
         assertEquals(3, result.downloadsStarted)
         // 三行都尝试过写判定（含失败的那行），失败之后的一条仍写入成功。
         verify(triageRepository, times(3)).save(any(TriageDecisionEntity::class.java))
+    }
+
+    // ── P2-6 同族：tryAutoDownload 元数据透传 ─────────────────────────────
+    // 缓存行里已有的列表页元数据（titleJpn/category/posted/uploader/rating）
+    // 建行时必须一并落进 DownloadAddRequest（口径模板：
+    // SubscriptionBackfillServiceTest）。捕获用 captureK（returnsNotNull 契约）：
+    // addDownload 是 Kotlin 非空参数方法，裸 captor.capture() 会在调用点被空检查
+    // NPE。
+
+    @Test
+    fun `evaluatePending passes cached metadata into the download row`() {
+        stubPending(listOf(
+            meta(1L).apply {
+                titleJpn = "日本語タイトル"
+                thumb = "https://example.net/1.jpg"
+                category = 2
+                posted = "2024-05-01 12:00"
+                uploader = "artist-x"
+                rating = 4.5f
+            },
+        ))
+        stubDownloadSide()
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+
+        val result = service.evaluatePending(rule(), SubscriptionRuleParams(), batchSize = 3)
+
+        assertEquals(1, result.accepted)
+        assertEquals(1, result.downloadsStarted)
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 既有字段原样（auto/label/token/title 回退逻辑不受 P2-6 影响）。
+        assertEquals(1L, request.gid)
+        assertEquals("tok1", request.token)
+        assertEquals("Gallery 1", request.title)
+        assertEquals("https://example.net/1.jpg", request.thumb)
+        assertEquals(3, request.label)
+        assertEquals(true, request.auto)
+        // P2-6：缓存行元数据全部透传。
+        assertEquals("日本語タイトル", request.titleJpn)
+        assertEquals(2, request.category)
+        assertEquals("2024-05-01 12:00", request.posted)
+        assertEquals("artist-x", request.uploader)
+        assertEquals(4.5f, request.rating)
+    }
+
+    @Test
+    fun `evaluatePending treats blank metadata as unknown`() {
+        stubPending(listOf(
+            meta(2L).apply {
+                titleJpn = "   "
+                posted = ""
+                uploader = "  "
+                // category/rating 保持默认 0/0f——两侧共用的「未知」哨兵。
+            },
+        ))
+        stubDownloadSide()
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+
+        service.evaluatePending(rule(), SubscriptionRuleParams(), batchSize = 3)
+
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 空白字符串归一成 null（未知），不把 '' 当有效值硬传。
+        assertNull(request.titleJpn)
+        assertNull(request.posted)
+        assertNull(request.uploader)
+        // 0/0f 本来就是「未知」哨兵，原样透传。
+        assertEquals(0, request.category)
+        assertEquals(0f, request.rating)
+    }
+
+    @Test
+    fun `evaluatePending truncates oversized metadata to column widths`() {
+        stubPending(listOf(
+            meta(3L).apply {
+                titleJpn = "t".repeat(600)
+                posted = "2024-05-01 12:00" + "p".repeat(100)
+                uploader = "u".repeat(300)
+            },
+        ))
+        stubDownloadSide()
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+
+        service.evaluatePending(rule(), SubscriptionRuleParams(), batchSize = 3)
+
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 截断上限对齐实体列宽（titleJpn 512 / posted 64 / uploader 256）。
+        assertEquals(512, request.titleJpn?.length)
+        assertEquals(64, request.posted?.length)
+        assertEquals(256, request.uploader?.length)
     }
 }

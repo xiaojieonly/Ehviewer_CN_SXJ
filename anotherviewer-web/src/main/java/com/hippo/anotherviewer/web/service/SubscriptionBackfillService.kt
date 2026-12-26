@@ -392,6 +392,16 @@ class SubscriptionBackfillService(
                 thumb = info.thumb,
                 label = rule.label,
                 auto = true,
+                // P2-6：列表页已带到的元数据直接透传落行，省掉「先落空行再等下载
+                // 管线解析详情页回填」的中间态（空 titleJpn backlog 的增长主因）。
+                // 口径与 addDownload 消费端（DownloadService 新行分支）一致：
+                // 字符串 null/空白 = 未知（消费端把空白 titleJpn 归一成 ""）；
+                // category/rating 的 0 本就是两侧共用的「未知」哨兵，原样传。
+                titleJpn = info.titleJpn?.takeIf { it.isNotBlank() }?.take(512),
+                category = info.category,
+                posted = info.posted?.takeIf { it.isNotBlank() }?.take(64),
+                uploader = info.uploader?.takeIf { it.isNotBlank() }?.take(256),
+                rating = info.rating,
             ),
         )
         val rowId: Long = (

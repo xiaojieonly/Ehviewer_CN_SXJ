@@ -3,6 +3,8 @@ package com.hippo.anotherviewer.web.service
 import com.hippo.anotherviewer.client.SiteEngine
 import com.hippo.anotherviewer.client.data.GalleryInfo
 import com.hippo.anotherviewer.client.parser.GalleryListParser
+import com.hippo.anotherviewer.web.any
+import com.hippo.anotherviewer.web.captureK
 import com.hippo.anotherviewer.web.config.CurrentUsernameProvider
 import com.hippo.anotherviewer.web.dto.DownloadAddRequest
 import com.hippo.anotherviewer.web.dto.SubscriptionRuleParams
@@ -15,6 +17,7 @@ import com.hippo.anotherviewer.web.repository.SubscriptionRuleRepository
 import com.hippo.anotherviewer.web.repository.SubscriptionSeenRepository
 import com.hippo.anotherviewer.web.repository.TriageDecisionRepository
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -222,5 +225,134 @@ class SubscriptionBackfillServiceTest {
         assertEquals("ACCEPT", triageCaptor.value.verdict)
         assertEquals(42L, triageCaptor.value.actedOn)
         verify(seenRepository).save(Mockito.any())
+    }
+
+    // ── P2-6：tryAutoDownload 元数据透传 ───────────────────────────────
+    // 列表页已带 titleJpn/category/posted/uploader/rating；建行时必须一并
+    // 落进 DownloadAddRequest，否则空 titleJpn backlog 只会随追补增长。
+    // 捕获用 captureK（returnsNotNull 契约）：addDownload 是 Kotlin 非空
+    // 参数方法，裸 captor.capture()/Mockito.any() 会在调用点被空检查 NPE。
+
+    @Test
+    fun `追补自动下载把列表页已有元数据透传进下载行`() {
+        val rule = rule()
+        val item = info(222L).apply {
+            titleJpn = "日本語タイトル"
+            category = 2
+            posted = "2024-05-01 12:00"
+            uploader = "artist-x"
+            rating = 4.5f
+        }
+        `when`(serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false))
+            .thenReturn(false)
+        stubRound(rule)
+        `when`(ruleEngine.evaluate(item, SubscriptionRuleParams(), BlockedFilters.NONE))
+            .thenReturn(SubscriptionRuleEngine.Verdict(SubscriptionRuleEngine.RuleVerdict.ACCEPT, "keyword hit"))
+        `when`(budget.canAutoDownload()).thenReturn(true)
+        `when`(downloadInfoRepository.findAllByGid(222L)).thenReturn(emptyList())
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+        `when`(downloadInfoRepository.findByGid(222L)).thenReturn(DownloadInfoEntity().apply { id = 43L; gid = 222L })
+        `when`(seenRepository.existsBySubscriptionIdAndGid(3L, 222L)).thenReturn(false)
+        `when`(triageRepository.findByGid(222L)).thenReturn(null)
+
+        Mockito.mockStatic(SiteEngine::class.java).use { mocked ->
+            mocked.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyInt())
+            }.thenReturn(page(listOf(item)))
+            service.backfill(ruleId = 3L, startPage = 0, pageLimit = 1)
+        }
+
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 既有字段原样（auto/label/token/title 回退逻辑不受 P2-6 影响）。
+        assertEquals(222L, request.gid)
+        assertEquals("tok222", request.token)
+        assertEquals("中文画集", request.title)
+        assertNull(request.thumb)
+        assertEquals(7, request.label)
+        assertEquals(true, request.auto)
+        // P2-6：列表页元数据全部透传。
+        assertEquals("日本語タイトル", request.titleJpn)
+        assertEquals(2, request.category)
+        assertEquals("2024-05-01 12:00", request.posted)
+        assertEquals("artist-x", request.uploader)
+        assertEquals(4.5f, request.rating)
+    }
+
+    @Test
+    fun `追补自动下载对空白元数据按未知处理`() {
+        val rule = rule()
+        val item = info(333L).apply {
+            titleJpn = "   "
+            posted = ""
+            uploader = "  "
+            // category/rating 保持默认 0/0f——两侧共用的「未知」哨兵。
+        }
+        `when`(serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false))
+            .thenReturn(false)
+        stubRound(rule)
+        `when`(ruleEngine.evaluate(item, SubscriptionRuleParams(), BlockedFilters.NONE))
+            .thenReturn(SubscriptionRuleEngine.Verdict(SubscriptionRuleEngine.RuleVerdict.ACCEPT, "keyword hit"))
+        `when`(budget.canAutoDownload()).thenReturn(true)
+        `when`(downloadInfoRepository.findAllByGid(333L)).thenReturn(emptyList())
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+        `when`(downloadInfoRepository.findByGid(333L)).thenReturn(DownloadInfoEntity().apply { id = 44L; gid = 333L })
+        `when`(seenRepository.existsBySubscriptionIdAndGid(3L, 333L)).thenReturn(false)
+        `when`(triageRepository.findByGid(333L)).thenReturn(null)
+
+        Mockito.mockStatic(SiteEngine::class.java).use { mocked ->
+            mocked.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyInt())
+            }.thenReturn(page(listOf(item)))
+            service.backfill(ruleId = 3L, startPage = 0, pageLimit = 1)
+        }
+
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 空白字符串归一成 null（未知），不把 '' 当有效值硬传。
+        assertNull(request.titleJpn)
+        assertNull(request.posted)
+        assertNull(request.uploader)
+        // 0/0f 本来就是「未知」哨兵，原样透传。
+        assertEquals(0, request.category)
+        assertEquals(0f, request.rating)
+    }
+
+    @Test
+    fun `追补自动下载超长元数据按实体列宽截断`() {
+        val rule = rule()
+        val item = info(444L).apply {
+            titleJpn = "t".repeat(600)
+            posted = "2024-05-01 12:00" + "p".repeat(100)
+            uploader = "u".repeat(300)
+        }
+        `when`(serverConfig.getBoolean(ServerConfigService.KEY_SUBSCRIPTION_JUDGMENT_ENABLED, false))
+            .thenReturn(false)
+        stubRound(rule)
+        `when`(ruleEngine.evaluate(item, SubscriptionRuleParams(), BlockedFilters.NONE))
+            .thenReturn(SubscriptionRuleEngine.Verdict(SubscriptionRuleEngine.RuleVerdict.ACCEPT, "keyword hit"))
+        `when`(budget.canAutoDownload()).thenReturn(true)
+        `when`(downloadInfoRepository.findAllByGid(444L)).thenReturn(emptyList())
+        `when`(downloadService.addDownload(any(DownloadAddRequest::class.java))).thenReturn(true)
+        `when`(downloadInfoRepository.findByGid(444L)).thenReturn(DownloadInfoEntity().apply { id = 45L; gid = 444L })
+        `when`(seenRepository.existsBySubscriptionIdAndGid(3L, 444L)).thenReturn(false)
+        `when`(triageRepository.findByGid(444L)).thenReturn(null)
+
+        Mockito.mockStatic(SiteEngine::class.java).use { mocked ->
+            mocked.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyInt())
+            }.thenReturn(page(listOf(item)))
+            service.backfill(ruleId = 3L, startPage = 0, pageLimit = 1)
+        }
+
+        val captor = ArgumentCaptor.forClass(DownloadAddRequest::class.java)
+        verify(downloadService).addDownload(captureK<DownloadAddRequest>(captor))
+        val request = captor.value
+        // 截断上限对齐 GalleryInfoBase 列宽（titleJpn 512 / posted 64 / uploader 256）。
+        assertEquals(512, request.titleJpn?.length)
+        assertEquals(64, request.posted?.length)
+        assertEquals(256, request.uploader?.length)
     }
 }

@@ -250,6 +250,15 @@ class SubscriptionMetaCacheService(
                 thumb = info.thumb,
                 label = rule.label,
                 auto = true,
+                // P2-6 同族（口径模板：SubscriptionBackfillService.tryAutoDownload）：缓存行
+                // 里已有的列表页元数据建行时直接透传落行，省掉「先落空行再等下载管线
+                // 解析详情页回填」的中间态。口径与 addDownload 消费端一致：字符串
+                // null/空白 = 未知；category/rating 的 0 本就是两侧共用的「未知」哨兵，原样传。
+                titleJpn = info.titleJpn?.takeIf { it.isNotBlank() }?.take(512),
+                category = info.category,
+                posted = info.posted?.takeIf { it.isNotBlank() }?.take(64),
+                uploader = info.uploader?.takeIf { it.isNotBlank() }?.take(256),
+                rating = info.rating,
             ),
         )
         val rowId: Long = (

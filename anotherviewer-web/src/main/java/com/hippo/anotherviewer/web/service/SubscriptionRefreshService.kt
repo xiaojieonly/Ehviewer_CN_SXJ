@@ -306,6 +306,16 @@ class SubscriptionRefreshService(
             thumb = info.thumb,
             label = rule.label,
             auto = true,
+            // P2-6 同族（口径模板：SubscriptionBackfillService.tryAutoDownload）：列表页
+            // 已带到的元数据建行时直接透传落行，省掉「先落空行再等下载管线解析详情页
+            // 回填」的中间态。口径与 addDownload 消费端（DownloadService 新行分支）
+            // 一致：字符串 null/空白 = 未知（消费端把空白 titleJpn 归一成 ""）；
+            // category/rating 的 0 本就是两侧共用的「未知」哨兵，原样传。
+            titleJpn = info.titleJpn?.takeIf { it.isNotBlank() }?.take(512),
+            category = info.category,
+            posted = info.posted?.takeIf { it.isNotBlank() }?.take(64),
+            uploader = info.uploader?.takeIf { it.isNotBlank() }?.take(256),
+            rating = info.rating,
         )
         val added = downloadService.addDownload(request)
         // addDownload 对活行返回 false（gid 幂等）：行已存在则直接取其 id。
