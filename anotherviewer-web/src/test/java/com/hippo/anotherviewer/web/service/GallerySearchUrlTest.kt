@@ -288,26 +288,46 @@ class GallerySearchUrlTest {
 
     @Test
     fun `unreachable gallery site yields success=false and empty data`() {
-        // The search URL targets the real Gallery Site host (SiteUrl.getHost()
-        // -> https://e-hentai.org/); in a sandboxed/offline environment the
-        // unreachable path is exercised end-to-end through SiteEngine.
-        val response = service().searchGallery("anything", null, 0, 20)
+        // 上游不可达必须确定性模拟：CI runner 上 Gallery Site 可能是通的，
+        // 直接打真实站点会让断言随网络环境翻转。桩 SiteEngine 抛 IOException。
+        val service = service()
+        mockStatic(SiteEngine::class.java).use { engine ->
+            engine.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(any(), any(), anyString(), anyInt())
+            }.thenThrow(IOException("unreachable"))
 
-        assertFalse(response.success)
-        assertTrue(response.data.isEmpty())
-        assertEquals(0, response.total)
+            val response = service.searchGallery("anything", null, 0, 20)
+
+            assertFalse(response.success)
+            assertTrue(response.data.isEmpty())
+            assertEquals(0, response.total)
+            engine.verify {
+                SiteEngine.getGalleryList(any(), any(), anyString(), anyInt())
+            }
+        }
     }
 
     @Test
     fun `unreachable site with extended params still fails instead of falling back`() {
-        val response = service().searchGallery(
-            "anything", 2, 0, 20,
-            sort = 2, pageMin = 1, pageMax = 10, minRating = 3,
-            searchName = true, searchTags = true
-        )
+        val service = service()
+        mockStatic(SiteEngine::class.java).use { engine ->
+            engine.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(any(), any(), anyString(), anyInt())
+            }.thenThrow(IOException("unreachable"))
 
-        assertFalse(response.success)
-        assertTrue(response.data.isEmpty())
+            val response = service.searchGallery(
+                "anything", 2, 0, 20,
+                sort = 2, pageMin = 1, pageMax = 10, minRating = 3,
+                searchName = true, searchTags = true
+            )
+
+            assertFalse(response.success)
+            assertTrue(response.data.isEmpty())
+            assertEquals(0, response.total)
+            engine.verify {
+                SiteEngine.getGalleryList(any(), any(), anyString(), anyInt())
+            }
+        }
     }
 
     @Test

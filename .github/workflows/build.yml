@@ -50,6 +50,14 @@ jobs:
         with:
           node-version: 22
 
+      # StaticAssetsServingE2ETest 需要真实前端产物（src/main/resources/static/
+      # 被 gitignore，由 vite build 生成）：JVM gates 之前先装依赖并构建一次。
+      # 后续 Frontend gates 复用同一份 node_modules。
+      - name: Build frontend (produces web static assets)
+        run: |
+          npm ci --prefix web-frontend
+          npm run build --prefix web-frontend
+
       - name: JVM gates (core / web / app)
         run: |
           chmod +x ./gradlew
@@ -57,7 +65,6 @@ jobs:
 
       - name: Frontend gates (typecheck / vitest)
         run: |
-          npm ci --prefix web-frontend
           npm run typecheck --prefix web-frontend
           npx vitest run --root web-frontend
 

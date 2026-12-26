@@ -153,14 +153,27 @@ class GalleryFeedServiceTest {
 
     @Test
     fun `unreachable feed site yields success=false and empty data`() {
-        // The feed URL targets the real Gallery Site host; in a
-        // sandboxed/offline environment the unreachable path is exercised
-        // end-to-end through SiteEngine (E2E-6, same as /search).
-        val response = harness().service.feedGallery("subscription", 0, 20)
+        // 上游不可达必须确定性模拟：CI runner 上 Gallery Site 可能是通的，
+        // 依赖真实网络会让这条失败语义测试随网络时好时坏。桩掉 SiteEngine
+        // 的列表请求抛 IOException，驱动 feedGallery 自己的失败分支
+        // （E2E-6，same as /search）。
+        val (service, client) = harness()
+        mockStatic(SiteEngine::class.java).use { engine ->
+            engine.`when`<GalleryListParser.Result> {
+                SiteEngine.getGalleryList(any(), any(), anyString(), anyInt())
+            }.thenThrow(IOException("unreachable"))
 
-        assertFalse(response.success)
-        assertTrue(response.data.isEmpty())
-        assertEquals(0, response.total)
+            val response = service.feedGallery("subscription", 0, 20)
+
+            assertFalse(response.success)
+            assertTrue(response.data.isEmpty())
+            assertEquals(0, response.total)
+            engine.verify {
+                SiteEngine.getGalleryList(
+                    any(), any(), anyString(), anyInt()
+                )
+            }
+        }
     }
 
     // ------------------------------------------------------------------
