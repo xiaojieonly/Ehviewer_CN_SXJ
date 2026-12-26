@@ -184,6 +184,18 @@ class ServerConfigService(
         // 定期补跑上次触发时间（epoch millis，调度器自记录，无 UI）。
         const val KEY_AUTOMATION_LAST_SCAN = "processing.automation_last_scan"
 
+        // 增强图留存清理（EnhancedRetentionService）：定期清理 enhanced/{gid}/
+        // 派生图。删除授权两段式：输入确定消失（零后悔，无条件）+ 超限额 LRU
+        // （滞回删到配额 90%）。开关默认开、限额默认宽（20G）——磁盘大而快的
+        // 部署取向是主动管理而非激进删除。
+        const val KEY_ENHANCED_RETENTION_ENABLED = "enhanced.retention_enabled"
+        const val KEY_ENHANCED_MAX_SIZE_MB = "enhanced.max_size_mb"
+
+        /** 留存限额（MB）校验区间：写入入口 DTO @Min/@Max 与消费端 coerceIn 的单一来源（P2-10 模式）。 */
+        const val ENHANCED_MAX_SIZE_MB_MIN = 512L
+        const val ENHANCED_MAX_SIZE_MB_MAX = 102_400L
+        const val DEFAULT_ENHANCED_MAX_SIZE_MB = 20_480L
+
         // 自动订阅（docs/plan-2026-11-29-autoharvest-llm-triage.md；该计划里的
         // 内置 LLM 甄别已于 2026-12-12 废弃移除，订阅刷新链路保留）。
         // 订阅刷新调度自记录（epoch millis，无 UI）。
@@ -276,6 +288,9 @@ class ServerConfigService(
             KEY_AUTOMATION_ENABLED to "false",
             KEY_PERIODIC_ENABLED to "false",
             KEY_PERIODIC_INTERVAL to "60",
+            // 增强图留存清理：默认开、宽限额（20G）；脏值由消费端钳制到 MIN/MAX。
+            KEY_ENHANCED_RETENTION_ENABLED to "true",
+            KEY_ENHANCED_MAX_SIZE_MB to "20480",
             // 自动订阅默认（保守：功能默认关，间隔≥30min）。
             KEY_SUBSCRIPTION_LAST_SCAN to "0",
             KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",

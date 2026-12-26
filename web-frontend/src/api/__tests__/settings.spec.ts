@@ -33,6 +33,8 @@ function settingsFixture(): Settings {
       automationEnabled: false,
       periodicEnabled: false,
       periodicIntervalMinutes: 60,
+      enhancedRetentionEnabled: true,
+      enhancedMaxSizeMb: 20480,
     },
     proxy: {
       enabled: false,

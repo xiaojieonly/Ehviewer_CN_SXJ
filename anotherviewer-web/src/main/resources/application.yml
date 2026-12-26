@@ -115,6 +115,11 @@ anotherviewer:
     max-tasks: 100
     # 单页业务超时（分钟）：到点 cancel(降级) 后标 FAILED(TIMEOUT)——手册 D15。
     task-timeout-minutes: 30
+    # 增强图留存清理心跳（EnhancedRetentionService）：fixedDelay，initialDelay
+    # 同为一个 interval（对齐 cache-reconcile 的理由——启动期已有全量对账，
+    # 首轮不必抢 IO）。开关与限额在 serverConfig（enhanced.retention_enabled /
+    # enhanced.max_size_mb），这里的间隔只是调度节奏。
+    enhanced-retention-interval-ms: 86400000
     automation:
       # 定期补跑扫描心跳（实际触发间隔由 serverConfig periodic_interval_minutes 控制）。
       scan-interval-ms: 60000

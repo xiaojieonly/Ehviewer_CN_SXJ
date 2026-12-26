@@ -124,6 +124,32 @@
         </PrefCard>
       </section>
 
+      <!-- ═══ 增强图留存 ═══════════════════════════════════════════════ -->
+      <section>
+        <SectionHeader title="增强图留存" />
+        <PrefCard>
+          <PrefRow icon="similar-primary" title="启用增强图清理" summary="定期清理超出配额的增强图；关闭后绝不删除任何文件">
+            <AppSwitch
+              :model-value="processing.enhancedRetentionEnabled"
+              aria-label="启用增强图清理"
+              @update:model-value="toggleEnhancedRetention"
+            />
+          </PrefRow>
+          <PrefRow icon="similar-primary" title="留存上限（MB）" summary="增强图磁盘配额，512–102400；超出后按最旧优先清理">
+            <input
+              v-model="maxSizeDraft"
+              type="number"
+              min="512"
+              max="102400"
+              step="1"
+              class="processing__field processing__number"
+              aria-label="留存上限（MB）"
+              @change="commitMaxSize"
+            />
+          </PrefRow>
+        </PrefCard>
+      </section>
+
       <!-- ═══ 进行中任务 ═══════════════════════════════════════════════ -->
       <section>
         <SectionHeader title="进行中任务" />
@@ -350,6 +376,8 @@ const DEFAULT_PROCESSING: ProcessingSettings = {
   automationEnabled: false,
   periodicEnabled: false,
   periodicIntervalMinutes: 60,
+  enhancedRetentionEnabled: true,
+  enhancedMaxSizeMb: 20480,
 }
 
 const processing = reactive<ProcessingSettings>({ ...DEFAULT_PROCESSING })
@@ -367,6 +395,16 @@ watch(
   () => processing.outputQuality,
   (value) => {
     qualityDraft.value = value
+  },
+)
+
+/** 留存上限输入草稿（仅 change 提交后持久化，与 qualityDraft 同一模式）。 */
+const maxSizeDraft = ref(String(DEFAULT_PROCESSING.enhancedMaxSizeMb))
+
+watch(
+  () => processing.enhancedMaxSizeMb,
+  (value) => {
+    maxSizeDraft.value = String(value)
   },
 )
 
@@ -452,6 +490,22 @@ function toggleAutomation(): void {
 
 function togglePeriodic(): void {
   processing.periodicEnabled = !processing.periodicEnabled
+  persistProcessing()
+}
+
+function toggleEnhancedRetention(): void {
+  processing.enhancedRetentionEnabled = !processing.enhancedRetentionEnabled
+  persistProcessing()
+}
+
+/** 上限提交：parseInt + 钳到 512–102400（与后端写入口 @Min/@Max 同界，脏值本地即纠正）。 */
+function commitMaxSize(): void {
+  const parsed = Number.parseInt(maxSizeDraft.value, 10)
+  const clamped = Number.isNaN(parsed)
+    ? DEFAULT_PROCESSING.enhancedMaxSizeMb
+    : Math.min(102400, Math.max(512, parsed))
+  processing.enhancedMaxSizeMb = clamped
+  maxSizeDraft.value = String(clamped)
   persistProcessing()
 }
 
@@ -671,6 +725,23 @@ async function loadSettings(): Promise<void> {
 .processing__field {
   width: 240px;
   max-width: 100%;
+}
+
+/* 原生 number 输入——AppTextField 是浮动标签组件，简单数值字段用裸 input 对齐其描边。 */
+.processing__number {
+  padding: 6px 10px;
+  border: 1px solid var(--color-outline, var(--color-divider));
+  border-radius: var(--field-radius, 4px);
+  background: transparent;
+  color: var(--text-color-primary);
+  font-size: clamp(13px, 14px, 16px);
+  font-variant-numeric: tabular-nums;
+}
+
+.processing__number:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 1px var(--color-primary);
 }
 
 .processing__periodic {

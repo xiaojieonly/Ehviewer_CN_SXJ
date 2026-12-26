@@ -142,6 +142,13 @@ data class ProcessingSettingsUpdate(
     @field:Min(15, message = "periodicIntervalMinutes must be at least 15")
     @field:Max(10080, message = "periodicIntervalMinutes must be at most 10080")
     val periodicIntervalMinutes: Int? = null,
+    // 增强图留存清理（EnhancedRetentionService）：总开关 + 磁盘限额（MB）。
+    // @Min/@Max 字面量镜像 ServerConfigService.ENHANCED_MAX_SIZE_MB_MIN/MAX
+    //（消费端另有 coerceIn 钳制脏值，P2-10 单一来源模式）。
+    val enhancedRetentionEnabled: Boolean? = null,
+    @field:Min(512, message = "enhancedMaxSizeMb must be at least 512")
+    @field:Max(102400, message = "enhancedMaxSizeMb must be at most 102400")
+    val enhancedMaxSizeMb: Long? = null,
 )
 
 data class ProxySettingsUpdate(
@@ -184,6 +191,12 @@ data class ProcessingSettings(
     @field:Min(15, message = "periodicIntervalMinutes must be at least 15")
     @field:Max(10080, message = "periodicIntervalMinutes must be at most 10080")
     val periodicIntervalMinutes: Int = 60,
+    /** 增强图留存清理总开关（关闭时清理轮一个文件都不删）。 */
+    val enhancedRetentionEnabled: Boolean = true,
+    /** 增强图磁盘限额（MB）；服务端对脏值同样钳制到 512–102400。 */
+    @field:Min(512, message = "enhancedMaxSizeMb must be at least 512")
+    @field:Max(102400, message = "enhancedMaxSizeMb must be at most 102400")
+    val enhancedMaxSizeMb: Long = 20480,
 )
 
 data class ProxySettings(

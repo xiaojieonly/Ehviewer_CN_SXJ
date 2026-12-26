@@ -127,6 +127,15 @@ class TrashMoveHandler(
         return DownloadDirs.resolve(root, gid, downloadDir, null)
     }
 
+    /**
+     * [gid] 的内容目录是否停在回收站里（含 -1/-2 重名后缀与 `{gid}-*` 旧命名）。
+     *
+     * 供 EnhancedRetentionService 的零后悔判定使用：已搬入回收站但尚未被
+     * RecycleService 物理清除的目录可恢复，不得视为「源图已消失」。
+     */
+    fun hasParkedDir(gid: Long, downloadDir: String? = null): Boolean =
+        targetDir(gid, downloadDir)?.let { target -> trashCandidates(target).any { it.isDirectory } } ?: false
+
     /** 回收站内该目录的候选（重名后缀 `-1`/`-2`；另含 `{gid}-*` 旧命名残留）。 */
     private fun trashCandidates(target: File): List<File> {
         val root = trashRoot().toFile()

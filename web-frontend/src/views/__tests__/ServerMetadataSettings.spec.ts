@@ -40,6 +40,8 @@ function settingsWithMetadata(overrides: Partial<NonNullable<Settings['metadata'
       automationEnabled: false,
       periodicEnabled: false,
       periodicIntervalMinutes: 60,
+      enhancedRetentionEnabled: true,
+      enhancedMaxSizeMb: 20480,
     },
     proxy: { enabled: false, type: 'http', host: '', port: 0, username: '', password: '' },
     metadata: { enabled: false, intervalMinutes: 10080, lookbackDays: 7, commentRefreshDays: 7, ...overrides },

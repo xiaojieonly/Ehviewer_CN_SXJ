@@ -38,6 +38,10 @@ export interface ProcessingSettings {
   /** 定期补跑未处理页。 */
   periodicEnabled: boolean
   periodicIntervalMinutes: number
+  /** 增强图留存清理总开关：关闭时服务端清理轮一个文件都不删。 */
+  enhancedRetentionEnabled: boolean
+  /** 增强图磁盘限额（MB，512–102400；服务端对脏值同样钳制）。 */
+  enhancedMaxSizeMb: number
 }
 
 export interface ProxySettings {

@@ -45,6 +45,16 @@ class SettingsService(
                 periodicEnabled = serverConfig.getBoolean(ServerConfigService.KEY_PERIODIC_ENABLED, false),
                 periodicIntervalMinutes = serverConfig.getLong(ServerConfigService.KEY_PERIODIC_INTERVAL, 60)
                     .toInt().coerceIn(15, 10080),
+                enhancedRetentionEnabled = serverConfig.getBoolean(
+                    ServerConfigService.KEY_ENHANCED_RETENTION_ENABLED, true
+                ),
+                enhancedMaxSizeMb = serverConfig.getLong(
+                    ServerConfigService.KEY_ENHANCED_MAX_SIZE_MB,
+                    ServerConfigService.DEFAULT_ENHANCED_MAX_SIZE_MB,
+                ).coerceIn(
+                    ServerConfigService.ENHANCED_MAX_SIZE_MB_MIN,
+                    ServerConfigService.ENHANCED_MAX_SIZE_MB_MAX,
+                ),
             ),
             proxy = ProxySettings(
                 enabled = serverConfig.getBoolean(WebProxyManager.KEY_ENABLED, false),
@@ -127,6 +137,12 @@ class SettingsService(
             proc.periodicEnabled?.let { serverConfig.setBoolean(ServerConfigService.KEY_PERIODIC_ENABLED, it) }
             proc.periodicIntervalMinutes?.let {
                 serverConfig.set(ServerConfigService.KEY_PERIODIC_INTERVAL, it.toString())
+            }
+            proc.enhancedRetentionEnabled?.let {
+                serverConfig.setBoolean(ServerConfigService.KEY_ENHANCED_RETENTION_ENABLED, it)
+            }
+            proc.enhancedMaxSizeMb?.let {
+                serverConfig.set(ServerConfigService.KEY_ENHANCED_MAX_SIZE_MB, it.toString())
             }
         }
         request.proxy?.let { proxy ->

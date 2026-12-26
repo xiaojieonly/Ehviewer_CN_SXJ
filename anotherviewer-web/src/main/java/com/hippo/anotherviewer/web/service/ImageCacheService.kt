@@ -293,11 +293,7 @@ class ImageCacheService(
             // P2-3：enhanced 派生文件同样在磁盘计数口径内（init 全树播种、
             // clearCache/evictDiskIfNeeded 全树清点），删除时必须同步递减，
             // 否则驱逐后计数与实际磁盘状态脱节。
-            diskSizeBytes.addAndGet(-file.length())
-            diskEntryCount.decrementAndGet()
-            val deleted = file.delete()
-            if (deleted) cleanupEmptyShell(file.parentFile) // 任务B：嵌套 enhanced/{gid}/ 壳顺带清理
-            removed = deleted || removed
+            removed = deleteEnhancedDerivativeCounted(file) || removed
         }
 
         sourceUrls.forEach { url ->
@@ -305,6 +301,22 @@ class ImageCacheService(
         }
 
         return removed
+    }
+
+    /**
+     * 计数语义的 enhanced 派生文件删除（P2-3）：先减 diskSizeBytes/diskEntryCount，
+     * 再删文件，成功后顺带清理变空的壳目录（嵌套 enhanced/{gid}/ 壳）。
+     *
+     * [evictPage] 的 enhanced 分支与 EnhancedRetentionService 的清理轮共用——
+     * 行为与原内联实现逐字节一致（先减后删；删除失败时计数已扣，由下一轮
+     * reconcileDiskState 以扫描结果为准校正，绝不删）。
+     */
+    internal fun deleteEnhancedDerivativeCounted(file: File): Boolean {
+        diskSizeBytes.addAndGet(-file.length())
+        diskEntryCount.decrementAndGet()
+        val deleted = file.delete()
+        if (deleted) cleanupEmptyShell(file.parentFile)
+        return deleted
     }
 
     /** URL-keyed 单条清除（内存 + `_url/` 磁盘文件），边删边计数。 */

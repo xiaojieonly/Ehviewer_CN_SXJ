@@ -44,6 +44,8 @@ function settingsWithProcessing(overrides: Partial<Settings['processing']> = {})
       automationEnabled: false,
       periodicEnabled: false,
       periodicIntervalMinutes: 60,
+      enhancedRetentionEnabled: true,
+      enhancedMaxSizeMb: 20480,
       ...overrides,
     },
     proxy: { enabled: false, type: 'http', host: '', port: 0, username: '', password: '' },
@@ -130,6 +132,7 @@ describe('AdminProcessing (图像处理)', () => {
     expect(w.findAllComponents(SectionHeader).map((h) => h.props('title'))).toEqual([
       '处理设置',
       '自动化',
+      '增强图留存',
       '进行中任务',
       '历史记录',
     ])
@@ -142,6 +145,8 @@ describe('AdminProcessing (图像处理)', () => {
       'EntryPoint API Token',
       '下载完成后自动处理',
       '定期补跑未处理页',
+      '启用增强图清理',
+      '留存上限（MB）',
     ])
     expect(w.find('select').exists()).toBe(false)
     expect(w.find('.switch').exists()).toBe(false)
@@ -179,6 +184,7 @@ describe('AdminProcessing (图像处理)', () => {
       '启用图像处理',
       '下载完成后自动处理',
       '定期补跑未处理页',
+      '启用增强图清理',
     ])
     expect(w.find('.processing__slider').exists()).toBe(true)
 
@@ -269,6 +275,47 @@ describe('AdminProcessing (图像处理)', () => {
     expect(settingsApi.update).toHaveBeenCalledWith(
       expect.objectContaining({
         processing: expect.objectContaining({ automationEnabled: true }),
+      }),
+    )
+  })
+
+  it('toggles the enhanced-retention switch and persists it', async () => {
+    vi.useFakeTimers()
+    const w = await mountView()
+
+    const sw = w.findAllComponents(AppSwitch)[3]
+    expect(sw.attributes('aria-label')).toBe('启用增强图清理')
+    expect(sw.attributes('aria-checked')).toBe('true') // fixture 默认开启
+    await sw.trigger('click')
+    await vi.advanceTimersByTimeAsync(700)
+
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        processing: expect.objectContaining({ enhancedRetentionEnabled: false }),
+      }),
+    )
+  })
+
+  it('clamps the enhanced max size input to 512–102400 and persists it', async () => {
+    vi.useFakeTimers()
+    const w = await mountView()
+
+    const input = w.find('input[aria-label="留存上限（MB）"]')
+    await input.setValue('100')
+    await input.trigger('change')
+    await vi.advanceTimersByTimeAsync(700)
+    expect(settingsApi.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        processing: expect.objectContaining({ enhancedMaxSizeMb: 512 }),
+      }),
+    )
+
+    await input.setValue('999999')
+    await input.trigger('change')
+    await vi.advanceTimersByTimeAsync(700)
+    expect(settingsApi.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        processing: expect.objectContaining({ enhancedMaxSizeMb: 102400 }),
       }),
     )
   })
