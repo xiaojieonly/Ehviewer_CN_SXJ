@@ -1,0 +1,11 @@
+{
+  "name": "eh-cookie-sync-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser extension that syncs e-hentai/exhentai session cookies to a self-hosted AnotherViewer server",
+  "type": "module",
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "icons": "node tools/gen-icons.mjs"
+  }
+}

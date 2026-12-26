@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "EH Cookie Sync (AnotherViewer)",
+  "version": "1.0.0",
+  "description": "自动把浏览器中的 e-hentai / exhentai 登录 Cookie 同步到自建 AnotherViewer 服务器，让服务器会话保持新鲜。",
+  "permissions": ["cookies", "storage", "alarms"],
+  "host_permissions": ["*://*.e-hentai.org/*", "*://*.exhentai.org/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "EH Cookie 同步",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

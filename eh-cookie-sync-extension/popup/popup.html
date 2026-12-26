@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>EH Cookie 同步</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>E-Hentai Cookie 自动同步</h1>
+    <p class="sub">把浏览器登录状态同步到 AnotherViewer 服务器</p>
+  </header>
+
+  <main>
+    <section class="field">
+      <label for="serverUrl">服务器地址</label>
+      <input id="serverUrl" type="text" inputmode="url"
+             placeholder="http://192.168.1.100:8081" autocomplete="off"
+             spellcheck="false">
+    </section>
+
+    <section class="field">
+      <label for="username">WebUI 用户名</label>
+      <input id="username" type="text" autocomplete="off" spellcheck="false">
+    </section>
+
+    <section class="field">
+      <label for="password">WebUI 密码</label>
+      <input id="password" type="password" autocomplete="new-password">
+      <p class="hint">仅在服务器开启了登录时需要；保存后不会明文显示。</p>
+    </section>
+
+    <section class="row">
+      <label class="switch">
+        <input id="autoSync" type="checkbox">
+        <span>自动同步（Cookie 变化或每 15 分钟检查，间隔至少 10 分钟才推送）</span>
+      </label>
+    </section>
+
+    <section class="buttons">
+      <button id="saveBtn" class="primary" type="button">保存配置</button>
+      <button id="syncBtn" type="button">立即同步</button>
+    </section>
+
+    <section id="msg" class="msg" hidden></section>
+
+    <section class="status">
+      <div id="lastSync" class="line">上次同步：尚未同步</div>
+      <div id="lastNote" class="line note" hidden></div>
+      <div id="ehState" class="line">浏览器 EH 登录状态：检测中…</div>
+    </section>
+  </main>
+
+  <footer>
+    <p> Cookie 值不会被记录或上报；仅读取 e-hentai.org / exhentai.org 的 Cookie 并推送到上面配置的服务器。</p>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
