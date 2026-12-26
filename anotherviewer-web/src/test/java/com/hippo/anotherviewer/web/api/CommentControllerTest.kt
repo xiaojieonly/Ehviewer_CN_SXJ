@@ -45,6 +45,7 @@ class CommentControllerTest {
     @Test
     fun `post forwards gid comment and authenticated uploader`() {
         `when`(commentService.postComment(123L, "alice", "nice")).thenReturn(true)
+        `when`(galleryCommentService.appendLocal(123L, "alice", "nice")).thenReturn(true)
 
         mockMvc.perform(
             post("/api/v1/comment/post")
@@ -60,6 +61,7 @@ class CommentControllerTest {
     @Test
     fun `post persists the comment into the store`() {
         `when`(commentService.postComment(123L, "alice", "nice")).thenReturn(true)
+        `when`(galleryCommentService.appendLocal(123L, "alice", "nice")).thenReturn(true)
 
         mockMvc.perform(
             post("/api/v1/comment/post")
@@ -86,8 +88,28 @@ class CommentControllerTest {
     }
 
     @Test
+    fun `post reports failure when the store write fails`() {
+        // P2-9：appendLocal 吞异常只回 false——落库失败必须如实报败（响应形状跟随
+        // 本控制器既有约定：200 + success 标志），否则用户以为留言存住了，刷新后消失。
+        `when`(commentService.postComment(123L, "alice", "nice")).thenReturn(true)
+        `when`(galleryCommentService.appendLocal(123L, "alice", "nice")).thenReturn(false)
+
+        mockMvc.perform(
+            post("/api/v1/comment/post")
+                .with(principal("alice"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"gid":123,"comment":"nice"}""")
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.success").value(false))
+
+        verify(galleryCommentService).appendLocal(123L, "alice", "nice")
+    }
+
+    @Test
     fun `post falls back to anonymous when unauthenticated`() {
         `when`(commentService.postComment(123L, "anonymous", "hi")).thenReturn(true)
+        `when`(galleryCommentService.appendLocal(123L, "anonymous", "hi")).thenReturn(true)
 
         mockMvc.perform(
             post("/api/v1/comment/post")

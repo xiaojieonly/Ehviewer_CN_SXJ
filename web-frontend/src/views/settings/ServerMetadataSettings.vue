@@ -237,7 +237,9 @@ async function save(payload: { metadata: MetadataSettingsUpdate }): Promise<void
     await settingsApi.update(payload)
   } catch (error) {
     console.error('[ServerMetadataSettings] failed to persist', error)
-    Object.assign(settings, payload.metadata)
+    // payload 只是 persist() 时从 settings 拷的快照，赋回去等于自赋值（no-op）；
+    // 真正的回滚是重取服务端真值。重取失败时 loadSettings 自行提示并保留当前值，不重试。
+    await loadSettings()
     showSnack('无法在服务器上保存设置')
   }
 }

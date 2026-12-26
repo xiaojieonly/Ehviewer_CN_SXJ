@@ -1,5 +1,6 @@
 package com.hippo.anotherviewer.web.service
 
+import com.hippo.anotherviewer.client.data.GalleryComment
 import com.hippo.anotherviewer.web.any
 import com.hippo.anotherviewer.web.argThatK
 import com.hippo.anotherviewer.web.captureK
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.ArgumentMatchers.anyList
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.`when`
@@ -2626,5 +2628,205 @@ class DownloadServiceTest {
         done = this@copyLike.done
         label = this@copyLike.label
         downloadDir = this@copyLike.downloadDir
+    }
+
+    // ── P2-8: 下载完成评论补抓推进 commentsCheckedAt 水位 ──────────────────────
+
+    /** 真实站点 UUID 形状的 token（36 字符），详情页夹具与抓取 URL 共用。 */
+    private val CAPTURE_TOKEN = "0123456789abcdef0123456789abcdef0123"
+
+    /**
+     * 评论补抓用详情页夹具（与 MetadataRepairServiceTest.detailPage 同形状：
+     * `var gid/token`、`#taglist`、`.gm`、`.ptt`、`Length:` 行缺一个
+     * GalleryDetailParser.parse 就抛 ParseException，整次抓取会被记成失败）。
+     */
+    private fun captureDetailPage(gid: Long, commentsHtml: String = ""): String = """
+        <html><body>
+          <script>var gid = $gid; var token = "$CAPTURE_TOKEN"; var apiuid = -1; var apikey = "abcdef";</script>
+          <div id="taglist"><table><tbody><tr>
+            <td class="tc">artist:</td>
+            <td><div id="td_artist"><a href="#">bob</a></div></td>
+          </tr></tbody></table></div>
+          <div id="gnd"></div>
+          <div class="gm" id="gm"><div id="gd5">
+            <table><tbody><tr><td>Length:</td><td>39 pages</td></tr></tbody></table>
+          </div></div>
+          <div class="ptt"><div><span><a href="#">1</a><a href="#">2</a><a href="#">3</a></span></div></div>
+          <table><tbody><tr><td class="x"><a href="#">1</a></td><td class="y">&gt;</td></tr></tbody></table>
+          <div id="cdiv">
+            $commentsHtml
+            <div id="chd"></div>
+          </div>
+        </body></html>
+    """.trimIndent()
+
+    /** 忠实于上游形状：`<a name="cN">` 是评论节点的前一个兄弟，id 由它给出。 */
+    private fun captureCommentHtml(id: Long, user: String, text: String): String = """
+        <a name="c$id"></a>
+        <div class="c1">
+          <div class="c3">Posted on 01 December 2026, 12:00 by: &nbsp; <a href="u">$user</a></div>
+          <div class="c5"><span>3</span></div>
+          <div class="c6">$text</div>
+        </div>
+    """.trimIndent()
+
+    private fun captureRow(id: Long, gid: Long) = DownloadInfoEntity().apply {
+        this.id = id
+        this.gid = gid
+        token = CAPTURE_TOKEN
+        deleted = false
+        commentsCheckedAt = 0L
+        lastModified = 1L
+    }
+
+    /** Host 重写：详情页 URL 由 SiteUrl 拼死为真实站点，测试里落到本地（同 MetadataRepairServiceTest）。 */
+    private fun captureClient(server: MockWebServer): OkHttpClient =
+        OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val original = chain.request()
+                val rewritten = server.url("/").newBuilder()
+                    .encodedPath(original.url.encodedPath)
+                    .encodedQuery(original.url.encodedQuery)
+                    .build()
+                chain.proceed(original.newBuilder().url(rewritten).build())
+            }
+            .build()
+
+    /** 评论补抓专用独立服务实例（自带 repo/comments/session，不动 setUp 的主 service）。 */
+    private fun commentCaptureService(
+        repo: DownloadInfoRepository,
+        comments: GalleryCommentService,
+        session: SiteSessionManager,
+    ): DownloadService = DownloadService(
+        repo,
+        mock(DownloadLabelRepository::class.java),
+        config,
+        eventPublisher,
+        mock(ImageCacheService::class.java),
+        session,
+        mock(GalleryLookupService::class.java),
+        mock(ServerConfigService::class.java),
+        mock(EhAvailabilityService::class.java),
+        mock(DownloadDirIndex::class.java),
+        mock(com.hippo.anotherviewer.web.repository.HistoryInfoRepository::class.java),
+        stubProvider("test-user"),
+        mock(PageFileHashRepository::class.java),
+        subscriptionMetaRepository = mock(SubscriptionMetaRepository::class.java),
+        galleryCommentService = comments,
+    )
+
+    /** 反射触达私有的 scheduleCommentCapture（任务落在静态单线程 COMMENT_EXECUTOR 上）。 */
+    private fun invokeCommentCapture(target: DownloadService, gid: Long, token: String) {
+        val method = DownloadService::class.java
+            .getDeclaredMethod("scheduleCommentCapture", java.lang.Long.TYPE, String::class.java)
+        method.isAccessible = true
+        method.invoke(target, gid, token)
+    }
+
+    @Test
+    fun `comment capture success advances the commentsCheckedAt watermark`() {
+        val server = MockWebServer().apply {
+            start()
+        }
+        try {
+            val repo = mock(DownloadInfoRepository::class.java)
+            val row = captureRow(id = 7L, gid = 5001L)
+            `when`(repo.findAllByGid(5001L)).thenReturn(listOf(row))
+            var captured: List<GalleryComment> = emptyList()
+            val comments = mock(GalleryCommentService::class.java)
+            `when`(comments.replace(anyLong(), anyList())).thenAnswer { inv ->
+                captured = inv.getArgument<List<GalleryComment>>(1)
+                captured.size
+            }
+            server.enqueue(
+                MockResponse().setBody(captureDetailPage(5001L, captureCommentHtml(11L, "alice", "hello")))
+            )
+            val session = mock(SiteSessionManager::class.java)
+            `when`(session.okHttpClient).thenReturn(captureClient(server))
+            val svc = commentCaptureService(repo, comments, session)
+
+            val before = System.currentTimeMillis()
+            invokeCommentCapture(svc, 5001L, CAPTURE_TOKEN)
+
+            awaitUntil { row.commentsCheckedAt > 0 }
+            assertTrue(row.commentsCheckedAt >= before, "抓取成功后评论戳应推到 now")
+            assertEquals(11L, captured.single().id)
+            assertEquals("hello", captured.single().comment)
+            verify(repo).saveAll(any<Iterable<DownloadInfoEntity>>())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `comment capture failure leaves the watermark untouched for the next repair round`() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val repo = mock(DownloadInfoRepository::class.java)
+            val failing = captureRow(id = 7L, gid = 5001L)
+            val succeeding = captureRow(id = 8L, gid = 5002L)
+            `when`(repo.findAllByGid(5001L)).thenReturn(listOf(failing))
+            `when`(repo.findAllByGid(5002L)).thenReturn(listOf(succeeding))
+            val comments = mock(GalleryCommentService::class.java)
+            `when`(comments.replace(anyLong(), anyList())).thenReturn(1)
+            // 按 gid 路由：5001 的详情页永远 500，5002 给正常评论页（不依赖 enqueue 顺序）。
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    if (request.path!!.contains("/g/5001/")) MockResponse().setResponseCode(500)
+                    else MockResponse().setBody(captureDetailPage(5002L, captureCommentHtml(12L, "bob", "ok")))
+            }
+            val session = mock(SiteSessionManager::class.java)
+            `when`(session.okHttpClient).thenReturn(captureClient(server))
+            val svc = commentCaptureService(repo, comments, session)
+
+            invokeCommentCapture(svc, 5001L, CAPTURE_TOKEN)
+            invokeCommentCapture(svc, 5002L, CAPTURE_TOKEN)
+            // COMMENT_EXECUTOR 单线程 FIFO：第二个任务推完戳即证明第一个已收尾。
+            awaitUntil { succeeding.commentsCheckedAt > 0 }
+
+            assertEquals(0L, failing.commentsCheckedAt, "抓取失败不推戳：留给巡检评论支下轮重试")
+            verify(comments, never()).replace(eq(5001L), anyList())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `comment capture does not stamp a tombstoned row`() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val repo = mock(DownloadInfoRepository::class.java)
+            val tombstoned = captureRow(id = 7L, gid = 5001L).apply { deleted = true }
+            val live = captureRow(id = 8L, gid = 5002L)
+            `when`(repo.findAllByGid(5001L)).thenReturn(listOf(tombstoned))
+            `when`(repo.findAllByGid(5002L)).thenReturn(listOf(live))
+            val comments = mock(GalleryCommentService::class.java)
+            `when`(comments.replace(anyLong(), anyList())).thenReturn(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody(
+                    captureDetailPage(
+                        if (request.path!!.contains("/g/5001/")) 5001L else 5002L,
+                        captureCommentHtml(13L, "carol", "x"),
+                    )
+                )
+            }
+            val session = mock(SiteSessionManager::class.java)
+            `when`(session.okHttpClient).thenReturn(captureClient(server))
+            val svc = commentCaptureService(repo, comments, session)
+
+            invokeCommentCapture(svc, 5001L, CAPTURE_TOKEN)
+            invokeCommentCapture(svc, 5002L, CAPTURE_TOKEN)
+            // FIFO 哨兵：live 行推完戳即证明 5001 的墓碑任务已收尾。
+            awaitUntil { live.commentsCheckedAt > 0 }
+
+            // 抓取本身成功（replace 已落库），但行是墓碑：不推戳、不 save。
+            assertEquals(0L, tombstoned.commentsCheckedAt, "墓碑行不推戳：状态写不得复活墓碑（A7-2）")
+            verify(comments).replace(eq(5001L), anyList())
+            verify(repo, times(1)).saveAll(any<Iterable<DownloadInfoEntity>>())
+        } finally {
+            server.shutdown()
+        }
     }
 }

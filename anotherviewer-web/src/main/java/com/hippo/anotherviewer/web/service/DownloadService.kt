@@ -1909,6 +1909,12 @@ class DownloadService(
      * 为什么下载路径要单独补：巡检查的是「打开过/到期的行」，刚下载完的作品既没
      * 被打开过、也不在旧水位里，只等巡检第一次打开详情会是空的。走 `?hc=1` 详情页
      * （评论全量）与巡检详情通道同源。
+     *
+     * P2-8：抓取成功后推进该行 `commentsCheckedAt` 水位——否则刚下载完的行戳停在 0，
+     * 下一轮巡检评论支（DownloadInfoRepository.findMetadataGapsAfter）会把它再选进
+     * 候选，每新下载一行白打一次昂贵详情页。失败不推戳：留给巡检评论支下轮接住重试；
+     * 巡检自身失败会按它的语义打戳（MetadataRepairService.fetchDetailPage），重试有界，
+     * 不与巡检的重试机制打架。
      */
     private fun scheduleCommentCapture(gid: Long, token: String?) {
         val svc = galleryCommentService ?: return
@@ -1922,6 +1928,9 @@ class DownloadService(
                         SiteUrl.getGalleryDetailUrl(gid, token, 0, true),
                     )
                     detail.comments?.comments?.toList()?.let { svc.replace(gid, it) }
+                    // 详情页拿到手就算查过评论（页面可能根本没有评论区）：打戳口径
+                    // 与巡检成功支一致（MetadataRepairService 成功时无条件推评论戳）。
+                    markCommentsChecked(gid)
                 } catch (e: Exception) {
                     logger.debug("comment capture failed gid={}: {}", gid, e.message)
                 }
@@ -1929,6 +1938,22 @@ class DownloadService(
         } catch (e: Exception) {
             logger.debug("comment capture submit failed gid={}: {}", gid, e.message)
         }
+    }
+
+    /**
+     * P2-8：把该 gid 全部存活行的评论水位推到 now。
+     *
+     * 评论是 gid 维度的（GalleryCommentService.replace 也按 gid 写），巡检成功后对
+     * 共享同 gid 的所有行都推戳，口径一致；墓碑行不推（状态写不得复活墓碑，A7-2）。
+     * 不碰 lastModified：评论水位不是元数据变更，推它会让行重新掉进巡检的字段缺口窗口。
+     * 下载完成到本任务执行之间行可能已被删/状态变迁：查空或全墓碑时静默跳过。
+     */
+    private fun markCommentsChecked(gid: Long) {
+        val rows = downloadRepository.findAllByGid(gid).filter { !it.deleted }
+        if (rows.isEmpty()) return
+        val now = stamp()
+        rows.forEach { it.commentsCheckedAt = now }
+        downloadRepository.saveAll(rows)
     }
 
     /**

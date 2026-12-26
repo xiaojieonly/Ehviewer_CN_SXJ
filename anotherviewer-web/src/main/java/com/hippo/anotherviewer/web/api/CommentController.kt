@@ -6,6 +6,7 @@ import com.hippo.anotherviewer.web.dto.CommentVoteRequest
 import com.hippo.anotherviewer.web.service.CommentService
 import com.hippo.anotherviewer.web.service.GalleryCommentService
 import jakarta.validation.Valid
+import org.slf4j.LoggerFactory
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.Authentication
 import org.springframework.web.bind.annotation.*
@@ -27,6 +28,8 @@ class CommentController(
     private val galleryCommentService: GalleryCommentService,
 ) {
 
+    private val logger = LoggerFactory.getLogger(CommentController::class.java)
+
     @GetMapping("/list/{gid}")
     fun listComments(@PathVariable gid: Long): ResponseEntity<CommentListResponse> {
         // 纯读库：不在这里打上游。列表/详情路径都不该阻塞在网络，库空就先回空
@@ -45,8 +48,13 @@ class CommentController(
         // 只写库（/list 读库）：本地留言也走同一张表，刷新后仍在。内存表退化为
         // 纯兼容层（CommentService 仍有单测在跑，投递与投票留在它上面）。
         val result = commentService.postComment(request.gid, uploader, request.comment)
-        if (result) galleryCommentService.appendLocal(request.gid, uploader, request.comment)
-        return ResponseEntity.ok(mapOf("success" to result))
+        // appendLocal 吞异常只回 false：落库失败必须如实传播到响应（P2-9），否则
+        // 接口回 success:true，用户以为留言已存住，刷新后却消失（/list 读库）。
+        val persisted = result && galleryCommentService.appendLocal(request.gid, uploader, request.comment)
+        if (result && !persisted) {
+            logger.warn("本地留言落库失败，响应报失败：gid={} user={}", request.gid, uploader)
+        }
+        return ResponseEntity.ok(mapOf("success" to persisted))
     }
 
     @PostMapping("/vote")
