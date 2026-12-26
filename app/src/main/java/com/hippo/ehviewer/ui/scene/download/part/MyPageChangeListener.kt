@@ -15,80 +15,68 @@
  */
 package com.hippo.ehviewer.ui.scene.download.part
 
-import android.annotation.SuppressLint
-import androidx.recyclerview.widget.RecyclerView
+import android.view.View
 import com.sxj.paginationlib.PaginationIndicator
 
-/**
- * 下载列表底部分页条的页码与每页条数监听。
- * 控件初始化时会回放当前页，这次同页回声不能当成用户翻页；真正换页才刷新列表并滚回顶部。
- */
-class MyPageChangeListener(
-    var indexPage: Int = 1,
-    var pageSize: Int = 1,
-    var isNeedInitPage: Boolean = false,
-    var isDoNotScroll: Boolean = false,
-    private var mAdapter: RecyclerView.Adapter<*>? = null,
-    private var mRecyclerView: RecyclerView? = null
-) : PaginationIndicator.OnChangedListener {
+/** View references live only for the current binding. The controller owns the page state. */
+class MyPageChangeListener(private val controller: DownloadPaginationController) :
+    PaginationIndicator.OnChangedListener {
 
-    var pageChangeCallback: PageChangeCallback? = null
+    private var indicator: PaginationIndicator? = null
 
-    /**
-     * 分页条页码变化。初始化回声只在页码未变时吞掉一次，换页必须更新列表。
-     */
+    fun bind(view: PaginationIndicator) {
+        unbind()
+        indicator = view
+        controller.updatePaginationIndicator()
+    }
+
+    fun unbind() {
+        indicator?.setListener(null)
+        indicator = null
+    }
+
+    internal fun show(page: DownloadPaginationController.Page) {
+        val view = indicator ?: return
+        // Both init and skip synchronously replay callbacks.
+        view.setListener(null)
+        view.visibility = if (page.paginated) View.VISIBLE else View.GONE
+        if (!page.paginated) return
+        view.initPaginationIndicator(
+            controller.pageSize, controller.perPageCountChoices, page.total, page.index
+        )
+        view.skip2Pos(page.index)
+        view.setListener(this)
+    }
+
+    override fun onPerPageCountChanged(perPageCount: Int) {
+        val size = DownloadPaginationController.sanitizePageSize(
+            perPageCount, controller.perPageCountChoices
+        )
+        if (controller.pageSize == size) return
+        controller.pageSize = size
+        controller.indexPage = controller.currentPage.index
+        controller.refreshPage()
+    }
+
     override fun onPageSelectedChanged(
         currentPagePos: Int,
         lastPagePos: Int,
         totalPageCount: Int,
         total: Int
     ) {
-        if (isNeedInitPage) {
-            isNeedInitPage = false
-            if (indexPage == currentPagePos) {
-                return
-            }
-        }
-        if (indexPage == currentPagePos) {
+        val page = controller.currentPage
+        if (!page.paginated || currentPagePos == page.index) return
+
+        // After a size change the widget recounts, then replays page 1 with lastPagePos=0.
+        // Only a move from the model's current page is a user navigation.
+        if (lastPagePos != page.index || total != page.total ||
+            totalPageCount != DownloadPaginationController.totalPageCount(page.total, controller.pageSize) ||
+            currentPagePos !in 1..totalPageCount
+        ) {
+            indicator?.skip2Pos(page.index)
             return
         }
-        indexPage = currentPagePos
-        pageChangeCallback?.onPageChanged(indexPage)
-        notifyAdapter()
-    }
-
-    /**
-     * 每页条数变化。与当前条数相同的初始化回放直接忽略，避免把列表滚回顶部。
-     */
-    override fun onPerPageCountChanged(perPageCount: Int) {
-        if (pageSize == perPageCount) {
-            return
-        }
-        pageSize = perPageCount
-        pageChangeCallback?.onPageSizeChanged(pageSize)
-        notifyAdapter()
-    }
-
-    /**
-     * 刷新当前页列表。定位到某条下载后的第一次刷新不滚动，其余翻页滚回页首。
-     */
-    @SuppressLint("NotifyDataSetChanged")
-    fun notifyAdapter() {
-        mAdapter?.notifyDataSetChanged()
-        val recyclerView = mRecyclerView ?: return
-        if (isDoNotScroll) {
-            isDoNotScroll = false
-            return
-        }
-        recyclerView.scrollToPosition(0)
-    }
-
-    /**
-     * 分页条页码或每页条数变化后，回写下载列表的当前页状态。
-     * 只通知状态，列表刷新仍由监听器自己完成。
-     */
-    interface PageChangeCallback {
-        fun onPageChanged(newIndexPage: Int)
-        fun onPageSizeChanged(newPageSize: Int)
+        controller.indexPage = currentPagePos
+        controller.refreshPage()
     }
 }
