@@ -149,17 +149,17 @@ class DownloadServiceRecoveryBatchTest {
         var now = 1_000_000L
         val agg = DownloadAnomalyAggregator { now }
         // 窗口内首次出现：返回 true，调用方原样打印原始日志。
-        assertTrue(agg.report("gid=4382450", DownloadAnomalyAggregator.FORM_IMAGE_URL, 258))
+        assertTrue(agg.report("gid=1234567", DownloadAnomalyAggregator.FORM_IMAGE_URL, 258))
         // 窗口内后续出现：只计数不打印。
-        assertFalse(agg.report("gid=4382450", DownloadAnomalyAggregator.FORM_IMAGE_URL, 259))
-        assertFalse(agg.report("gid=4382450", DownloadAnomalyAggregator.FORM_IMAGE_URL, 269))
+        assertFalse(agg.report("gid=1234567", DownloadAnomalyAggregator.FORM_IMAGE_URL, 259))
+        assertFalse(agg.report("gid=1234567", DownloadAnomalyAggregator.FORM_IMAGE_URL, 269))
         // 不同 key 相互独立：它的首次出现同样全量打印。
         assertTrue(agg.report("gid=6055", DownloadAnomalyAggregator.FORM_PAGE_COUNT))
 
         val summaries = agg.flush()
         assertEquals(2, summaries.size)
         assertTrue(summaries.any {
-            it.contains("gid=4382450") && it.contains("页 258-269") &&
+            it.contains("gid=1234567") && it.contains("页 258-269") &&
                 it.contains("形态=fetchImageUrl") && it.contains("累计 3 条")
         })
         // 画廊级失败无页码：页范围显示 "-"。

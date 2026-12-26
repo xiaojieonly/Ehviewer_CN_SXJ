@@ -66,3 +66,22 @@ web-frontend/e2e/test-results/
 __pycache__/
 scripts/audit-api-masking.py
 duo-test-screenshots/
+
+# 本地个人数据工作产物（会话分析脚本/清单/导出：订阅规则、gid 清单、诊断输出等——永不入库；2026-12-26 隐私加固）
+/ai_*.py
+/ai_*.json
+/backfill_category.py
+/check_nonh*.py
+/command-code-session-*.html
+/diag_*.py
+/jifan_cleanup.py
+/latin*.json
+/make_3d_*.py
+/misc_candidates.json
+/probe_*.py
+/requeue_failed.py
+/rules_*.json
+/sheets245/
+/td3d_*
+/thumbs245/
+/verify_*.py

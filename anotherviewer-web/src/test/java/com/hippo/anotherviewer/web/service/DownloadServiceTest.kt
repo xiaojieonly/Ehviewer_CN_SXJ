@@ -364,7 +364,7 @@ class DownloadServiceTest {
 
     @Test
     fun `restartAll verifies blank-downloadDir rows via gid-title disk dir (2026-10-11 stuck-row regression)`() {
-        // 线上实例：gid=3618832 行 downloadDir 为空、state=1、total=1984/done=1984，
+        // 线上实例：某 gid 行 downloadDir 为空、state=1、total=1984/done=1984，
         // 磁盘内容在 `{gid}-{title}` 目录（292MB 全在）——旧校验只找裸 <gid>
         // 目录 → 永远不通过；旧守卫对 state=1 一律拒绝重启 → 行卡死 Wait。
         `when`(availability.isBlocked()).thenReturn(false)

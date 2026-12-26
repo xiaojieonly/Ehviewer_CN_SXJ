@@ -208,10 +208,10 @@ class TagDictionaryService(
     /**
      * 并行把所有源按所有可用线路都拉一遍（[MIRRORS] + [sourceUrl] × [routesFor]），第一条完整下完的胜出。
      *
-     * 配了代理时每个源再竞速一条直连线路：nas143 上 v2rayA 代理到 jsdelivr 系实测
+     * 配了代理时每个源再竞速一条直连线路：NAS 上 v2rayA 代理到 jsdelivr 系实测
      * 只有 16-19 KB/s（45 秒才拉 0.73-0.86 MB，4.3 MB 词库永远下不完），
      * 同一时刻直连 cdn.jsdelivr.net 7.5 秒、gcore.jsdelivr.net 4.4 秒下完全量
-     * （2026-12-26 01:10 nas143 实测）。
+     * （2026-12-26 01:10 NAS 实测）。
      *
      * 不能改成串行：这几条线路的速度差着数量级，而且**每次都不一样**——
      * 同一个 jsDelivr 地址，141 上先是 4 秒、后来 9.9 KB/s（90 秒才 1.3 MB），
@@ -305,7 +305,7 @@ class TagDictionaryService(
      * 一起发，先后无所谓）；没配代理、或本机回环（测试用，否则本地 HTTP server
      * 连不上）时只走直连。
      *
-     * 为什么不是只用配置的代理：nas143 上 v2rayA 到 jsdelivr 系的线路实测只有
+     * 为什么不是只用配置的代理：NAS 上 v2rayA 到 jsdelivr 系的线路实测只有
      * 16-19 KB/s，45 秒才拉 0.73-0.86 MB，词库永远下不完；同一时刻直连
      * cdn.jsdelivr.net 7.5 秒、gcore.jsdelivr.net 4.4 秒下完完全量（2026-12-26
      * 01:10 实测）。代理节点本身不慢（google generate_204 走它 2.3 秒回 204），
@@ -409,7 +409,7 @@ class TagDictionaryService(
          * 官方源则在"能连但只有 6 KB/s"和"连不上"之间横跳。
          *
          * `raw.githubusercontent.com` 在国内多数线路是"能连上但几 KB/s"
-         * （2026-12-26 nas143 直连实测 ~10 KB/s）；`raw.gitmirror.com`
+         * （2026-12-26 NAS 直连实测 ~10 KB/s）；`raw.gitmirror.com`
          * 当前两条线路都已死（直连 DNS 解析不了、走代理 TLS 握手被断，
          * 2026-12-26 实测），留在列表里只是快速失败（1-3 秒），不占竞速时间。
          */

@@ -561,7 +561,7 @@ class SiteSessionManagerTest {
         assertFalse(manager.purgeIgneousOnSoftBlock("SiteException: HTTP 200 non-HTML body (no empty marker)"))
         assertEquals(1, manager.cookieStore.getAll()["e-hentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
 
-        val softBlock = "SiteException: HTTP 200 non-HTML body for https://exhentai.org/g/4382450/abc/ (empty)"
+        val softBlock = "SiteException: HTTP 200 non-HTML body for https://exhentai.org/g/1234567/abc/ (empty)"
         assertTrue(manager.purgeIgneousOnSoftBlock(softBlock))
         assertEquals(0, manager.cookieStore.getAll()["e-hentai.org"]?.count { it.name == SiteSessionManager.KEY_IGNEOUS })
         // 幂等：igneous 已不在则再次返回 false

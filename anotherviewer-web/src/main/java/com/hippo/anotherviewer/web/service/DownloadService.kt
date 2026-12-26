@@ -3231,7 +3231,7 @@ internal object AutoRetryPolicy {
  * 线上背景：死站点空转 + 11k 行积压时，每个失败页会刷 3+ 条
  * "Failed to fetch image URL"（attempt 1/3..3/3、after 3 attempts）等 WARN，
  * 约 18 行/min 烧日志。聚合规则（全部确定性、可直接单测）：
- * - key = identity（如 "gid=4382450"）+ '|' + 失败形态（如 "fetchImageUrl"）；
+ * - key = identity（如 "gid=1234567"）+ '|' + 失败形态（如 "fetchImageUrl"）；
  * - 5 分钟窗口内同一 key 首次出现：[report] 返回 true，调用方原样打印原始
  *   日志（原文不动、仍可 grep）；窗口内后续出现：返回 false，只计数不打印；
  * - 宿主周期刷新（DownloadService.onApplicationReady 挂 delayedScheduler
@@ -3262,7 +3262,7 @@ internal class DownloadAnomalyAggregator(
     /**
      * 报告一次失败日志出现。
      *
-     * @param identity key 成分一：业务标识（如 "gid=4382450" / "downloadId=123"）。
+     * @param identity key 成分一：业务标识（如 "gid=1234567" / "downloadId=123"）。
      * @param form 失败形态标识（见 companion 的 FORM_* 常量），与 identity 共同定 key。
      * @param page 本次失败涉及的页码（1-based）；画廊级失败（如抓页数）传 null。
      * @return true=本 key 窗口内首次出现，调用方应原样打印原始日志；
