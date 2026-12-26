@@ -177,14 +177,16 @@ GET http://127.0.0.1:8080/api/v1/metrics/dashboard
 Cockpit 模块 = 静态包 + manifest：
 
 ```
-anotherviewer-admin/
-├── package.json          # name, version, description
-├── cockpit-manifest.json # plugin 声明
-└── src/
-    ├── index.html        # 单页应用容器（自己实现 UI，不用 framework 也可）
-    ├── app.js            # 入口
-    ├── api.js            # 应用 REST 封装（fetch 到 :8080）
-    └── systemd.js        # systemd/journalctl 封装
+anotherviewer-admin/          # 平铺文件、零构建（无 src/、无打包器）
+├── manifest.json        # plugin 声明（Cockpit 约定文件名即 manifest.json）
+├── package.json         # name, version, description（仅元数据，不参与构建）
+├── index.html           # 主页（服务管理 + 应用设置）
+├── logs.html            # 日志页
+├── app.js               # 主页逻辑
+├── logs.js              # 日志页逻辑
+├── api.js               # 应用 REST 封装（经 cockpit.spawn 宿主机 curl 访问 :8080）
+├── systemd.js           # systemd/journalctl 封装
+└── style.css            # 样式
 ```
 
 要点：
@@ -193,7 +195,7 @@ anotherviewer-admin/
 - 命令执行统一走 `cockpit.spawn([...])`（返回 promise，含 stdout/stderr/exit）；长流式（日志 tail）用 spawn 的 `stream` 回调持续喂行。
 - 连接 `http://127.0.0.1:8080` 做应用 API 时直接用 `fetch`，注意 CORS：应用未配置 CORS 的情况下，**优先聚合到 Cockpit 侧执行**（`cockpit.spawn(["curl", "-s", ...])`），或者要求 Cockpit 以 `localhost` 同源容器访问（推荐前者，简单可靠）。
 - UIConventions：卡片式面板、`cockpit-*` Web Components（`cockpit-panel`、`cockpit-table`、`cockpit-alert`）；中文文案，跟随 CONTEXT.md 术语：**data-dir / 数据目录**、服务用户、内存（-Xmx）、日志。
-- 打包：`npm run build` 产出 dist/，部署即 `sudo cp -r dist/anotherviewer* /usr/share/cockpit/` 后刷新 Cockpit 侧栏出现入口。
+- 部署（零构建）：`sudo mkdir -p /usr/share/cockpit/anotherviewer-admin` 后把模块目录全部文件复制进去并 `sudo chown -R root:root`，浏览器刷新 Cockpit 侧栏即出现入口（2026-12 修订：实现为平铺文件、无打包步骤）。
 
 ## 7. 安全与规则
 
@@ -226,11 +228,11 @@ systemctl restart anotherviewer-web && sleep 3 && curl -s http://127.0.0.1:8080/
 
 ## 9. 明确边界（非目标）
 
-- 不管理应用内部设置（下载路径、缓存路径、登录态、SMB、代理、备份）——它们已有 WebUI 管理页；管理界面里只做**只读展示**（dashboard metrics）与 systemd 层操作。
+- ~~不管理应用内部设置~~（2026-12 修订：应需求已实现「应用设置」卡片，经 GET/PUT /api/v1/settings 管理下载/缓存/SMB/安全/处理/代理/元数据等，写操作一律先展示确认对话框；WebUI 管理页仍是主入口，本卡片为 Cockpit 内便捷入口）；dashboard 只读 metrics 与 systemd 层操作不变。
 - 不管 Docker/compose 部署形态（除非后续新增检测）。
 - 不管 Caddy/HTTPS 证书。
 - 不读取/解析 `anotherviewer-web.log` 等应用自己的文件——应用 stdout 进 journald，这是唯一日志源。
-- 不做在线编辑 JVM 参数（需要重启生效，UI 必须明示）。
+- JVM 参数经 drop-in 编辑、需重启服务生效，UI 必须明示（2026-12 修订：应需求已实现 -Xmx 配置，见 §5 内存章节；不做免重启热生效）。
 
 ---
 
