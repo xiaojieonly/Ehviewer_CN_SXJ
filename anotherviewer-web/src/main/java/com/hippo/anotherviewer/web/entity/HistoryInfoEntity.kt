@@ -13,6 +13,11 @@ import jakarta.persistence.*
         Index(name = "idx_history_gid", columnList = "gid"),
         // findByCategoryOrderByTimeDesc（WebUI 本地历史分类分页）
         Index(name = "idx_history_category_time", columnList = "category, time"),
+        // P2-7: 元数据巡检戳列（GalleryInfoBase）；findMetadataGapsAfter 的戳谓词
+        // 需要索引支撑。注意 ddl-auto=update 不给既有表补建索引，
+        // 存量库靠启动时 MetadataStampIndexInitializer 兜底（CREATE INDEX IF NOT EXISTS）。
+        Index(name = "idx_history_metadata_checked", columnList = "metadata_checked_at"),
+        Index(name = "idx_history_comments_checked", columnList = "comments_checked_at"),
     ],
 )
 class HistoryInfoEntity : GalleryInfoBase() {

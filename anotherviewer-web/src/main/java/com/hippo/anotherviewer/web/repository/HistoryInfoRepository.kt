@@ -86,7 +86,8 @@ interface HistoryInfoRepository : JpaRepository<HistoryInfoEntity, Long> {
      * `:commentsRetryBefore` 是两个独立重试节流水位（字段 / 评论），作用见下载库
      * 同名查询。`metadataCheckedAt = 0`（巡检戳列为后加，存量行为 0）无视窗口
      * 直接入选，否则「修存量」会被 `lastModified` 窗口筛掉；`:since = 0` 时窗口项
-     * 整个关掉（理由见下载库同名查询）。
+     * 整个关掉（理由见下载库同名查询）。P2-4 扩口径（posted / rating /
+     * simpleLanguage 计入缺字段）已同步，口径细节见下载库同名查询注释。
      */
     @Query(
         """
@@ -101,6 +102,9 @@ interface HistoryInfoRepository : JpaRepository<HistoryInfoEntity, Long> {
                 or h.category = 0
                 or h.pages <= 0
                 or h.simpleTags is null or h.simpleTags = ''
+                or h.posted is null or h.posted = ''
+                or h.rating = 0
+                or h.simpleLanguage is null or h.simpleLanguage = ''
                 or h.titleJpn = h.title )
               and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
                    or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))
@@ -131,6 +135,9 @@ interface HistoryInfoRepository : JpaRepository<HistoryInfoEntity, Long> {
                 or h.category = 0
                 or h.pages <= 0
                 or h.simpleTags is null or h.simpleTags = ''
+                or h.posted is null or h.posted = ''
+                or h.rating = 0
+                or h.simpleLanguage is null or h.simpleLanguage = ''
                 or h.titleJpn = h.title )
               and (h.metadataCheckedAt = 0 or h.metadataCheckedAt < :retryBefore
                    or (:since > 0 and h.lastModified > :since and h.lastModified > h.metadataCheckedAt))

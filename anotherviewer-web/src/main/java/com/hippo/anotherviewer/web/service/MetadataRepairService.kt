@@ -66,8 +66,12 @@ class MetadataRepairService(
 
     private fun stamp(): Long = syncClock?.next() ?: System.currentTimeMillis()
 
-    private companion object {
-        /** 重试间隔上限：一年。 */
+    companion object {
+        /**
+         * 重试间隔上限：一年。评论刷新窗口共用同一口径（写入口 @Max(365)、
+         * [commentsRetryBefore] 与 MetadataRepairScheduler.effectiveCommentRefreshDays
+         * 都收敛到这里），公开供调度器引用，避免各处再抄一个 365 分叉。
+         */
         const val RETRY_DAYS_MAX = 365
     }
 

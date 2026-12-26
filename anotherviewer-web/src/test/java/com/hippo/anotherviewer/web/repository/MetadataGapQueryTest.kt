@@ -25,6 +25,8 @@ import java.nio.file.Files
  * - 查过之后由戳接管：窗口内的行仍入选，窗口外的行要靠 `retryBefore` 到期才回。
  * - 评论是元数据的一种，走**独立重试节流**（`commentsRetryBefore`）：字段都齐的行
  *   只要评论到期，照样是候选。
+ * - P2-4：`posted` / `rating` / `simpleLanguage` 缺失也计入缺口（与回填管线的字段级
+ *   条件精确镜像），且 countMetadataGaps 必须与 findMetadataGapsAfter 保持一致。
  *
  * 走真实 SQLite（临时文件），因为要验的是 JPQL 条件本身，假仓库测不出来。
  */
@@ -201,5 +203,70 @@ class MetadataGapQueryTest {
         val second =
             repo.findMetadataGapsAfter(100_000L, retryBefore, commentsRetryBefore, saved[1].id, PageRequest.of(0, 2))
         assertEquals(listOf(12L), second.content.map { it.gid })
+    }
+
+    @Test
+    fun `a row missing only rating is selected`() {
+        // P2-4：除 rating 外字段全齐、评论戳未到期（隔离评论支）——旧口径不含
+        // rating，这种行以前永远不被巡检选中。
+        val row = completeRow(gid = 20, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore)
+        row.rating = 0f
+        repo.saveAndFlush(row)
+
+        assertEquals(listOf(20L), gids(100_000L), "只缺 rating 的行必须经字段支入选")
+        assertEquals(1L, countGap(100_000L), "countMetadataGaps 必须与 find 同口径")
+    }
+
+    @Test
+    fun `a row missing only posted is selected`() {
+        val row = completeRow(gid = 21, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore)
+        row.posted = null
+        repo.saveAndFlush(row)
+
+        assertEquals(listOf(21L), gids(100_000L))
+        assertEquals(1L, countGap(100_000L))
+    }
+
+    @Test
+    fun `a row missing only simpleLanguage is selected`() {
+        val row = completeRow(gid = 22, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore)
+        row.simpleLanguage = ""
+        repo.saveAndFlush(row)
+
+        assertEquals(listOf(22L), gids(100_000L))
+        assertEquals(1L, countGap(100_000L))
+    }
+
+    @Test
+    fun `selected rows and the count agree on mixed gaps`() {
+        // 口径镜像：选中集必须等于 count。完整行（戳在期内）不入，三个各缺一行的都入。
+        repo.saveAndFlush(completeRow(gid = 23, metadataCheckedAt = retryBefore, commentsCheckedAt = commentsRetryBefore))
+        val ratingOnly = completeRow(gid = 24, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore).apply { rating = 0f }
+        val postedOnly = completeRow(gid = 25, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore).apply { posted = "" }
+        val langOnly = completeRow(gid = 26, metadataCheckedAt = 0L, commentsCheckedAt = commentsRetryBefore).apply { simpleLanguage = null }
+        repo.saveAndFlush(ratingOnly)
+        repo.saveAndFlush(postedOnly)
+        repo.saveAndFlush(langOnly)
+
+        assertEquals(listOf(24L, 25L, 26L), gids(100_000L))
+        assertEquals(3L, countGap(100_000L))
+    }
+
+    @Test
+    fun `new gap fields do not bypass the stamp throttle`() {
+        // rating=0 但戳未到期、又在窗口外：不得入选；戳到期后才回到候选（节流语义不变）。
+        val row = completeRow(gid = 27, lastModified = 1_000L, metadataCheckedAt = 50_000L, commentsCheckedAt = 50_000L)
+        row.rating = 0f
+        repo.saveAndFlush(row)
+
+        assertTrue(
+            gids(100_000L, retryBefore = 40_000L, commentsRetryBefore = 40_000L).isEmpty(),
+            "戳未到期且窗口外：新缺口字段不得绕过节流",
+        )
+        assertEquals(
+            listOf(27L),
+            gids(100_000L, retryBefore = 60_000L, commentsRetryBefore = 40_000L),
+            "戳到期（50_000 < 60_000）：经字段支入选，评论支仍关着",
+        )
     }
 }

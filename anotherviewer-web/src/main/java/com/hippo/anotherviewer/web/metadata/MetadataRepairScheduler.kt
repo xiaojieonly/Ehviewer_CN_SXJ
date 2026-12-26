@@ -23,7 +23,7 @@ import java.util.concurrent.Executors
  *
  * **评论并在这条通道里**（2026-12-06）：评论是元数据的一种，同一次详情页就能拿全，
  * 没有独立的排程器。差异只在候选窗口——评论按
- * [ServerConfigService.KEY_COMMENT_REFRESH_DAYS]（默认 7 天，下限 1 天）单独节流，
+ * [ServerConfigService.KEY_COMMENT_REFRESH_DAYS]（默认 7 天，1..365 天）单独节流，
  * 与字段窗口互不影响；实体在 [MetadataRepairService.doRepair] 里按是否缺评论决定
  * 走 gdata 还是详情页。
  *
@@ -171,10 +171,14 @@ class MetadataRepairScheduler(
         serverConfig.getLong(ServerConfigService.KEY_METADATA_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES)
             .coerceAtLeast(MIN_INTERVAL_MINUTES)
 
-    /** 评论刷新间隔（天）：评论变得比字段快，独立窗口、下限 1 天。 */
+    /**
+     * 评论刷新间隔（天）：评论变得比字段快，独立窗口。写入口虽有 @Min(1)/@Max(365)，
+     * 但直写 KV 的脏值（如 99999）仍要在这里收敛到同一口径（P2-10），与
+     * MetadataRepairService.commentsRetryBefore 的消费端 clamp 保持一致。
+     */
     fun effectiveCommentRefreshDays(): Long =
         serverConfig.getLong(ServerConfigService.KEY_COMMENT_REFRESH_DAYS, DEFAULT_COMMENT_REFRESH_DAYS)
-            .coerceAtLeast(MIN_COMMENT_REFRESH_DAYS)
+            .coerceIn(MIN_COMMENT_REFRESH_DAYS, MetadataRepairService.RETRY_DAYS_MAX.toLong())
 
     /**
      * 概览里与评论有关的那几个数（状态卡用）。评论已没有独立开关——

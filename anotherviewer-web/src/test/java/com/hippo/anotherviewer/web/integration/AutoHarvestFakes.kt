@@ -657,6 +657,9 @@ internal class FakeDownloadInfoRepository : DownloadInfoRepository {
             category == 0 ||
             pages <= 0 ||
             simpleTags.isNullOrEmpty() ||
+            posted.isNullOrEmpty() ||
+            rating == 0f ||
+            simpleLanguage.isNullOrEmpty() ||
             titleJpn == title
 
     override fun findAllIdsBy(label: Int?, q: String?, pageable: Pageable): Page<Long> =

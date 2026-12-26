@@ -116,6 +116,12 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
      * 字段**的行，按 id 键集推进（不是 offset——回填后的行会脱离候选集，offset
      * 会漏）。`titleJpn = title` 是早期写入把罗马字塞进副标题列的重复形态。
      *
+     * P2-4 扩口径：`posted` / `rating` / `simpleLanguage` 也计入缺字段——回填管线
+     * （MetadataRepairService.applyFields）对三者都能从 gdata 字段补上（rating 仅当
+     * >0），只缺这些字段的行不再被永久漏掉；上游没有值的行照旧靠戳 + retryBefore
+     * 退避。`rating = 0` 精确镜像管线的回填条件 `entity.rating == 0f`：-1f（未评分
+     * 哨兵漏进库）的行管线填不了，故刻意不选。
+     *
      * 墓碑行不修：gid 侧元数据对复活没有意义，且会无谓放大巡检面。
      *
      * `:retryBefore` 是重试节流水位：上游没有 title_jpn 或 token 失效的行补不上
@@ -143,6 +149,9 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
                 or d.category = 0
                 or d.pages <= 0
                 or d.simpleTags is null or d.simpleTags = ''
+                or d.posted is null or d.posted = ''
+                or d.rating = 0
+                or d.simpleLanguage is null or d.simpleLanguage = ''
                 or d.titleJpn = d.title )
               and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
                    or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
@@ -182,6 +191,9 @@ interface DownloadInfoRepository : JpaRepository<DownloadInfoEntity, Long> {
                 or d.category = 0
                 or d.pages <= 0
                 or d.simpleTags is null or d.simpleTags = ''
+                or d.posted is null or d.posted = ''
+                or d.rating = 0
+                or d.simpleLanguage is null or d.simpleLanguage = ''
                 or d.titleJpn = d.title )
               and (d.metadataCheckedAt = 0 or d.metadataCheckedAt < :retryBefore
                    or (:since > 0 and d.lastModified > :since and d.lastModified > d.metadataCheckedAt))
