@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -168,6 +169,17 @@ class DownloadDirIndex(
 
     /** 测试开关：false = 快照载入后不自动调度校验 walk（供「零 walk」断言）。 */
     internal var startVerificationAfterSnapshotLoad = true
+
+    /**
+     * 测试 seam：非 null 时后台 rebuild 任务在扫描前先等它释放——让「校验在途
+     * 期间请求仍由旧索引服务」可被确定性断言。没有这道闸，后台线程可能在查询
+     * 线程 lookup 之前就完成整表交换：CI run 51908242204 中本类测试
+     * `background verification corrects a stale snapshot and rewrites it` 因而
+     * flaky（旧快照断言偶发读到修正后的页数）。生产代码不设置它（恒为 null，
+     * 无开销、不改变调度语义）。
+     */
+    @Volatile
+    internal var backgroundRebuildGate: CountDownLatch? = null
 
     /**
      * 测试 seam：提交空任务到同一单线程 executor 并等待——FIFO 保证在途/排队
@@ -356,6 +368,8 @@ class DownloadDirIndex(
         try {
             backgroundExecutor.execute {
                 try {
+                    // 测试闸门：仅在测试显式设置时阻塞；生产为 null。
+                    backgroundRebuildGate?.await()
                     val verify = verificationPending.getAndSet(false)
                     rebuildRoot(
                         incremental = !verify,

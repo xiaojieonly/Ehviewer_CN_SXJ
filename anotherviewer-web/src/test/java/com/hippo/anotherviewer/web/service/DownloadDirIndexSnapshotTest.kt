@@ -10,6 +10,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.concurrent.CountDownLatch
 
 /**
  * P-S3 端到端：快照启动（毫秒级、零 walk）、后台全量校验修正错误快照、TTL
@@ -122,14 +123,24 @@ class DownloadDirIndexSnapshotTest {
             )
         )
 
-        // 关闭自动校验调度：载入后陈旧内容确定性地在途（校验由 interval 0 的
-        // 指纹检查触发，避免后台线程抢在断言前跑完）。
+        // 关闭载入即调度：陈旧内容先确定性地在途。首个查询的 interval 0 指纹
+        // 检查仍会发现根列表与快照自述不符（"6-gone" 目录已不存在）→ 调度后台
+        // 全量校验；用 gate 把后台任务挡在扫描之前，否则它可能在查询线程读索引
+        // 之前就完成整表交换，让「旧快照仍被服务」的断言偶发拿到修正后的 2
+        // （CI run 51908242204 已复现：DownloadDirIndexSnapshotTest.kt:131 flaky）。
         val index = newIndex()
         index.startVerificationAfterSnapshotLoad = false
         index.loadAll()
         assertEquals(0, index.walkCount, "stale snapshot still loads with zero walk")
-        assertEquals(1, index.pageCount(5L), "stale content is served until verification lands")
-        assertEquals(0, index.dirScanCount, "serving from snapshot scans nothing")
+        val gate = CountDownLatch(1)
+        index.backgroundRebuildGate = gate
+        try {
+            assertEquals(1, index.pageCount(5L), "stale content is served while verification is in flight")
+            assertEquals(0, index.dirScanCount, "serving from snapshot scans nothing")
+            assertEquals(0, index.walkCount, "verification is held at the test gate, not yet scanning")
+        } finally {
+            gate.countDown()
+        }
 
         // 后台全量校验（不信任快照 mtime，逐目录重扫）→ 修正 + 覆写快照。
         index.awaitBackgroundIdleForTest()
