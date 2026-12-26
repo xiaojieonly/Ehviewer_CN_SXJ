@@ -97,9 +97,9 @@ class BackupController(
     fun exportAsync(
         @RequestParam(name = "includeDownloads", defaultValue = "false") includeDownloads: Boolean
     ): ResponseEntity<*> {
-        lateinit var job: Job
-        try {
-            job = jobService.submit(JobType.EXPORT, {}) { handle -> runExport(handle, includeDownloads, job) }
+        // worker 经 handle.job 拿任务实体（不捕获 lateinit 变量——worker 可能先于赋值执行）。
+        val job = try {
+            jobService.submit(JobType.EXPORT, {}) { handle -> runExport(handle, includeDownloads, handle.job) }
         } catch (e: IllegalStateException) {
             return errorEnvelope(HttpStatus.CONFLICT, "CONFLICT", e.message ?: "已有导出任务进行中")
         }
@@ -148,11 +148,11 @@ class BackupController(
     /** 上传备份 zip → 解包 → 逐片 SHA-256 校验（失败拒绝）→ 还原。成功后需重启生效。 */
     @PostMapping("/restore")
     fun restore(@RequestParam("file") file: MultipartFile): ResponseEntity<*> {
-        lateinit var job: Job
-        try {
-            job = jobService.submit(JobType.RESTORE, {
+        // worker 经 handle.job 拿任务实体（不捕获 lateinit 变量——worker 可能先于赋值执行）。
+        val job = try {
+            jobService.submit(JobType.RESTORE, {
                 if (file.isEmpty) throw IllegalArgumentException("上传的备份文件为空")
-            }) { handle -> runRestore(handle, file, job) }
+            }) { handle -> runRestore(handle, file, handle.job) }
         } catch (e: IllegalStateException) {
             return errorEnvelope(HttpStatus.CONFLICT, "CONFLICT", e.message ?: "已有还原任务进行中")
         } catch (e: IllegalArgumentException) {

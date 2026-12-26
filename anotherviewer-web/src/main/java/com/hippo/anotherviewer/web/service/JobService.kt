@@ -44,7 +44,9 @@ class JobService(
      * 提交任务。
      *
      * @param prep 同步准备（落盘/校验等），异常直接向上抛（控制器转错误信封，不建任务）
-     * @param worker 后台执行体（在线程池线程上运行）
+     * @param worker 后台执行体（在线程池线程上运行）。worker 经 [JobHandle.job] 拿到本次
+     *   任务实体——submit 返回前 worker 就已被调度，闭包捕获 submit 的返回值（lateinit
+     *   局部变量）必与之竞态（详见 [JobHandle.job] 注释）。
      * @throws IllegalStateException 同 type 已有活跃任务（控制器映射 409）
      */
     fun submit(type: JobType, prep: () -> Unit, worker: (JobHandle) -> Unit): Job {
@@ -105,8 +107,16 @@ class JobService(
 
     fun activeJob(type: JobType): Job? = active[type]?.let(store::find)
 
-    /** worker 上报句柄：progress 报阶段+计数，stage 仅改阶段文案。 */
+    /** worker 上报句柄：progress 报阶段+计数，stage 仅改阶段文案；[job] 为本次任务实体。 */
     interface JobHandle {
+        /**
+         * 本次提交的任务实体（与 submit 返回值同一实例）。worker 经此写终态/结果——
+         * 随 handle 传参下发，控制器侧无需闭包捕获 submit 尚未返回的 Job：
+         * executor.execute 在 return 前就调度 worker，捕获 lateinit 局部变量必竞态
+         * （实测教训：UninitializedPropertyAccessException → 任务误 FAILED）。
+         */
+        val job: Job
+
         fun progress(stage: String, processed: Long, total: Long)
 
         /** 仅更新阶段文案（计数不变）。 */
@@ -129,7 +139,7 @@ class JobService(
         }
     }
 
-    private inner class JobHandleImpl(private val job: Job) : JobHandle {
+    private inner class JobHandleImpl(override val job: Job) : JobHandle {
         override fun progress(stage: String, processed: Long, total: Long) {
             job.stage = stage
             job.processed = processed

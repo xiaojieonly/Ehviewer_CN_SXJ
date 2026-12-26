@@ -1,6 +1,7 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
+import com.hippo.anotherviewer.web.dto.JobType
 import com.hippo.anotherviewer.web.entity.ServerConfigEntity
 import com.hippo.anotherviewer.web.repository.ServerConfigRepository
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
@@ -145,6 +146,7 @@ class BackupServiceTest {
 
         val updates = mutableListOf<Pair<String, Long>>()
         val handle = object : JobService.JobHandle {
+            override val job = Job("restore-job", JobType.RESTORE)
             override fun progress(stage: String, processed: Long, total: Long) { updates += stage to processed }
             override fun stage(stage: String) = Unit
         }

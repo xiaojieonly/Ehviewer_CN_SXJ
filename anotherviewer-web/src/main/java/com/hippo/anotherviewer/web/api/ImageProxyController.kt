@@ -420,11 +420,11 @@ class ImageProxyController(
 
     @PostMapping("/cache/clear")
     fun clearCache(): ResponseEntity<*> {
-        lateinit var job: Job
-        try {
-            job = jobService.submit(JobType.CACHE_CLEAR, {}) { handle ->
+        // worker 经 handle.job 拿任务实体（不捕获 lateinit 变量——worker 可能先于赋值执行）。
+        val job = try {
+            jobService.submit(JobType.CACHE_CLEAR, {}) { handle ->
                 val outcome = imageCacheService.clearCache(handle)
-                job.result = mapOf("removed" to outcome.removed, "total" to outcome.total)
+                handle.job.result = mapOf("removed" to outcome.removed, "total" to outcome.total)
             }
         } catch (e: IllegalStateException) {
             return errorEnvelope(HttpStatus.CONFLICT, "CONFLICT", e.message ?: "已有清缓存任务进行中")

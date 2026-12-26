@@ -46,13 +46,14 @@ class ImportController(
         return try {
             val username = authentication.name
             var prepared: EhImportService.PreparedImport? = null
-            lateinit var job: Job
-            job = jobService.submit(JobType.IMPORT, {
+            // worker 经 handle.job 拿任务实体（不捕获 lateinit 变量——worker 可能先于赋值执行）。
+            // prepared 由 prep（同步、请求线程内）写、worker 读：executor 调度建立 happens-before。
+            val job = jobService.submit(JobType.IMPORT, {
                 prepared = ehImportService.prepareImport(file, cookies)
             }) { handle ->
                 val p = prepared ?: throw IllegalStateException("导入任务准备未完成")
                 // worker 自行写终态 result（JobService 不接管 worker 返回值）。
-                job.result = ehImportService.runImport(p.dbPath, p.cookieBytes, force, username, handle)
+                handle.job.result = ehImportService.runImport(p.dbPath, p.cookieBytes, force, username, handle)
             }
             ResponseEntity.status(HttpStatus.ACCEPTED).body(JobSubmitResponse(job.jobId, job.state))
         } catch (e: IllegalStateException) {

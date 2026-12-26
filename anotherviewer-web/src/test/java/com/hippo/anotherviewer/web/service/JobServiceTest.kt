@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -17,6 +18,7 @@ import org.mockito.Mockito.verify
 import org.springframework.context.ApplicationEventPublisher
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * JobService 状态机 / 并发护栏 / 事件发布 / 终态清理测试。
@@ -39,6 +41,7 @@ class JobServiceTest {
     }
 
     private fun noopHandle(): JobService.JobHandle = object : JobService.JobHandle {
+        override val job = Job("noop-job", JobType.CACHE_CLEAR)
         override fun progress(stage: String, processed: Long, total: Long) = Unit
         override fun stage(stage: String) = Unit
     }
@@ -112,6 +115,18 @@ class JobServiceTest {
         assertFalse(store.list().isNotEmpty())
         assertNull(service.activeJob(JobType.RESTORE))
         verify(publisher, never()).publishEvent(org.mockito.ArgumentMatchers.any(JobEvent.Started::class.java))
+    }
+
+    @Test
+    fun `worker receives the job instance via the handle`() {
+        // 回归：JobService 在 submit 返回前就调度 worker（executor.execute 在 return 之前）。
+        // worker 闭包捕获控制器侧 lateinit job 必与「submit 返回后赋值」竞态
+        // （实测：UninitializedPropertyAccessException → 任务误 FAILED，IntegrityControllerTest 曾因此 flaky）。
+        // handle.job 传参设计消除该竞态：worker 拿到的实例必须与 submit 返回值同一。
+        val seen = AtomicReference<Job?>()
+        val job = service.submit(JobType.CACHE_CLEAR, {}) { handle -> seen.set(handle.job) }
+        awaitState(job, JobState.COMPLETED)
+        assertSame(job, seen.get())
     }
 
     @Test

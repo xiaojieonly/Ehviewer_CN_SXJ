@@ -1,6 +1,7 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
+import com.hippo.anotherviewer.web.dto.JobType
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -217,6 +218,7 @@ class ImageCacheServiceTest {
 
         val updates = mutableListOf<Long>()
         val handle = object : JobService.JobHandle {
+            override val job = Job("clear-cache-job", JobType.CACHE_CLEAR)
             override fun progress(stage: String, processed: Long, total: Long) {
                 assertEquals("删除缓存文件", stage)
                 assertEquals(2L, total)

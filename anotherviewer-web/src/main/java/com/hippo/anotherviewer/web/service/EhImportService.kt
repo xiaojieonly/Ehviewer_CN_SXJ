@@ -6,6 +6,7 @@ import com.hippo.anotherviewer.web.dto.EhCookieImportResult
 import com.hippo.anotherviewer.web.dto.EhImportCookieDto
 import com.hippo.anotherviewer.web.dto.EhImportedCounts
 import com.hippo.anotherviewer.web.dto.EhImportResponse
+import com.hippo.anotherviewer.web.dto.JobType
 import com.hippo.anotherviewer.web.entity.BlackListEntity
 import com.hippo.anotherviewer.web.entity.BookmarkInfoEntity
 import com.hippo.anotherviewer.web.entity.DownloadDirnameEntity
@@ -816,6 +817,7 @@ class EhImportService(
 
         /** 同步入口（importEhViewer）用的进度 no-op。 */
         private val NOOP_HANDLE = object : JobService.JobHandle {
+            override val job = Job("noop-import-job", JobType.IMPORT)
             override fun progress(stage: String, processed: Long, total: Long) = Unit
             override fun stage(stage: String) = Unit
         }

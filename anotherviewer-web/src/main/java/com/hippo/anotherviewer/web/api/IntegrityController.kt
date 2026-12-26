@@ -206,17 +206,17 @@ class IntegrityController(
         // 旧实现先 getAndSet 占槽、409 拒绝路径再恢复：占用/恢复之间的窗口里，
         // 打向活跃任务的中断会落在孤儿旗标上被吞掉（202 说已投递、任务照跑）。
         return try {
-            lateinit var job: Job
-            job = jobService.submit(
+            // worker 经 handle.job 拿任务实体（不捕获 lateinit 变量——worker 可能先于赋值执行）。
+            val job = jobService.submit(
                 JobType.REVERIFY,
                 {
                     // 同步 prep（HTTP 请求线程，护栏占位成功之后）：占中断旗标槽。
                     // 单实例语义下直接覆盖——槽里只应有当前活跃任务的旗标。
                     reverifyCancel.set(cancel)
                 },
-            ) { _ ->
+            ) { handle ->
                 try {
-                    job.result = reverifyOps.reverifyGallery(gid) { cancel.get() }
+                    handle.job.result = reverifyOps.reverifyGallery(gid) { cancel.get() }
                 } finally {
                     // try/finally 保证任务收场即清槽（若槽已被后续任务接管，
                     // compareAndSet 落空，不误清新任务）。

@@ -329,11 +329,10 @@ class EhImportServiceTest {
     fun `async import via JobService completes with correct result and progress totals`() {
         val jobService = newJobService()
         val dbPath = writeTempDb(v7SampleDb())
-        lateinit var job: Job
-
-        job = jobService.submit(JobType.IMPORT, {}) { handle ->
+        // worker 经 handle.job 拿任务实体（与 ImportController 异步 worker 同构——无 lateinit 捕获竞态）。
+        val job = jobService.submit(JobType.IMPORT, {}) { handle ->
             // worker 自行写终态 result（与 ImportController 异步 worker 同构）。
-            job.result = service.runImport(dbPath, cookieBytes = null, force = false, username = "alice", handle = handle)
+            handle.job.result = service.runImport(dbPath, cookieBytes = null, force = false, username = "alice", handle = handle)
         }
 
         val done = awaitState(jobService, job, JobState.COMPLETED)
