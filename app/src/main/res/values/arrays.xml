@@ -370,6 +370,17 @@
         <item>zh-TW</item>
     </string-array>
 
+    <string-array name="tag_display_mode_entries">
+        <item>@string/settings_tag_display_mode_en</item>
+        <item>@string/settings_tag_display_mode_zh</item>
+        <item>@string/settings_tag_display_mode_zh_en</item>
+    </string-array>
+    <string-array name="tag_display_mode_entry_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </string-array>
+
     <string-array name="tag_translation_metadata" tools:ignore="InconsistentArrays">
 <!--        <item>tag-translations-zh-rCN.sha1</item>-->
 <!--        <item>https://github.com/Mapaler/EhViewer/tree/tag-translations/tag-translations/tag-translations-zh-rCN.sha1</item>-->

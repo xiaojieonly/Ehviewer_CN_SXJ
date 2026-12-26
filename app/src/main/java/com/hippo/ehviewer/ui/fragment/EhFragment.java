@@ -63,12 +63,18 @@ public class EhFragment extends BasePreferenceFragmentCompat
         detailSize.setOnPreferenceChangeListener(this);
         thumbSize.setOnPreferenceChangeListener(this);
         historyInfoSize.setOnPreferenceChangeListener(this);
-        showTagTranslations.setOnPreferenceChangeListener(this);
+        if (showTagTranslations != null) {
+            showTagTranslations.setOnPreferenceChangeListener(this);
+        }
         showGalleryComment.setOnPreferenceChangeListener(this);
 
         if (!EhTagDatabase.isPossible(getActivity())) {
-            getPreferenceScreen().removePreference(showTagTranslations);
-            getPreferenceScreen().removePreference(tagTranslationsSource);
+            if (showTagTranslations != null) {
+                getPreferenceScreen().removePreference(showTagTranslations);
+            }
+            if (tagTranslationsSource != null) {
+                getPreferenceScreen().removePreference(tagTranslationsSource);
+            }
         }
     }
 

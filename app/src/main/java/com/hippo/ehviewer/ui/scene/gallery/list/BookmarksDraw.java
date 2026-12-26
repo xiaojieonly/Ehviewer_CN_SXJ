@@ -31,8 +31,6 @@ public class BookmarksDraw {
     private final Context context;
     private final LayoutInflater inflater;
 
-    private final EhTagDatabase ehTags;
-
     private static final String QUICK_SEARCH_DRAW_SCROLL_Y = "QuickSearchDrawScrollY";
     private static final String QUICK_SEARCH_DRAW_SCROLL_POS = "QuickSearchDrawScrollPos";
 
@@ -40,13 +38,9 @@ public class BookmarksDraw {
 
     private ListView listView;
 
-    public BookmarksDraw(@NonNull Context context, LayoutInflater inflater, EhTagDatabase ehTags) {
+    public BookmarksDraw(@NonNull Context context, LayoutInflater inflater) {
         this.context = context;
         this.inflater = inflater;
-        if (ehTags == null) {
-            ehTags = EhTagDatabase.getInstance(context);
-        }
-        this.ehTags = ehTags;
         ehApplication = (EhApplication) context.getApplicationContext();
     }
 
@@ -61,33 +55,21 @@ public class BookmarksDraw {
 
         AssertUtils.assertNotNull(context);
 
-        List<QuickSearch> quickSearchList = EhDB.getAllQuickSearch();
-        //汉化标签
-        final boolean judge = Settings.getShowTagTranslations();
-        if (judge && !quickSearchList.isEmpty()) {
-            for (int i = 0; i < quickSearchList.size(); i++) {
-                String name = quickSearchList.get(i).getName();
-                //重设标签名称,并跳过已翻译的标签
-                if (name != null && 2 == name.split(":").length) {
-                    quickSearchList.get(i).setName(TagTranslationUtil.getTagCN(name.split(":"), ehTags));
-                    EhDB.updateQuickSearch(quickSearchList.get(i));
+        final List<QuickSearch> list = EhDB.getAllQuickSearch();
+
+        final ArrayAdapter<QuickSearch> adapter = new ArrayAdapter<QuickSearch>(context, R.layout.item_simple_list, list) {
+            @NonNull
+            @Override
+            public View getView(int position, View convertView, @NonNull android.view.ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                QuickSearch qs = getItem(position);
+                if (qs != null && v instanceof TextView) {
+                    ((TextView) v).setText(TagTranslationUtil.formatQuickSearchName(
+                            qs.getName(), qs.getKeyword(), EhTagDatabase.getInstance(context), Settings.getTagDisplayMode()));
                 }
+                return v;
             }
-        } else if (!judge && !quickSearchList.isEmpty()) {
-            for (int i = 0; i < quickSearchList.size(); i++) {
-                String name = quickSearchList.get(i).getName();
-                //重设标签名称,并跳过未翻译的标签
-                if (null != name && 1 == name.split(":").length) {
-                    quickSearchList.get(i).setName(quickSearchList.get(i).getKeyword());
-                    EhDB.updateQuickSearch(quickSearchList.get(i));
-                }
-            }
-        }
-
-
-        final List<QuickSearch> list = quickSearchList;
-
-        final ArrayAdapter<QuickSearch> adapter = new ArrayAdapter<>(context, R.layout.item_simple_list, list);
+        };
         listView.setAdapter(adapter);
         //快速搜索点击tag事件监听
         listView.setOnItemClickListener((parent, view1, position, id) -> {
@@ -140,6 +122,10 @@ public class BookmarksDraw {
 
 
         return bookmarksView;
+    }
+
+    void refreshLabels() {
+        listView.invalidateViews();
     }
 
     public void resume() {

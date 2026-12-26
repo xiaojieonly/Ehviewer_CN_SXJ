@@ -36,6 +36,7 @@ public class GalleryHolder extends RecyclerView.ViewHolder {
     public final TextView simpleLanguage;
     public final ImageView favourited;
     public final ImageView downloaded;
+    public final TextView simpleTags;
 
     public GalleryHolder(View itemView) {
         super(itemView);
@@ -49,6 +50,7 @@ public class GalleryHolder extends RecyclerView.ViewHolder {
         simpleLanguage = itemView.findViewById(R.id.simple_language);
         favourited = itemView.findViewById(R.id.favourited);
         downloaded = itemView.findViewById(R.id.downloaded);
+        simpleTags = itemView.findViewById(R.id.simple_tags);
     }
 
 }

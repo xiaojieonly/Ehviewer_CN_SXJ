@@ -56,16 +56,7 @@ public class UserTag implements Parcelable {
     }
 
     public String getName(EhTagDatabase ehTags) {
-        //汉化标签
-        final boolean judge = Settings.getShowTagTranslations();
-        if (judge) {
-            String name = tagName;
-            //重设标签名称,并跳过已翻译的标签
-            if (name != null && 2 == name.split(":").length) {
-                return  TagTranslationUtil.getTagCN(name.split(":"), ehTags);
-            }
-        }
-        return tagName;
+        return TagTranslationUtil.formatTag(tagName, ehTags, Settings.getTagDisplayMode());
     }
 
 

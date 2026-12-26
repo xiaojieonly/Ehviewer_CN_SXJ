@@ -41,11 +41,7 @@ class GalleryListSceneDialog(val baseScene: BaseScene) {
         } else {
             tagName
         }
-        val title = if (Settings.getShowTagTranslations()) {
-            TagTranslationUtil.getTagCN(tagName, ehTags) + "(" + tagName + ")"
-        } else {
-            tagName
-        }
+        val title = TagTranslationUtil.formatTag(tagName, ehTags, Settings.getTagDisplayMode())
         val builder = AlertDialog.Builder(
             context!!
         )

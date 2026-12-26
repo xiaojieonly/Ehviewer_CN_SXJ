@@ -21,6 +21,8 @@ import android.util.Base64;
 import android.util.Pair;
 
 import androidx.annotation.Nullable;
+import androidx.lifecycle.LifecycleOwner;
+import androidx.lifecycle.MutableLiveData;
 
 import com.hippo.ehviewer.Analytics;
 import com.hippo.ehviewer.AppConfig;
@@ -69,14 +71,36 @@ public class EhTagDatabase {
 
         tags = new byte[totalBytes];
         source.readFully(tags);
-        byte[] newByte = tags.clone();
-        String sourceString = new String(newByte, StandardCharsets.UTF_8);
+        String sourceString = new String(tags, StandardCharsets.UTF_8);
 
         tagList = initTagList(sourceString);
     }
 
-    public String getTranslation(String tag) {
-        return search(tags, tag.getBytes(TextUrl.UTF_8));
+    public static String normalizeTag(@Nullable String value) {
+        if (value == null) {
+            return "";
+        }
+        // String.trim() does not recognize full-width or non-breaking spaces.
+        int start = 0;
+        int end = value.length();
+        while (start < end && isSpace(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && isSpace(value.charAt(end - 1))) {
+            end--;
+        }
+        String trimmed = value.substring(start, end);
+        return "null".equalsIgnoreCase(trimmed) ? "" : trimmed;
+    }
+
+    private static boolean isSpace(char c) {
+        return Character.isWhitespace(c) || Character.isSpaceChar(c);
+    }
+
+    @Nullable
+    public String getTranslation(@Nullable String tag) {
+        String key = normalizeTag(tag);
+        return key.isEmpty() ? null : search(tags, key.getBytes(TextUrl.UTF_8));
     }
 
     private List<Tag> initTagList(String sourceString) {
@@ -85,7 +109,9 @@ public class EhTagDatabase {
         List<Tag> initList = new ArrayList<>();
 
         for (String tagString : tagStrings) {
-            initList.add(parseTag(tagString));
+            if (!tagString.isEmpty()) {
+                initList.add(parseTag(tagString));
+            }
         }
 
         return initList;
@@ -99,7 +125,8 @@ public class EhTagDatabase {
             String[] eArray = cArray[0].split(":");
             if (eArray.length == 2) {
                 String key = eArray[0] + ":";
-                english = (PREFIX_TO_NAMESPACE.containsKey(key) ? PREFIX_TO_NAMESPACE.get(key) : cArray[0]) + ":" + eArray[1];
+                String namespace = prefixToNamespace(key);
+                english = namespace != null ? namespace + ":" + eArray[1] : cArray[0];
             } else {
                 english = cArray[0];
             }
@@ -208,29 +235,46 @@ public class EhTagDatabase {
     }
 
     private static volatile EhTagDatabase instance;
+    private static final MutableLiveData<Object> updates = new MutableLiveData<>();
     // TODO more lock for different language
     private static final Lock lock = new ReentrantLock();
+
+    public static void observeUpdates(LifecycleOwner owner, Runnable listener) {
+        // A newly bound view already has the current data. Skip LiveData's initial replay.
+        Object initial = updates.getValue();
+        updates.observe(owner, change -> {
+            if (change != initial) {
+                listener.run();
+            }
+        });
+    }
+
+    private static void setInstance(@Nullable EhTagDatabase database) {
+        if (instance != database) {
+            instance = database;
+            // Signal on the main thread without retaining old databases in observers.
+            updates.postValue(new Object());
+        }
+    }
 
     @Nullable
     public static EhTagDatabase getInstance(Context context) {
         if (isPossible(context)) {
             return instance;
         } else {
-            instance = null;
+            setInstance(null);
             return null;
         }
     }
 
     @Nullable
     public static String namespaceToPrefix(String namespace) {
-        String prefix =  NAMESPACE_TO_PREFIX.get(namespace);
-        if (prefix!=null){
+        String prefix = NAMESPACE_TO_PREFIX.get(namespace);
+        if (prefix != null) {
             return prefix;
         }
-        if (PREFIX_TO_NAMESPACE.containsKey(namespace+":")){
-            return namespace;
-        }
-        return null;
+        prefix = namespace + ":";
+        return PREFIX_TO_NAMESPACE.containsKey(prefix) ? prefix : null;
     }
 
     @Nullable
@@ -342,7 +386,7 @@ public class EhTagDatabase {
         String[] urls = getMetadata(context);
         if (urls == null || urls.length != 4) {
             // Clear tags if it's not possible
-            instance = null;
+            setInstance(null);
             return;
         }
 
@@ -354,7 +398,7 @@ public class EhTagDatabase {
         // Clear tags if name if different
         EhTagDatabase tmp = instance;
         if (tmp != null && !tmp.name.equals(dataName)) {
-            instance = null;
+            setInstance(null);
         }
 
         IoThreadPoolExecutor.Companion.getInstance().execute(() -> {
@@ -379,7 +423,7 @@ public class EhTagDatabase {
                 // Read current EhTagDatabase
                 if (instance == null && dataFile.exists()) {
                     try (BufferedSource source = Okio.buffer(Okio.source(dataFile))) {
-                        instance = new EhTagDatabase(dataName, source);
+                        setInstance(new EhTagDatabase(dataName, source));
                     } catch (IOException e) {
                         FileUtils.delete(sha1File);
                         FileUtils.delete(dataFile);
@@ -424,7 +468,7 @@ public class EhTagDatabase {
 
                 // Read new EhTagDatabase
                 try (BufferedSource source = Okio.buffer(Okio.source(dataFile))) {
-                    instance = new EhTagDatabase(dataName, source);
+                    setInstance(new EhTagDatabase(dataName, source));
                 } catch (IOException e) {
                     // Ignore
                 }
@@ -456,5 +500,9 @@ public class EhTagDatabase {
     }
     public List<Tag> getTagList() {
         return tagList;
+    }
+
+    public int getTagCount() {
+        return tagList != null ? tagList.size() : 0;
     }
 }
