@@ -47,3 +47,10 @@ zip 是发布的主力形式：跨平台（Linux/macOS）、解压即用、无�
 
 `packaging/systemd/anotherviewer.service.tpl` 为 systemd 安装模板：用户 `anotherviewer`、
 `WorkingDirectory=/opt/anotherviewer`、数据目录 `/var/lib/anotherviewer`。
+
+## CI 自动打包（release 工作流）
+
+推送 `v*` 标签会触发 `.github/workflows/release.yml`：server job 在 CI 检出中临时激活
+ospackage 并产出 deb/rpm（激活与兼容性修补均为一次性注入，不回写仓库；仓库内构建脚本
+保持未激活状态），另有 zip 包、Android 调试 APK 与 GHCR 镜像。完整发布流程
+（tag 约定、所需凭据、回滚）见 [docs/release-process.md](../docs/release-process.md)。

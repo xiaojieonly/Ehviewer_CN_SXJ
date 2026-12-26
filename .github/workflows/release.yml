@@ -1,0 +1,535 @@
+# =============================================================================
+# 发布工作流（Release）：推送 v* 标签（或手动触发）时自动产出全部发布资产。
+#
+# 各 job 产物一览：
+#   android → Android 调试 APK（appRelease 变体，debug 构建）
+#   server  → 服务端 fat jar + .deb + .rpm（复现 build.sh 真实构建链）
+#   zip     → 官方 zip 发布包（scripts/package.sh，复用 server job 的 jar）
+#   docker  → GHCR 镜像 ghcr.io/pegionfish/anotherviewer:<tag> 与 :latest
+#   release → GitHub Release（聚合以上全部资产，挂在对应 tag 下）
+#
+# 版本约定：tag 形如 v<VERSION>，且 <VERSION> 必须与 gradle.properties 的
+# webVersion（当前 1.2.0）一致——jar 名、deb/rpm 版本、zip 文件名均由其派生；
+# zip job 内置一致性校验，不一致会直接报错。详见 docs/release-process.md。
+#
+# 所需凭据（secrets）：无需新建任何 secret。
+#   - GHCR 推送使用工作流内置 GITHUB_TOKEN（顶层已声明 packages: write）。
+#   - GitHub Release 创建使用 contents: write。
+# 可选 secrets（仅签名 Release APK 时需要，默认关闭，见 android job 注释块）：
+#   ARTIFACT_KEYSTORE_BASE64 / ARTIFACT_KEYSTORE_PASSWORD / ARTIFACT_KEY_ALIAS
+# =============================================================================
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布 tag，如 v1.2.0；留空则自动取 gradle.properties 的 webVersion 加 v 前缀'
+        required: false
+        type: string
+
+# 同一 ref 的发布运行互斥；发布是不可逆产物，进行中不取消（避免半途被杀）。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# contents: write → 创建 GitHub Release 并上传资产
+# packages: write → 推送 GHCR 镜像（docker job）
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Android：调试 APK（务实选择——仓库 app/build.gradle 未配置 signingConfig，
+  # release 构建产物为 unsigned；debug 构建由 AGP 内置 debug keystore 签名，
+  # 足够内部分发与真机测试。正式签名 APK 见下方注释块。）
+  #
+  # 任务名说明：app 模块定义了 productFlavor "appRelease"（dimension distribute），
+  # 因此实际任务是 :app:assembleAppReleaseDebug——不存在无 flavor 前缀的
+  # assembleDebug（依据 app/build.gradle productFlavors 与本地既有产物目录
+  # app/build/outputs/apk/appRelease/debug/）。
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android 调试 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21（Temurin）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # SDK 组件与开发机保持一致（依据本地 app/.cxx CMakeCache 证据）：
+      # NDK 28.2.13676358 + cmake 3.22.1 + platforms;android-35（compileSdk 35）。
+      # build-tools 不钉版本——AGP 会按需自动安装其默认版本（license 已预接受）。
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35
+          api-levels: '35'
+          ndk: 28.2.13676358
+          cmake: 3.22.1
+          accept-sdk-licenses: true
+
+      - name: 安装 Gradle（含缓存）
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 构建调试 APK（:app:assembleAppReleaseDebug）
+        run: ./gradlew :app:assembleAppReleaseDebug
+
+      # ---- 可选：签名 Release APK（默认关闭）------------------------------------
+      # 要产出正式签名的 release APK，需要三件事：
+      #   1) 仓库 Settings → Secrets and variables → Actions 创建：
+      #        ARTIFACT_KEYSTORE_BASE64   keystore 文件 base64（如 base64 -w0 release.keystore）
+      #        ARTIFACT_KEYSTORE_PASSWORD keystore 密码
+      #        ARTIFACT_KEY_ALIAS         密钥别名
+      #      （用户必须自行创建；未创建时下方步骤因空值自动跳过，不会误签名。）
+      #   2) 取消下面两个步骤的注释（解码 keystore + 导出签名环境变量）。
+      #   3) 仓库 app/build.gradle 目前没有 signingConfig，需增加读取上述环境变量的配置，例如：
+      #        signingConfigs {
+      #            create("ci") {
+      #                storeFile = file(System.getenv("ARTIFACT_KEYSTORE_PATH"))
+      #                storePassword = System.getenv("ARTIFACT_KEYSTORE_PASSWORD")
+      #                keyAlias = System.getenv("ARTIFACT_KEY_ALIAS")
+      #                keyPassword = System.getenv("ARTIFACT_KEYSTORE_PASSWORD")
+      #            }
+      #        }
+      #        buildTypes { release { signingConfig = signingConfigs.getByName("ci") } }
+      #      并把构建任务改为 :app:assembleAppReleaseRelease（产物路径
+      #      app/build/outputs/apk/appRelease/release/，未签名时为
+      #      app-appRelease-release-unsigned.apk），staging/上传的名称相应改为 release-signed。
+      #
+      # - name: 解码 release keystore（仅签名构建）
+      #   if: env.ARTIFACT_KEYSTORE_BASE64 != ''
+      #   env:
+      #     ARTIFACT_KEYSTORE_BASE64: ${{ secrets.ARTIFACT_KEYSTORE_BASE64 }}
+      #   run: echo "$ARTIFACT_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/ci-release.keystore"
+      #
+      # - name: 导出签名环境变量（仅签名构建）
+      #   if: env.ARTIFACT_KEYSTORE_BASE64 != ''
+      #   env:
+      #     ARTIFACT_KEYSTORE_PASSWORD: ${{ secrets.ARTIFACT_KEYSTORE_PASSWORD }}
+      #     ARTIFACT_KEY_ALIAS: ${{ secrets.ARTIFACT_KEY_ALIAS }}
+      #   run: |
+      #     echo "ARTIFACT_KEYSTORE_PATH=$RUNNER_TEMP/ci-release.keystore" >> "$GITHUB_ENV"
+      #     echo "ARTIFACT_KEYSTORE_PASSWORD=$ARTIFACT_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+      #     echo "ARTIFACT_KEY_ALIAS=$ARTIFACT_KEY_ALIAS" >> "$GITHUB_ENV"
+      # --------------------------------------------------------------------------
+
+      - name: 暂存 APK（命名明确标注 debug 变体）
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stage"
+          cp app/build/outputs/apk/appRelease/debug/app-appRelease-debug.apk \
+             "$RUNNER_TEMP/stage/anotherviewer-android-appRelease-debug.apk"
+          ls -l "$RUNNER_TEMP/stage"
+
+      - name: 上传调试 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: anotherviewer-android-appRelease-debug
+          path: ${{ runner.temp }}/stage/anotherviewer-android-appRelease-debug.apk
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 服务端：复现 build.sh 的真实构建链——
+  #   1) web-frontend：npm ci + npm run build（vue-tsc 类型检查 + vite build），
+  #      产物输出到 anotherviewer-web/src/main/resources/static（该目录被 gitignore，
+  #      由 bootJar 打进 fat jar）；
+  #   2) :anotherviewer-core 作为 bootJar 的 project 依赖被按需编译
+  #      （等价于 build.sh 首步的 :anotherviewer-core:build -x test）；
+  #   3) :anotherviewer-web:bootJar → anotherviewer-web/build/libs/anotherviewer-web-<webVersion>.jar。
+  # 另经 nebula.ospackage 产出 .deb / .rpm。ospackage 在仓库中默认不激活
+  # （packaging/README.md 的预留骨架），本 job 在 CI 检出上做临时注入，
+  # 详见下方“CI 临时注入”步骤注释；所有改动仅存在于本次 CI 检出，不回写仓库。
+  # ---------------------------------------------------------------------------
+  server:
+    name: 服务端 jar + deb + rpm
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21（Temurin）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 安装 Gradle（含缓存）
+        uses: gradle/actions/setup-gradle@v4
+
+      # web-frontend/package.json engines 要求 node >= 22（与 build.yml 的 node 22 一致）
+      - name: 安装 Node 22（构建 web-frontend）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web-frontend/package-lock.json
+
+      - name: 构建前端（web-frontend → 服务端静态资源）
+        run: |
+          set -euo pipefail
+          cd web-frontend
+          npm ci
+          # 与 build.sh / package.json scripts.build 一致：vue-tsc 类型检查 + vite build，
+          # outDir 为 ../anotherviewer-web/src/main/resources/static（emptyOutDir 清旧资源）
+          npm run build
+          test -f ../anotherviewer-web/src/main/resources/static/index.html
+
+      # --- CI 临时注入 1/2：解析 nebula.ospackage 插件版本 -----------------------
+      # 从 Gradle Plugin Portal 按 wrapper 的 Gradle 版本过滤解析最新可用版本，
+      # 避免在工作流里硬编码一个无法离线验证的版本号；解析失败会显式报错而非猜测。
+      - name: 解析 nebula.ospackage 插件版本（Plugin Portal）
+        id: osp
+        run: |
+          set -euo pipefail
+          GRADLE_VER=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | sed -E 's|.*gradle-([0-9.]+)-.*|\1|')
+          echo "wrapper Gradle 版本: $GRADLE_VER"
+          # 首选：Portal 兼容性 API（按 Gradle 版本过滤）
+          V=$(curl -fsSL --retry 3 "https://plugins.gradle.org/api/gradle/${GRADLE_VER}/plugin/nebula.ospackage" \
+              | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const a=JSON.parse(d);const arr=Array.isArray(a)?a:(a.versions||a.plugins||[]);const vs=arr.map(x=>typeof x==="string"?x:(x&&(x.version||x.currentReleaseVer))).filter(v=>v&&/^[0-9]/.test(v));if(!vs.length)process.exit(1);vs.sort((x,y)=>{const pa=x.split(".").map(Number),pb=y.split(".").map(Number);for(let i=0;i<Math.max(pa.length,pb.length);i++){const d=(pb[i]||0)-(pa[i]||0);if(d)return d}return 0});console.log(vs[0])}catch(e){process.exit(1)}})' \
+              || true)
+          if [ -z "$V" ]; then
+            # 兜底：插件 marker 构件的 maven-metadata.xml（无 Gradle 兼容性过滤，仅作后备）
+            V=$(curl -fsSL --retry 3 "https://plugins.gradle.org/m2/com/netflix/nebula/gradle-ospackage-plugin.gradle.plugin/maven-metadata.xml" \
+                | sed -nE 's:.*<latest>([^<]+)</latest>.*:\1:p' || true)
+          fi
+          if [ -z "$V" ]; then
+            echo "::error::无法从 Gradle Plugin Portal 解析 nebula.ospackage 版本；请检查网络或手动确认插件可用版本后在此钉住"
+            exit 1
+          fi
+          echo "ospackage_version=$V" >> "$GITHUB_OUTPUT"
+          echo "nebula.ospackage 版本: $V"
+
+      # --- CI 临时注入 2/2：激活 packaging/ospackage.gradle（不回写仓库）---------
+      - name: 激活 ospackage（CI 临时注入）
+        env:
+          OSPACKAGE_VERSION: ${{ steps.osp.outputs.ospackage_version }}
+        run: |
+          set -euo pipefail
+          # 1) 在根 build.gradle 的 plugins 块声明插件版本。
+          #    apply false → 只进入根脚本 classpath（不应用到根项目），
+          #    供下方 apply(from:) 的脚本解析 'nebula.ospackage' 插件 ID 使用。
+          sed -i "0,/plugins {/s//plugins {\n    id 'nebula.ospackage' version '$OSPACKAGE_VERSION' apply false/" build.gradle
+          grep -F "id 'nebula.ospackage' version '$OSPACKAGE_VERSION' apply false" build.gradle >/dev/null \
+            || { echo "::error::plugins 块注入失败"; exit 1; }
+          # 2) 根 build.gradle 末尾追加激活片段：对 :anotherviewer-web 应用
+          #    packaging/ospackage.gradle（接入方式与 packaging/README.md 一致）。
+          #    注意：若此处报 "Plugin with id 'nebula.ospackage' not found"，
+          #    备选方案是把 id("nebula.ospackage") 加进 anotherviewer-web/build.gradle.kts
+          #    的 plugins 块（版本声明仍由根 plugins 块提供）。
+          cat >> build.gradle <<'GROOVYEOF'
+
+          // ---- CI 临时激活（release.yml 注入，勿提交）----
+          project(':anotherviewer-web') {
+              apply from: rootProject.file('packaging/ospackage.gradle')
+          }
+          GROOVYEOF
+          # 3) 兼容性修补：ospackage.gradle 使用 Project.buildDir（新 Gradle 已弃用、
+          #    9.x 起可能已移除），替换为语义等价的 layout.buildDirectory API（8/9 通吃）。
+          #    根治建议（仓库侧）：ospackage.gradle 第 36 行直接改用 layout API。
+          if grep -q '\.buildDir' packaging/ospackage.gradle; then
+            sed -i "s|project(':anotherviewer-web').buildDir|project(':anotherviewer-web').layout.buildDirectory.get().asFile|" packaging/ospackage.gradle
+            grep -q 'layout.buildDirectory' packaging/ospackage.gradle \
+              || { echo "::error::buildDir 兼容性替换失败"; exit 1; }
+          else
+            echo 'ospackage.gradle 未使用已弃用的 buildDir API，跳过兼容替换'
+          fi
+          # 4) systemd 模板路径修补：ospackage.gradle 第 46 行用 project.file('packaging/systemd/…')，
+          #    相对“被应用项目”(:anotherviewer-web) 解析，而模板实际在仓库根 packaging/systemd/
+          #    → CI 临时复制模板到 web 模块目录下，否则 deb/rpm 会静默缺失 unit 文件。
+          #    根治建议（仓库侧）：该行改用 rootProject.file('packaging/systemd/anotherviewer.service.tpl')。
+          mkdir -p anotherviewer-web/packaging/systemd
+          cp packaging/systemd/anotherviewer.service.tpl anotherviewer-web/packaging/systemd/
+          test -f anotherviewer-web/packaging/systemd/anotherviewer.service.tpl
+
+      - name: Gradle 构建（bootJar → buildDeb → buildRpm）
+        run: |
+          set -euo pipefail
+          # 预检：--dry-run 只解析任务图不执行——一次性验证 ospackage 激活成功、
+          # 三个任务名都存在（任务名出自 packaging/README.md 与 ospackage.gradle），
+          # 激活失败会在这里立刻报错，而不是白跑十几分钟后产出空包。
+          ./gradlew :anotherviewer-web:bootJar :anotherviewer-web:buildDeb :anotherviewer-web:buildRpm --dry-run
+          # 两阶段调用：nebula 的 buildDeb/buildRpm 不声明依赖 bootJar，且 CopySpec 对
+          # 不存在的文件会静默跳过 → 必须先产出 jar 再打包，否则得到空 deb/rpm。
+          ./gradlew :anotherviewer-web:bootJar
+          ./gradlew :anotherviewer-web:buildDeb :anotherviewer-web:buildRpm
+          # 清理 -plain.jar：保证后续 glob（上传 / Dockerfile COPY）只命中一个 jar
+          rm -f anotherviewer-web/build/libs/*-plain.jar
+          ls -l anotherviewer-web/build/libs
+          find anotherviewer-web/build -name '*.deb' -o -name '*.rpm' | xargs -r ls -l
+          test "$(ls anotherviewer-web/build/libs/anotherviewer-web-*.jar | wc -l)" -eq 1 \
+            || { echo "::error::jar 产物数量异常"; exit 1; }
+          test -n "$(find anotherviewer-web/build -name '*.deb' -print -quit)" \
+            || { echo "::error::未产出 deb"; exit 1; }
+          test -n "$(find anotherviewer-web/build -name '*.rpm' -print -quit)" \
+            || { echo "::error::未产出 rpm"; exit 1; }
+
+      - name: 上传服务端 jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-jar
+          path: anotherviewer-web/build/libs/anotherviewer-web-*.jar
+          if-no-files-found: error
+
+      - name: 暂存 deb/rpm
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dist"
+          find anotherviewer-web/build -name '*.deb' -exec cp -v {} "$RUNNER_TEMP/dist/" \;
+          find anotherviewer-web/build -name '*.rpm' -exec cp -v {} "$RUNNER_TEMP/dist/" \;
+
+      - name: 上传 deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-deb
+          path: ${{ runner.temp }}/dist/*.deb
+          if-no-files-found: error
+
+      - name: 上传 rpm
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-rpm
+          path: ${{ runner.temp }}/dist/*.rpm
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # zip 发布包：运行 scripts/package.sh（bash + zip + coreutils，ubuntu-latest 均自带，
+  # zip 缺失时兜底 apt 安装）。jar 复用 server job 的产物（同一 fat jar，保证
+  # Release 各资产同源）。不传 -v：让脚本按 gradle.properties 的 webVersion 自动取名，
+  # 并由下方一致性校验保证 tag 与 webVersion 一致。
+  # ---------------------------------------------------------------------------
+  zip:
+    name: zip 发布包
+    runs-on: ubuntu-latest
+    needs: server
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载服务端 jar
+        uses: actions/download-artifact@v4
+        with:
+          name: server-jar
+          path: anotherviewer-web/build/libs
+
+      # 解析发布 tag（三个 job 的规则一致）：
+      #   - tag 推送：github.ref_name 即 tag（v1.2.0）
+      #   - 手动触发且填了 tag：用输入值（容忍漏写 v 前缀）
+      #   - 手动触发未填：自动取 v + gradle.properties 的 webVersion
+      - name: 解析发布版本
+        id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              TAG="$REF_NAME"
+            else
+              TAG="v$(grep -E '^webVersion[[:space:]]*=' gradle.properties | tail -1 | cut -d= -f2- | tr -d '[:space:]')"
+            fi
+          fi
+          case "$TAG" in v*) ;; *) TAG="v$TAG";; esac
+          # 一致性校验：jar/deb/rpm 版本全部派生自 webVersion；tag 与 webVersion
+          # 不一致时发布资产会自相矛盾 → 直接报错（先 bump webVersion 再重新打 tag）。
+          WEB_VER=$(grep -E '^webVersion[[:space:]]*=' gradle.properties | tail -1 | cut -d= -f2- | tr -d '[:space:]')
+          if [ "${TAG#v}" != "$WEB_VER" ]; then
+            echo "::error::发布 tag $TAG 与 gradle.properties 的 webVersion=v$WEB_VER 不一致；请先在提交中 bump webVersion、合入后再重新打 tag"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "发布 tag: $TAG"
+
+      - name: 确保 zip 工具可用
+        run: command -v zip >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y zip; }
+
+      - name: 运行 scripts/package.sh
+        run: |
+          set -euo pipefail
+          # 脚本自带：jar 探测（排除 -plain.jar）、bin/ 脚本注入、data/ 模板、chmod +x、
+          # 产出 dist/anotherviewer-<version>-<os>-<arch>.zip
+          bash scripts/package.sh
+          ls -l dist
+
+      - name: 上传 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-zip
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Docker 镜像：根 Dockerfile（eclipse-temurin:21-jre-jammy + fonts-noto-cjk，
+  # COPY anotherviewer-web/build/libs/anotherviewer-web-*.jar）。
+  # jar 复用 server job 产物（恰好一个文件，满足 COPY 单文件目标）。
+  # 注意：根 .dockerignore 排除了 anotherviewer-web/build/，与 Dockerfile 的 COPY
+  # 相矛盾（直接 docker build 会失败）→ 本 job 在 CI 检出上临时删除该排除行。
+  # 根治建议（仓库侧）：从 .dockerignore 移除该行，或调整 Dockerfile 取 jar 路径。
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Docker 镜像（GHCR）
+    runs-on: ubuntu-latest
+    needs: server
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载服务端 jar
+        uses: actions/download-artifact@v4
+        with:
+          name: server-jar
+          path: anotherviewer-web/build/libs
+
+      - name: 解析发布版本
+        id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              TAG="$REF_NAME"
+            else
+              TAG="v$(grep -E '^webVersion[[:space:]]*=' gradle.properties | tail -1 | cut -d= -f2- | tr -d '[:space:]')"
+            fi
+          fi
+          case "$TAG" in v*) ;; *) TAG="v$TAG";; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "发布 tag: $TAG"
+
+      - name: 修补 .dockerignore（CI 临时，不回写仓库）
+        run: |
+          set -euo pipefail
+          # Dockerfile COPY anotherviewer-web/build/libs/…，但 .dockerignore 排除了
+          # anotherviewer-web/build/ → 构建上下文里没有 jar，COPY 必失败。
+          # 删除该排除行；首行 "build/" 只匹配根级 build/（不含嵌套路径），无需处理。
+          sed -i '/^anotherviewer-web\/build\/$/d' .dockerignore
+          if grep -q '^anotherviewer-web/build/$' .dockerignore; then
+            echo "::error::.dockerignore 排除行删除失败"
+            exit 1
+          fi
+          # COPY 目标为单文件（app.jar）：glob 必须恰好命中一个 jar
+          test "$(ls anotherviewer-web/build/libs/anotherviewer-web-*.jar | wc -l)" -eq 1 \
+            || { echo "::error::build/libs 下 jar 数量不为 1，Dockerfile COPY 会失败"; exit 1; }
+
+      - name: 安装 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ghcr 镜像名必须全小写：仓库 owner 为 PegionFish → 镜像路径固定 pegionfish。
+      # 凭据使用内置 GITHUB_TOKEN（无需新建 secret），依赖顶层 packages: write。
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ghcr.io/pegionfish/anotherviewer:${{ steps.ver.outputs.tag }}
+            ghcr.io/pegionfish/anotherviewer:latest
+
+  # ---------------------------------------------------------------------------
+  # GitHub Release：聚合 android / server(deb+rpm) / zip 四个资产产物，
+  # 创建（或更新）对应 tag 的 Release。docker 镜像不落地为文件，
+  # 在 Release 说明里以 ghcr 拉取地址提示即可（见 body 注释）。
+  # ---------------------------------------------------------------------------
+  release:
+    name: GitHub Release
+    runs-on: ubuntu-latest
+    needs: [android, server, zip, docker]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 解析发布版本
+        id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              TAG="$REF_NAME"
+            else
+              TAG="v$(grep -E '^webVersion[[:space:]]*=' gradle.properties | tail -1 | cut -d= -f2- | tr -d '[:space:]')"
+            fi
+          fi
+          case "$TAG" in v*) ;; *) TAG="v$TAG";; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "发布 tag: $TAG"
+
+      - name: 下载 Android APK 资产
+        uses: actions/download-artifact@v4
+        with:
+          name: anotherviewer-android-appRelease-debug
+          path: release-assets
+
+      - name: 下载 deb 资产
+        uses: actions/download-artifact@v4
+        with:
+          name: server-deb
+          path: release-assets
+
+      - name: 下载 rpm 资产
+        uses: actions/download-artifact@v4
+        with:
+          name: server-rpm
+          path: release-assets
+
+      - name: 下载 zip 资产
+        uses: actions/download-artifact@v4
+        with:
+          name: release-zip
+          path: release-assets
+
+      - name: 列出待发布资产
+        run: |
+          set -euo pipefail
+          ls -l release-assets
+
+      - name: 创建 GitHub Release（附全部资产）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
+          # tag 不存在时（手动触发场景）在当前提交上创建 tag
+          target_commitish: ${{ github.sha }}
+          # 自动汇总自上一个 tag 以来的变更说明
+          generate_release_notes: true
+          files: release-assets/*
+          # 资产缺失时立即失败，避免发布出“缺件”的 Release
+          fail_on_unmatched_files: true
+          # 同 tag 重跑工作流时更新既有 Release 而非报错（补件/重发布友好）
+          overwrite: true
+          draft: false
+          prerelease: false

@@ -1,0 +1,59 @@
+# =============================================================================
+# 浏览器扩展（eh-cookie-sync-extension）轻量检查：零依赖自检 + 全量语法检查。
+# 触发：push / PR 中改动 eh-cookie-sync-extension/** 的提交。
+# 扩展为 MV3、零构建零依赖（package.json 无 dependencies），因此只做：
+#   1) node test/selftest.mjs —— lib/core.js 的自检测试（等价 npm test）；
+#   2) node --check —— 逐个 JS 源文件做纯语法校验（不执行）。
+# =============================================================================
+name: Extension Check
+
+on:
+  push:
+    paths:
+      - 'eh-cookie-sync-extension/**'
+  pull_request:
+    paths:
+      - 'eh-cookie-sync-extension/**'
+
+# 只读检查，不写任何东西
+permissions:
+  contents: read
+
+# 同一 ref 的旧运行可被新提交取代（检查类工作流，越快越好）
+concurrency:
+  group: extension-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 扩展自检与语法检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 扩展无 Node 版本强制要求（package.json 未声明 engines）；取 LTS 20。
+      - name: 安装 Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # selftest.mjs 零依赖；其 import '../lib/core.js' 按模块自身 URL 解析
+      # （与 CWD 无关）→ 可直接从仓库根运行，等价于扩展目录下 npm test
+      # （package.json "test": "node test/selftest.mjs"）。
+      # 失败时打印 "N passed, M failed" 并以退出码 1 结束 → CI 可直接判红。
+      - name: 运行自检（test/selftest.mjs）
+        run: node eh-cookie-sync-extension/test/selftest.mjs
+
+      # node --check 仅做语法解析、不执行代码。扩展 package.json 声明
+      # "type": "module" → 其中 .js 按 ESM 解析，.mjs 恒为 ESM，
+      # 与 MV3 service worker / 页面脚本的实际加载语义一致。
+      - name: 语法检查全部 JS 源（node --check）
+        run: |
+          set -euo pipefail
+          for f in background.js lib/core.js popup/popup.js tools/gen-icons.mjs test/selftest.mjs; do
+            echo "::group::$f"
+            node --check "eh-cookie-sync-extension/$f"
+            echo "::endgroup::"
+          done
