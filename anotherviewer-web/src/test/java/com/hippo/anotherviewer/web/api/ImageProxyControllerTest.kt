@@ -410,8 +410,8 @@ class ImageProxyControllerTest {
 
     @Test
     fun `streamGalleryImage returns 404 EH_UNAVAILABLE on cache miss when blocked`() {
+        `when`(imageCacheService.getCachedPageBytesInMemory(anyLong(), anyInt())).thenReturn(null)
         `when`(imageCacheService.findCachedPageFile(anyLong(), anyInt())).thenReturn(null)
-        `when`(imageCacheService.getCachedImageByKey(anyLong(), anyInt())).thenReturn(null)
         availability.recordFailure("connect timed out")
 
         mockMvc.perform(get("/api/v1/image/555/0"))
@@ -729,12 +729,11 @@ class ImageProxyControllerTest {
             "pushed serve must acquire the pool gate with (gid, page), got ${gate.acquired}"
         )
 
-        // 翻页预读 N+1：后台读下一页池文件 → serve 同款 cacheImageByKey 预热，且同样过闸。
+        // 翻页预读 N+1：后台读下一页池文件 → 预热阅读页内存池（cachePageBytesInMemory），且同样过闸。
         waitUntil { gate.acquired.contains("555" to 1) }
-        verify(imageCacheService, timeout(2_000)).cacheImageByKey(
+        verify(imageCacheService, timeout(2_000)).cachePageBytesInMemory(
             eq(gid), eq(1),
             argThatK<ByteArray> { it.contentEquals(byteArrayOf(9, 9, 9)) },
-            eq("jpg"),
         )
     }
 
@@ -757,7 +756,7 @@ class ImageProxyControllerTest {
             gate.acquired.none { it.first == "556" && it.second == 1 },
             "SSD profile must not prefetch the next pool page"
         )
-        verify(imageCacheService, never()).cacheImageByKey(anyLong(), anyInt(), any(), anyString())
+        verify(imageCacheService, never()).cachePageBytesInMemory(anyLong(), anyInt(), any())
     }
 
     @Test
@@ -777,10 +776,9 @@ class ImageProxyControllerTest {
             gate.acquired.contains("42" to 3),
             "upstream fetch serve must pass the gate with (gid, page), got ${gate.acquired}"
         )
-        verify(imageCacheService).cacheImageByKey(
+        verify(imageCacheService).cachePageBytesInMemory(
             eq(42L), eq(3),
             argThatK<ByteArray> { it.contentEquals("PAGEBYTES".toByteArray()) },
-            eq("jpg"),
         )
     }
 
@@ -1001,7 +999,7 @@ class ImageProxyControllerTest {
             "304 请求不得过池读闸门，got ${gate.acquired}"
         )
         // 304 不产生预读/缓存副作用。
-        verify(imageCacheService, never()).cacheImageByKey(anyLong(), anyInt(), any(), anyString())
+        verify(imageCacheService, never()).cachePageBytesInMemory(anyLong(), anyInt(), any())
     }
 
     @Test
@@ -1199,12 +1197,12 @@ class ImageProxyControllerTest {
 
     @Test
     fun `page byte cache hit content-type sniffs the bytes`() {
-        `when`(imageCacheService.findCachedPageFile(777L, 0)).thenReturn(null)
-        `when`(imageCacheService.getCachedImageByKey(777L, 0)).thenReturn(solidImageBytes("png", 30, 20))
+        // Wave 3b 第一读序：内存池字节命中即服务（不再经 getCachedImageByKey）。
+        `when`(imageCacheService.getCachedPageBytesInMemory(777L, 0)).thenReturn(solidImageBytes("png", 30, 20))
         site = FakeSite { canned(it, 200, "image/jpeg", "") }
         setUpClient(site)
 
-        // 阅读端点内存层字节命中 → 嗅探真实类型（旧行为硬编码 jpeg）。
+        // 阅读端点内存池字节命中 → 嗅探真实类型（旧行为硬编码 jpeg）。
         mockMvc.perform(get("/api/v1/image/777/0"))
             .andExpect(status().isOk)
             .andExpect(header().string("Content-Type", "image/png"))

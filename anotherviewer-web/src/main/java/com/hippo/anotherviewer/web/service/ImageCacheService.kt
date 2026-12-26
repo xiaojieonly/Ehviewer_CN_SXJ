@@ -393,6 +393,29 @@ class ImageCacheService(
      */
     fun findCachedPageFile(galleryId: Long, page: Int): File? = findPageFile(galleryId, page)
 
+    // ── Wave 3b: 阅读页内存池（keyed，memory-only）──────────────────────
+
+    /**
+     * 以 (gid, page) 预热阅读页内存池——设计上只进内存：Wave 3b 起阅读路径
+     * 不再创建 keyed 磁盘页缓存（{cachePath}/{gid}/{page}.{ext}），阅读页字节
+     * 驻留按字节加权的 LRU 池（上限 = [maxMemoryBytes]，经 cache.memory_pool_mb
+     * 热配置）。条目在压力下自然汰换、不跨重启持久；热重建按设计丢弃全部条目
+     * ——调用方必须把这里的 miss 当作「回上游再取」，绝不是「永久丢失」。
+     */
+    fun cachePageBytesInMemory(galleryId: Long, page: Int, data: ByteArray) {
+        putToMemory(pageKey(galleryId, page), data)
+    }
+
+    /**
+     * (gid, page) 的内存池专属读取：无磁盘兜底、无提升（promotion）。
+     *
+     * 存量 keyed 磁盘页仍经 [findCachedPageFile] 只读兜底服务（命中即服务、
+     * 不回填、不新增删除授权）。本读取器供下载物化路径（内存 → 下载池）取
+     * 阅读页已预热的字节，全程不产生任何新的磁盘页缓存写入。
+     */
+    fun getCachedPageBytesInMemory(galleryId: Long, page: Int): ByteArray? =
+        getFromMemory(pageKey(galleryId, page))
+
     /**
      * Locate an AI-enhanced page file under `{cachePath}/enhanced/{galleryId}/{page}.*`
      * produced by the processing pipeline. Returns null when no enhanced

@@ -1982,6 +1982,43 @@ class DownloadService(
             val fileName = "%08d.jpg".format(page)
             val file = File(downloadDir, fileName)
 
+            // Wave 3b 物化：阅读页内存池已预热的页直接写入下载池（内存 → 池文件），
+            // 零上游请求——上游软阻断/DOWN 期也能完成下载。池文件已存在的情形由
+            // existingPages 排除（上方防御分支）；池 miss / V 门拒收 / 原子写失败
+            // 一律落回下方上游取页环，部分命中天然按页支持。
+            if (!isStopped(task)) {
+                // 键口径映射（findPage 先例）：本函数 page 为 1-based（文件名/下载环
+                // 口径），内存池键为 0-based（阅读 API/缓存口径）→ page - 1。
+                val poolBytes = imageCacheService.getCachedPageBytesInMemory(task.gid, page - 1)
+                if (poolBytes != null) {
+                    when (val outcome = writePageWithOutcome(task.gid, page, file, poolBytes)) {
+                        PageWriteOutcome.Written -> {
+                            // 与上游取页成功路径同一记账口径（transfer/done/failedPages/
+                            // persistProgress/publishProgress）；唯一差异：物化没有
+                            // imageUrl，_url/ URL-keyed 缓存属 L3，不在此回填（下次
+                            // 真实下载或 /proxy 命中时自然补齐）。
+                            task.transfer.record(poolBytes.size)
+                            val current = done.incrementAndGet()
+                            task.failedPages.remove(page)
+                            persistProgress(task, current)
+                            publishProgress(task, 2, current, totalPages)
+                            logger.debug("Page {} materialized from memory pool for gid={}", page, task.gid)
+                            return
+                        }
+                        is PageWriteOutcome.Rejected ->
+                            logger.warn(
+                                "Memory-pool page {} for gid={} failed V gate ({}); falling back to upstream",
+                                page, task.gid, outcome.gate.reason
+                            )
+                        PageWriteOutcome.WriteFailed ->
+                            logger.warn(
+                                "Memory-pool page {} for gid={} atomic write failed; falling back to upstream",
+                                page, task.gid
+                            )
+                    }
+                }
+            }
+
             // V 门拒收时同页内再取一次 URL + 字节：新 URL 可能换到另一个
             // H@H 节点并返回完整页。只在本次页任务内多给一次机会，不改
             // [AutoRetryPolicy] 的轮级上限；每次重取仍走 fetchImageUrl /

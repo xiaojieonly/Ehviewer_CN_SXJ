@@ -458,15 +458,18 @@ class ImageProxyController(
             return serveFile(file, range)
         }
 
-        // 1. Serve from cache (memory/disk) when available.
-        val cachedFile = imageCacheService.findCachedPageFile(galleryId, page)
-        if (cachedFile != null) {
-            return serveFile(cachedFile, range)
-        }
-        val cached = imageCacheService.getCachedImageByKey(galleryId, page)
+        // 1. 内存池优先（Wave 3b L2）：阅读页字节驻留按字节加权的内存池
+        //    （(gid, page) keyed），可热重建、自然汰换、不落盘。
+        val cached = imageCacheService.getCachedPageBytesInMemory(galleryId, page)
         if (cached != null) {
             // P1-fix D: 字节命中（内存层）同样嗅探真实类型，不再硬编码 jpeg。
             return serveBytes(cached, sniffContentType(cached), range)
+        }
+        // 1b. 存量 keyed 磁盘页（{cachePath}/{gid}/）：只读兜底——命中即原样服务，
+        //     不回填、不再写；由既有全局驱逐自然 drain，不新增删除授权。
+        val cachedFile = imageCacheService.findCachedPageFile(galleryId, page)
+        if (cachedFile != null) {
+            return serveFile(cachedFile, range)
         }
 
         // 1.5. App-pushed download fallback: downloads/<gid>/%04d.<ext> (1-based).
@@ -595,16 +598,20 @@ class ImageProxyController(
     /**
      * 翻页预读 N+1（设计定稿 §二）：成功 serve 池页后，若 pageTurnPrefetchEnabled
      * （SSD 关、HDD/ZFS 开）且下一页池文件已存在，提交后台任务把该页读出并走与
-     * serve 相同的缓存填充路径（[ImageCacheService.cacheImageByKey]）预热进缓存。
+     * 阅读页内存池（[ImageCacheService.cachePageBytesInMemory]，Wave 3b：只进内存
+     * 池、不再写磁盘页缓存）预热。
      *
      * 约束：只预热本地池文件（绝不发起上游请求）；绝不递归预读 N+2（预读体不回
-     * 调本方法）；同页在途去重（[poolPrefetchInFlight]）；已入页缓存则跳过（幂等）；
+     * 调本方法）；同页在途去重（[poolPrefetchInFlight]）；已入内存池则跳过（幂等）；
      * 任何失败静默（debug 日志），绝不影响响应线程。预读本身也是池读，同样过
      * 池读闸门（受 HDD/ZFS 并发上限与页序约束）。
      */
     private fun schedulePoolPagePrefetch(galleryId: Long, servedPage: Int) {
         if (!storageTuning.pageTurnPrefetchEnabled) return
         val next = servedPage + 1
+        // 幂等跳过：已入内存池（Wave 3b 主判据），或存量 keyed 磁盘页仍在
+        // （只读兜底即可服务，无需预读）。
+        if (imageCacheService.getCachedPageBytesInMemory(galleryId, next) != null) return
         if (imageCacheService.findCachedPageFile(galleryId, next) != null) return
         val ref = downloadDirIndex.findPage(galleryId, next) ?: return
         val dir = downloadDirIndex.dirFor(galleryId) ?: return
@@ -616,7 +623,7 @@ class ImageProxyController(
         try {
             poolPrefetchExecutor.execute(
                 KeyedPrefetchTask(key, poolPrefetchInFlight) {
-                    runPoolPagePrefetch(galleryId, next, file, ref.ext)
+                    runPoolPagePrefetch(galleryId, next, file)
                 }
             )
         } catch (e: RejectedExecutionException) {
@@ -624,13 +631,13 @@ class ImageProxyController(
         }
     }
 
-    /** 预读任务体：双检缓存 → 过池读闸门读池文件 → 走 serve 同款缓存填充路径。失败静默。 */
-    private fun runPoolPagePrefetch(galleryId: Long, next: Int, file: File, ext: String) {
+    /** 预读任务体：双检内存池 → 过池读闸门读池文件 → 预热阅读页内存池（Wave 3b：不写磁盘页缓存）。失败静默。 */
+    private fun runPoolPagePrefetch(galleryId: Long, next: Int, file: File) {
         try {
             // 提交→执行之间可能已被其它请求/预读填充：双检后再读。
-            if (imageCacheService.findCachedPageFile(galleryId, next) != null) return
+            if (imageCacheService.getCachedPageBytesInMemory(galleryId, next) != null) return
             val bytes = poolReadGate.acquire(poolGateDirectory(galleryId), next).use { file.readBytes() }
-            imageCacheService.cacheImageByKey(galleryId, next, bytes, ext)
+            imageCacheService.cachePageBytesInMemory(galleryId, next, bytes)
         } catch (e: Exception) {
             logger.debug("Pool page prefetch failed for gid={} page={}", galleryId, next, e)
         }
@@ -742,8 +749,8 @@ class ImageProxyController(
             if (bytes == null || bytes.isEmpty()) {
                 return notFound(galleryId, page)
             }
-            val ext = extensionFromMime(contentType)
-            imageCacheService.cacheImageByKey(galleryId, page, bytes, ext)
+            // Wave 3b：阅读页回填只进内存池（L2），不再写 keyed 磁盘页缓存。
+            imageCacheService.cachePageBytesInMemory(galleryId, page, bytes)
             MetricsController.imagesServed.incrementAndGet()
             serveBytes(bytes, contentType, null)
         } catch (e: Exception) {
@@ -989,16 +996,6 @@ class ImageProxyController(
         }
         if (start > end) return null
         return start to end
-    }
-
-    private fun extensionFromMime(contentType: String): String {
-        val mime = contentType.substringBefore(';').trim().lowercase()
-        return when (mime) {
-            "image/png" -> "png"
-            "image/webp" -> "webp"
-            "image/gif" -> "gif"
-            else -> "jpg"
-        }
     }
 
     /**

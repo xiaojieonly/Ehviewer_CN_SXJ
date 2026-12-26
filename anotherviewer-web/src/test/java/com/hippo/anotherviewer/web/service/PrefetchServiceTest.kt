@@ -31,6 +31,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * Deterministic (no network) tests for [PrefetchService]: cached pages are
  * skipped, error chains stop early, the executor/semaphore bounds hold, and
  * prefetching never goes past the known page count.
+ *
+ * Wave 3b：预读回填目标是阅读页内存池（[ImageCacheService.cachePageBytesInMemory]，
+ * keyed 0-based，memory-only）——不再有 keyed 磁盘页缓存写入。
  */
 class PrefetchServiceTest {
 
@@ -62,10 +65,6 @@ class PrefetchServiceTest {
         `when`(call.execute()).thenReturn(response)
         `when`(response.code).thenReturn(200)
         `when`(response.isSuccessful).thenReturn(true)
-        // OkHttp 4.x: Response.header(name) is a Kotlin default-arg method that
-        // compiles to header(name, null); a single anyString() matcher no longer
-        // matches the 2-arg JVM signature, so stub the concrete header instead.
-        `when`(response.header("Content-Type")).thenReturn("image/jpeg")
         `when`(response.body).thenAnswer { ByteArray(64).toResponseBody("image/jpeg".toMediaType()) }
 
         `when`(galleryLookup.findToken(gid)).thenReturn(token)
@@ -82,19 +81,21 @@ class PrefetchServiceTest {
     // ── happy path / cache skipping ─────────────────────────────
 
     @Test
-    fun `prefetches the next pages and writes them into the cache`() {
+    fun `prefetches the next pages and writes them into the memory pool`() {
         service.prefetchAround(gid, 2) // 0-based page 2 → targets 3, 4, 5
 
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(4))
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(5))
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(6))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(3), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(4), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(5), any(ByteArray::class.java), eq("jpg"))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(3), any(ByteArray::class.java))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(4), any(ByteArray::class.java))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(5), any(ByteArray::class.java))
     }
 
     @Test
     fun `skips pages already cached`() {
+        // isCached 语义不变：存量 keyed 磁盘页（findCachedPageFile）或内存条目
+        // （getCachedImageByKey，含内存层/磁盘回退）都算「已缓存」，跳过预读。
         `when`(imageCache.getCachedImageByKey(gid, 4)).thenReturn(ByteArray(16))
 
         service.prefetchAround(gid, 2) // targets 3, 4, 5 — page 4 is cached
@@ -102,9 +103,9 @@ class PrefetchServiceTest {
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(4))
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(6))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(5))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(3), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(5), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, never()).cacheImageByKey(eq(gid), eq(4), any(ByteArray::class.java), eq("jpg"))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(3), any(ByteArray::class.java))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(5), any(ByteArray::class.java))
+        verify(imageCache, never()).cachePageBytesInMemory(eq(gid), eq(4), any(ByteArray::class.java))
     }
 
     // ── error handling ──────────────────────────────────────────
@@ -117,7 +118,7 @@ class PrefetchServiceTest {
 
         verify(galleryLookup, timeout(5000)).fetchPageCount(eq(gid), eq(token))
         verify(galleryLookup, never()).fetchImageUrl(anyLong(), anyString(), anyInt())
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     @Test
@@ -133,9 +134,9 @@ class PrefetchServiceTest {
         // must stop there and never touch page 5.
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(4))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(5))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(1), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(2), any(ByteArray::class.java), eq("jpg"))
-        verify(imageCache, never()).cacheImageByKey(eq(gid), eq(3), any(ByteArray::class.java), eq("jpg"))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(1), any(ByteArray::class.java))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(2), any(ByteArray::class.java))
+        verify(imageCache, never()).cachePageBytesInMemory(eq(gid), eq(3), any(ByteArray::class.java))
     }
 
     @Test
@@ -146,7 +147,7 @@ class PrefetchServiceTest {
 
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(2))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(3))
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     @Test
@@ -157,7 +158,7 @@ class PrefetchServiceTest {
 
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(2))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(3))
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     @Test
@@ -168,7 +169,7 @@ class PrefetchServiceTest {
 
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(2))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(3))
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     // ── page count boundary ─────────────────────────────────────
@@ -179,7 +180,7 @@ class PrefetchServiceTest {
 
         verify(galleryLookup, timeout(5000)).fetchImageUrl(eq(gid), eq(token), eq(10))
         verify(galleryLookup, never()).fetchImageUrl(eq(gid), eq(token), eq(11))
-        verify(imageCache, timeout(5000)).cacheImageByKey(eq(gid), eq(9), any(ByteArray::class.java), eq("jpg"))
+        verify(imageCache, timeout(5000)).cachePageBytesInMemory(eq(gid), eq(9), any(ByteArray::class.java))
     }
 
     @Test
@@ -188,7 +189,7 @@ class PrefetchServiceTest {
 
         Thread.sleep(300)
         verify(galleryLookup, never()).fetchImageUrl(anyLong(), anyString(), anyInt())
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     // ── guards / bounds ─────────────────────────────────────────
@@ -202,7 +203,7 @@ class PrefetchServiceTest {
         Thread.sleep(300)
         verify(galleryLookup, never()).fetchPageCount(anyLong(), anyString())
         verify(galleryLookup, never()).fetchImageUrl(anyLong(), anyString(), anyInt())
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     @Test
@@ -224,7 +225,7 @@ class PrefetchServiceTest {
         verify(galleryLookup, never()).findToken(anyLong())
         verify(galleryLookup, never()).fetchPageCount(anyLong(), anyString())
         verify(galleryLookup, never()).fetchImageUrl(anyLong(), anyString(), anyInt())
-        verify(imageCache, never()).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, never()).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 
     @Test
@@ -266,6 +267,6 @@ class PrefetchServiceTest {
         verify(galleryLookup, timeout(5000).times(2)).fetchImageUrl(anyLong(), anyString(), anyInt())
         release.countDown()
         verify(galleryLookup, timeout(10000).times(24)).fetchImageUrl(anyLong(), anyString(), anyInt())
-        verify(imageCache, timeout(10000).times(24)).cacheImageByKey(anyLong(), anyInt(), any(ByteArray::class.java), anyString())
+        verify(imageCache, timeout(10000).times(24)).cachePageBytesInMemory(anyLong(), anyInt(), any(ByteArray::class.java))
     }
 }

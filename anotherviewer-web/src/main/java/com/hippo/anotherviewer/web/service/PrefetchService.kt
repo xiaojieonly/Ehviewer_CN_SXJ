@@ -4,8 +4,6 @@ import com.hippo.anotherviewer.client.SiteRequestBuilder
 import com.hippo.anotherviewer.client.SiteUrl
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import org.slf4j.LoggerFactory
-import org.springframework.http.HttpHeaders
-import org.springframework.http.MediaType
 import org.springframework.stereotype.Service
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -14,7 +12,8 @@ import java.util.concurrent.Semaphore
 
 /**
  * Reader prefetch: after a gallery page P is served on a cache miss, warm the
- * image cache for P+1 .. min(P+prefetchPages, pageCount) in the background.
+ * reader-page memory pool (Wave 3b: memory-only — no keyed disk page cache
+ * writes) for P+1 .. min(P+prefetchPages, pageCount) in the background.
  *
  * All work runs on a small daemon pool ([MAX_PREFETCH_THREADS]) guarded by an
  * in-flight [Semaphore] ([MAX_IN_FLIGHT_PREFETCHES]) so prefetching can never
@@ -114,7 +113,7 @@ class PrefetchService(
                 logger.debug("Reader prefetch stopped at gid={} page={}: image fetch failed", galleryId, target)
                 return
             }
-            imageCacheService.cacheImageByKey(galleryId, target, fetched.bytes, fetched.extension)
+            imageCacheService.cachePageBytesInMemory(galleryId, target, fetched.bytes)
         }
     }
 
@@ -130,8 +129,7 @@ class PrefetchService(
                 if (response.code == 509 || !response.isSuccessful) return null
                 val bytes = response.body?.bytes()
                 if (bytes == null || bytes.isEmpty()) return null
-                val contentType = response.header(HttpHeaders.CONTENT_TYPE) ?: MediaType.IMAGE_JPEG_VALUE
-                FetchedImage(bytes, extensionFromMime(contentType))
+                FetchedImage(bytes)
             } finally {
                 response.close()
             }
@@ -141,15 +139,5 @@ class PrefetchService(
         }
     }
 
-    private data class FetchedImage(val bytes: ByteArray, val extension: String)
-
-    private fun extensionFromMime(contentType: String): String {
-        val mime = contentType.substringBefore(';').trim().lowercase()
-        return when (mime) {
-            "image/png" -> "png"
-            "image/webp" -> "webp"
-            "image/gif" -> "gif"
-            else -> "jpg"
-        }
-    }
+    private data class FetchedImage(val bytes: ByteArray)
 }
