@@ -62,7 +62,7 @@ import okhttp3.ResponseBody;
 public class WebUiTier2ProxyInterceptorTest {
 
     private static final WebUiConfig SERVER =
-            new WebUiConfig("http", "<lan-host>", 8080, "", "");
+            new WebUiConfig("http", "nas.example.test", 8080, "", "");
 
     private WebUiSettings settings;
     private WebUiTier2ProxyInterceptor interceptor;
@@ -223,9 +223,9 @@ public class WebUiTier2ProxyInterceptorTest {
         // The app's own calls to the paired server (sync / reader structured
         // API) must not be wrapped into the site proxy.
         for (String url : new String[]{
-                "http://<lan-host>:8080/api/v1/sync/push",
-                "http://<lan-host>:8080/api/v1/image/1001/0",
-                "http://<lan-host>:8080/api/v1/site/proxy?url=anything"}) {
+                "http://nas.example.test:8080/api/v1/sync/push",
+                "http://nas.example.test:8080/api/v1/image/1001/0",
+                "http://nas.example.test:8080/api/v1/site/proxy?url=anything"}) {
             Request request = new Request.Builder().url(url).build();
             assertSame(url, request, proceed(request));
         }
@@ -245,7 +245,7 @@ public class WebUiTier2ProxyInterceptorTest {
                 .build());
 
         assertEquals("http", proceeded.url().scheme());
-        assertEquals("<lan-host>", proceeded.url().host());
+        assertEquals("nas.example.test", proceeded.url().host());
         assertEquals(8080, proceeded.url().port());
         assertEquals("/api/v1/site/proxy", proceeded.url().encodedPath());
         assertEquals("the original URL travels as the url param, path/query intact",
@@ -266,10 +266,10 @@ public class WebUiTier2ProxyInterceptorTest {
         assertEquals(1, proceeded.url().querySize());
         assertEquals(original, proceeded.url().queryParameter("url"));
         assertTrue(proceeded.url().toString().startsWith(
-                "http://<lan-host>:8080/api/v1/site/proxy?url="));
+                "http://nas.example.test:8080/api/v1/site/proxy?url="));
         assertFalse("raw '&' inside the value must stay percent-encoded",
                 proceeded.url().toString().substring(
-                        "http://<lan-host>:8080/api/v1/site/proxy?url=".length())
+                        "http://nas.example.test:8080/api/v1/site/proxy?url=".length())
                         .contains("&"));
     }
 

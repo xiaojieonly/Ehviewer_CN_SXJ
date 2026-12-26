@@ -81,22 +81,35 @@ jcheck "405 envelope code" "$E405" "error.code" "METHOD_NOT_ALLOWED"
 E400=$(curl -s -m 15 -X POST "$BASE/api/v1/favorite/add" -H 'content-type: application/json' -d '{"gid":0,"token":"x"}')
 jcheck "400 validation envelope" "$E400" "error.code" "VALIDATION_ERROR"
 
-section "E2E-1/N-3/E2E-8 preferences"
+section "E2E-1/N-3/E2E-8 preferences (v4 服务器到达戳)"
 PUSH0=$(curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000000,"entities":{"preferences":{"preferences":"{\"general\":{\"theme\":\"dark\",\"foreignKey\":true},\"mystery\":42}","lastModified":1755000000000,"deviceId":"api-test-1"}}}')
 jcheck "push prefs success" "$PUSH0" "success" "True"
 ck "GET /preferences 200 (异构串容错)" 200 "$BASE/api/v1/preferences"
 PREF=$(curl -s -m 15 "$BASE/api/v1/preferences")
 jcheck "pref theme=dark 生效" "$PREF" "general.theme" "dark"
-# N-3 LWW: 旧戳不覆盖
+# N-3 LWW（v4 到达戳，sync-conflict-rules §5.1 / ADR 0006 D1）：客户端上送
+# lastModified 不参与仲裁，后到达的 push 胜。带更旧客户端戳的 push 同样后到胜。
 curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000001,"entities":{"preferences":{"preferences":"{\"general\":{\"theme\":\"light\"}}","lastModified":1754000000000,"deviceId":"api-test-1"}}}' > /dev/null
 PREF2=$(curl -s -m 15 "$BASE/api/v1/preferences")
-jcheck "LWW: 旧戳不覆盖 (theme 仍 dark)" "$PREF2" "general.theme" "dark"
-# E2E-8: lastModified 保留客户端值
+jcheck "到达戳: 后到胜 (theme light)" "$PREF2" "general.theme" "light"
+# E2E-8（v4）: pull 返回服务器到达戳，而非客户端上送值（客户端戳不落库）。
 PL=$(curl -s -m 15 "$BASE/api/v1/sync/pull?since=0")
-jcheck "preferences lastModified=客户端值" "$PL" "entities.preferences.lastModified" "1755000000000"
+echo "$PL" | python3 -c "
+import json, sys
+try:
+    p = json.load(sys.stdin)['entities']['preferences']
+except Exception:
+    sys.exit(1)
+lm = p.get('lastModified')
+ok = isinstance(lm, int) and lm > 1755000000000 and lm != 1754000000000
+sys.exit(0 if ok else 1)
+" && { PASS=$((PASS+1)); echo "  ✓ preferences lastModified=服务器到达戳 (E2E-8 v4)"; } || { FAIL=$((FAIL+1)); FAILED_NAMES+=("preferences lastModified=服务器到达戳 (E2E-8 v4)"); echo "  ✗ preferences E2E-8: 期望服务器到达戳(>1755000000000 且非客户端值) got $(jq_get "$PL" "entities.preferences.lastModified")"; }
+# 恢复 dark（到达戳下后到胜）供后续读回。
+curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000002,"entities":{"preferences":{"preferences":"{\"general\":{\"theme\":\"dark\",\"foreignKey\":true},\"mystery\":42}","lastModified":1755000000002,"deviceId":"api-test-1"}}}' > /dev/null
+jcheck "preferences 恢复 theme=dark" "$(curl -s -m 15 "$BASE/api/v1/preferences")" "general.theme" "dark"
 
 section "同步域: H-3/N-1/M-13/M-14/E2E-4"
-# 全实体 push（含 lastModified=0 记录验证 since=0 边界）
+# 全实体 push（各类型字段透传；lastModified=0 的边界记录稍后单独推）
 PUSH1=$(curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000010,"entities":{
  "favorites":[{"gid":1001,"token":"t1","title":"Fav One","category":512,"rating":4,"rated":true,"simpleTags":"a;b","pages":5,"favoriteSlot":2,"lastModified":1755000000010,"deviceId":"api-test-1"}],
  "history":[{"gid":2001,"token":"t2","title":"Hist One","category":2,"rating":0,"rated":false,"mode":9,"time":1755000000011,"lastModified":1755000000011,"deviceId":"api-test-1"}],
@@ -153,18 +166,30 @@ rec = [r for r in h if r.get('gid') == 2001]
 sys.exit(0 if rec and rec[0].get('mode') == 9 else 1)
 " && { PASS=$((PASS+1)); echo "  ✓ history/list mode=9 回显 (M-13 REST)"; } || { FAIL=$((FAIL+1)); FAILED_NAMES+=("history/list mode=9 回显 (M-13 REST)"); echo "  ✗ history/list mode=9 (M-13 REST) 集合断言失败: $(echo "$HL0" | head -c 300)"; }
 curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000020,"entities":{"history":[{"gid":2001,"token":"t2","title":"","category":0,"mode":0,"time":0,"lastModified":1755000000021,"deviceId":"api-test-1","deleted":true}]}}' > /dev/null
-PULL2=$(curl -s -m 15 "$BASE/api/v1/sync/pull?since=1755000000019")
-jcheck "增量 pull 传播墓碑 deleted=true (N-1)" "$PULL2" "entities.history.0.deleted" "True"
-# 复跑稳健恢复（H-3 同族）：N-1 的墓碑会跨跑残留——软删行保留原 view time，
-# 下一跑同戳 live 重推与之平局，按 §5.1③ first-received 无法复活，M-13 REST
-# 断言将看不到活记录。以墙钟新戳重看一次（严格新于此前的 view time）恢复活态，
-# 保证同一 data dir 连跑 N 遍幂等。
+# v4 到达戳：增量 since 用上一拉返回的服务器水位（serverTimestamp）。
+# 固定旧戳（1755000000019）在到达戳下远早于所有记录，会退化为全量。
+PULL1_TS=$(jq_get "$PULL" "serverTimestamp")
+PULL2=$(curl -s -m 15 "$BASE/api/v1/sync/pull?since=$PULL1_TS")
+# 集合断言：契约不承诺 pull 顺序，按 gid 定位墓碑行再断言 deleted=true。
+echo "$PULL2" | python3 -c "
+import json, sys
+try:
+    h = json.load(sys.stdin)['entities']['history']
+except Exception:
+    sys.exit(1)
+rec = [r for r in h if r.get('gid') == 2001]
+ok = bool(rec) and rec[0].get('deleted') is True
+sys.exit(0 if ok else 1)
+" && { PASS=$((PASS+1)); echo "  ✓ 增量 pull 传播墓碑 deleted=true (N-1)"; } || { FAIL=$((FAIL+1)); FAILED_NAMES+=("增量 pull 传播墓碑 deleted=true (N-1)"); echo "  ✗ 增量 pull N-1 集合断言失败 (since=$PULL1_TS): $(echo "$PULL2" | head -c 300)"; }
+# 复跑稳健恢复：N-1 的墓碑会跨跑残留。v4 到达戳下每次 push 重新盖戳（后到胜），
+# 下一跑 live 重推会复活该记录；M-13 REST 断言需看到活记录。保证同一 data dir
+# 连跑 N 遍幂等。
 NOW_MS=$(python3 -c "import time; print(int(time.time()*1000))")
 curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d "{\"deviceId\":\"api-test-1\",\"timestamp\":$NOW_MS,\"entities\":{\"history\":[{\"gid\":2001,\"token\":\"t2\",\"title\":\"Hist One\",\"category\":2,\"rating\":0,\"rated\":false,\"mode\":9,\"time\":$NOW_MS,\"lastModified\":$NOW_MS,\"deviceId\":\"api-test-1\"}]}}" > /dev/null
-# H-3 since=0 边界: lastModified=0 记录
-# （leader 裁决：契约不承诺 pull 顺序——@Index 后 SQLite 行序可变，下标断言作废；
-#  改集合断言：history 集合包含 gid=5001 且其 lastModified=0/deleted=false，
-#  且包含 gid=2001。H-3 原意保留：since=0 全量拉取必须含 lm=0 记录。）
+# H-3 since=0 边界（v4 到达戳）：客户端上送 lastModified=0 的记录落库时统一盖
+# 服务器到达戳，不再落库 0 戳。since=0 全量必须返回 gid=5001 且 lastModified>0
+# （客户端 0 戳不落库）、deleted=false，并包含 gid=2001。真正 lastModified=0 的
+# 存量行由 web 单测覆盖（SyncControllerTest / SyncServiceTest 直接 seed）。
 curl -s -m 15 -X POST "$BASE/api/v1/sync/push" -H 'content-type: application/json' -d '{"deviceId":"api-test-1","timestamp":1755000000030,"entities":{"history":[{"gid":5001,"token":"z","title":"Zero","category":0,"mode":0,"time":0,"lastModified":0,"deviceId":"api-test-1"}]}}' > /dev/null
 PULL3=$(curl -s -m 15 "$BASE/api/v1/sync/pull?since=0")
 echo "$PULL3" | python3 -c "
@@ -174,10 +199,11 @@ try:
 except Exception:
     sys.exit(1)
 zero = [r for r in h if r.get('gid') == 5001]
-ok = bool(zero) and zero[0].get('lastModified') == 0 and not zero[0].get('deleted')
+lm = zero[0].get('lastModified') if zero else None
+ok = bool(zero) and isinstance(lm, int) and lm > 0 and not zero[0].get('deleted')
 ok = ok and any(r.get('gid') == 2001 for r in h)
 sys.exit(0 if ok else 1)
-" && { PASS=$((PASS+1)); echo "  ✓ since=0 返回 lastModified=0 记录 (H-3)"; } || { FAIL=$((FAIL+1)); FAILED_NAMES+=("since=0 返回 lastModified=0 记录 (H-3)"); echo "  ✗ since=0 H-3 集合断言失败: $(echo "$PULL3" | head -c 300)"; }
+" && { PASS=$((PASS+1)); echo "  ✓ since=0 返回 gid=5001 且为服务器到达戳 (H-3 v4)"; } || { FAIL=$((FAIL+1)); FAILED_NAMES+=("since=0 返回 gid=5001 且为服务器到达戳 (H-3 v4)"); echo "  ✗ since=0 H-3 集合断言失败: $(echo "$PULL3" | head -c 300)"; }
 
 section "收藏/历史 REST (E2E-4/N-5)"
 ck "POST /favorite/add 200" 200 -X POST "$BASE/api/v1/favorite/add" -H 'content-type: application/json' -d '{"gid":6001,"token":"t6","title":"Slot Test","category":512,"slot":99}'
@@ -192,15 +218,17 @@ jcheck "slot=99 clamp 到 9 (N-5)" "$FAV" "favorites.0.gid" "6001"
 
 section "设置 (M-5)"
 S0=$(curl -s -m 15 "$BASE/api/v1/settings")
-# 复跑稳健（H-3 同族）：workerCount 持久化在 data dir——干净库首跑是缺省 3，
-# 复跑看到上一跑持久化的 7；两者均为合法状态，断言保留读回校验。
-WC0=$(jq_get "$S0" "download.workerCount")
-if [ "$WC0" = "3" ] || [ "$WC0" = "7" ]; then PASS=$((PASS+1)); echo "  ✓ GET /settings 200 (download.workerCount=$WC0)";
-else FAIL=$((FAIL+1)); FAILED_NAMES+=("GET /settings 200"); echo "  ✗ GET /settings 200: download.workerCount expect 3 (干净) 或 7 (复跑持久化) got $WC0"; fi
-ck "PUT /settings 非法 workerCount -> 400" 400 -X PUT "$BASE/api/v1/settings" -H 'content-type: application/json' -d '{"download":{"workerCount":99999}}'
-ck "PUT /settings 合法 -> 200" 200 -X PUT "$BASE/api/v1/settings" -H 'content-type: application/json' -d '{"download":{"workerCount":7}}'
+# 复跑稳健：maxConcurrentGalleries 持久化在 data dir——干净库首跑是缺省 3，
+# 复跑看到上一跑持久化的 7；两者均为合法状态（范围 1..20）。
+GC0=$(jq_get "$S0" "download.maxConcurrentGalleries")
+if [ "$GC0" = "3" ] || [ "$GC0" = "7" ]; then PASS=$((PASS+1)); echo "  ✓ GET /settings 200 (download.maxConcurrentGalleries=$GC0)";
+else FAIL=$((FAIL+1)); FAILED_NAMES+=("GET /settings 200"); echo "  ✗ GET /settings 200: download.maxConcurrentGalleries expect 3 (干净) 或 7 (复跑持久化) got $GC0"; fi
+ck "PUT /settings 非法 maxConcurrentGalleries -> 400" 400 -X PUT "$BASE/api/v1/settings" -H 'content-type: application/json' -d '{"download":{"maxConcurrentGalleries":99999}}'
+ck "PUT /settings 非法 maxConcurrentImages -> 400" 400 -X PUT "$BASE/api/v1/settings" -H 'content-type: application/json' -d '{"download":{"maxConcurrentImages":99999}}'
+ck "PUT /settings 合法 -> 200" 200 -X PUT "$BASE/api/v1/settings" -H 'content-type: application/json' -d '{"download":{"maxConcurrentGalleries":7,"maxConcurrentImages":7}}'
 S1=$(curl -s -m 15 "$BASE/api/v1/settings")
-jcheck "workerCount=7 持久化" "$S1" "download.workerCount" "7"
+jcheck "maxConcurrentGalleries=7 持久化" "$S1" "download.maxConcurrentGalleries" "7"
+jcheck "maxConcurrentImages=7 持久化" "$S1" "download.maxConcurrentImages" "7"
 
 section "备份导出 (M-12 无关 / T-3 日志)"
 ck "GET /backup/export 200" 200 "$BASE/api/v1/backup/export" -o "$TMP_DIR/backup.zip"

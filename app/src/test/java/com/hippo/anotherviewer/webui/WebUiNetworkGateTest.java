@@ -195,7 +195,7 @@ public class WebUiNetworkGateTest {
     public void ipv4SubnetString_masksHostBits_keepsPrefix() {
         byte[] address = {(byte) 192, (byte) 168, 6, (byte) 141};
 
-        assertEquals("<lan-subnet>/24", WebUiNetworkGate.ipv4SubnetString(address, 24));
+        assertEquals("192.168.6.0/24", WebUiNetworkGate.ipv4SubnetString(address, 24));
     }
 
     @Test

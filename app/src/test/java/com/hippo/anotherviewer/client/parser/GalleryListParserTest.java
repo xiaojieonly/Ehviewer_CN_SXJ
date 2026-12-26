@@ -69,6 +69,28 @@ public class GalleryListParserTest {
     this.file = file;
   }
 
+  /**
+   * fixture 中带 `.gt` / `.gtl` 标签的真实列表行数（按 HTML 统计）。
+   * 精简页（EMinimal 等）本来就没有标签区，不能要求每一行都回填 simpleTags；
+   * 只要求「HTML 里有标签的行，parserTag 必须回填」。
+   */
+  private static int expectedTaggedRows(String file) {
+    switch (file) {
+      case E_COMPAT:
+      case E_EXTENDED:
+      case EX_COMPAT:
+      case EX_EXTENDED:
+        return 24;
+      case E_MINIMAL_PLUS:
+      case E_THUMBNAIL:
+      case EX_MINIMAL_PLUS:
+      case EX_THUMBNAIL:
+        return 5;
+      default: // EMinimal / ExMinimal：列表行没有标签区
+        return 0;
+    }
+  }
+
   @Test
   public void testParse() throws Exception {
     InputStream resource = GalleryPageApiParserTest.class.getResourceAsStream(file);
@@ -79,21 +101,24 @@ public class GalleryListParserTest {
 
     assertEquals(25, result.galleryInfoList.size());
 
+    final int expectedWithTags = expectedTaggedRows(file);
+    final int[] taggedRows = { 0 };
+
     result.galleryInfoList.forEach(gi -> {
 //      assertNotEquals(0, gi.gid);
 //      assertNotEquals(0, gi.token);
       assertNotNull(gi.title);
 
-      // 标签必须被解析出来：parserTag() 从 .gt/.gtl 的 title 属性读到
-      // namespace:tag 后回填 simpleTags。这条断言曾经是注释掉的，导致
-      // 「列表行 simpleTags 恒为 null」这个缺陷长期没被发现——规则引擎的
-      // 标签谓词因此全部失明（includeTags 落到 AMBIGUOUS、excludeTags 静默放行）。
-      assertNotNull("列表行必须带标签：" + gi.title, gi.simpleTags);
-      assertTrue("标签不该是空数组：" + gi.title, gi.simpleTags.length > 0);
-      // 完整形态是 namespace:tag，规则引擎按冒号切分命名空间。
-      assertTrue(
-          "至少应有带命名空间的标签：" + Arrays.toString(gi.simpleTags),
-          Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")));
+      // 标签回填：parserTag() 从 .gt/.gtl 的 title 属性读到 namespace:tag
+      // 后写入 simpleTags。只有 HTML 里带标签的行才应有 simpleTags——原先
+      // 「每行都必须带标签」的断言对无标签 fixture（EMinimal 等）不成立。
+      if (gi.simpleTags != null && gi.simpleTags.length > 0) {
+        taggedRows[0]++;
+        // 完整形态是 namespace:tag，规则引擎按冒号切分命名空间。
+        assertTrue(
+            "至少应有带命名空间的标签：" + Arrays.toString(gi.simpleTags),
+            Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")));
+      }
 
 //      assertNotEquals(0, gi.category);
 //      assertNotEquals(SiteUtils.UNKNOWN, gi.category);
@@ -116,5 +141,6 @@ public class GalleryListParserTest {
       }
 //      assertNotEquals(0, gi.pages);
     });
+    assertEquals("带标签的列表行数应与 fixture 一致：" + file, expectedWithTags, taggedRows[0]);
   }
 }

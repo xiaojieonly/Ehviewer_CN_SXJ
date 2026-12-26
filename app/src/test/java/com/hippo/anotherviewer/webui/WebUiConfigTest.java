@@ -31,10 +31,10 @@ public class WebUiConfigTest {
 
     @Test
     public void testValidHostAndPort() {
-        assertNull(WebUiConfig.validate("<lan-host>", 8080));
+        assertNull(WebUiConfig.validate("nas.example.test", 8080));
         assertNull(WebUiConfig.validate("my-server.local", WebUiConfig.MAX_PORT));
-        assertNull(WebUiConfig.validate("http://<lan-host>", 8080));
-        assertNull(WebUiConfig.validate("<lan-host>:8080", 8080));
+        assertNull(WebUiConfig.validate("http://nas.example.test", 8080));
+        assertNull(WebUiConfig.validate("nas.example.test:8080", 8080));
     }
 
     @Test
@@ -46,24 +46,24 @@ public class WebUiConfigTest {
 
     @Test
     public void testIllegalCharactersRejected() {
-        assertNotNull(WebUiConfig.validate("<lan-host> !", 8080));
+        assertNotNull(WebUiConfig.validate("nas.example.test !", 8080));
         assertNotNull(WebUiConfig.validate("ho st", 8080));
         assertNotNull(WebUiConfig.validate("host;drop", 8080));
     }
 
     @Test
     public void testPortRange() {
-        assertNull(WebUiConfig.validate("<lan-host>", 1));
-        assertNull(WebUiConfig.validate("<lan-host>", WebUiConfig.MAX_PORT));
-        assertNotNull(WebUiConfig.validate("<lan-host>", 0));
-        assertNotNull(WebUiConfig.validate("<lan-host>", -1));
-        assertNotNull(WebUiConfig.validate("<lan-host>", WebUiConfig.MAX_PORT + 1));
+        assertNull(WebUiConfig.validate("nas.example.test", 1));
+        assertNull(WebUiConfig.validate("nas.example.test", WebUiConfig.MAX_PORT));
+        assertNotNull(WebUiConfig.validate("nas.example.test", 0));
+        assertNotNull(WebUiConfig.validate("nas.example.test", -1));
+        assertNotNull(WebUiConfig.validate("nas.example.test", WebUiConfig.MAX_PORT + 1));
     }
 
     @Test
     public void testValidatedValuesProduceUsableBaseUrl() {
-        assertNull(WebUiConfig.validate("<lan-host>", 8080));
-        WebUiConfig config = new WebUiConfig("http", "<lan-host>", 8080, "", "");
-        assertEquals("http://<lan-host>:8080", config.baseUrl());
+        assertNull(WebUiConfig.validate("nas.example.test", 8080));
+        WebUiConfig config = new WebUiConfig("http", "nas.example.test", 8080, "", "");
+        assertEquals("http://nas.example.test:8080", config.baseUrl());
     }
 }

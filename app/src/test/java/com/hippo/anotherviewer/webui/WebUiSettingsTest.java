@@ -48,8 +48,9 @@ public class WebUiSettingsTest {
         context.getSharedPreferences("webui_settings", Context.MODE_PRIVATE)
                 .edit().clear().commit();
         settings = new WebUiSettings(context);
-        serverA = new WebUiConfig("http", "<lan-host>", 8080, "", "");
-        serverB = new WebUiConfig("http", "<lan-host>", 8080, "", "");
+        // RFC 2606 .test 保留域：合法主机名，两台服务器必须是不同的地址。
+        serverA = new WebUiConfig("http", "nas-a.example.test", 8080, "", "");
+        serverB = new WebUiConfig("http", "nas-b.example.test", 8080, "", "");
     }
 
     @Test
@@ -71,7 +72,7 @@ public class WebUiSettingsTest {
     @Test
     public void testSameServerKeyReadsBackSameValue() {
         settings.setLastSyncTimestamp(serverA.baseUrl(), 42L);
-        assertEquals(42L, settings.lastSyncTimestamp("http://<lan-host>:8080"));
+        assertEquals(42L, settings.lastSyncTimestamp("http://nas-a.example.test:8080"));
     }
 
     @Test
@@ -252,9 +253,9 @@ public class WebUiSettingsTest {
         assertEquals("未记录 = null（门控按异网络处理并等待自愈补录）",
                 null, settings.pairedSubnet(serverA.baseUrl()));
 
-        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+        settings.setPairedSubnet(serverA.baseUrl(), "192.168.6.0/24");
 
-        assertEquals("<lan-subnet>/24", settings.pairedSubnet(serverA.baseUrl()));
+        assertEquals("192.168.6.0/24", settings.pairedSubnet(serverA.baseUrl()));
         assertEquals("按 baseUrl 作用域：不泄漏到另一台服务器",
                 null, settings.pairedSubnet(serverB.baseUrl()));
     }
@@ -263,16 +264,16 @@ public class WebUiSettingsTest {
     public void testSaveConfigWithoutWifiKeepsExistingFingerprint() {
         // Robolectric 默认无 Wi-Fi 网络：saveConfig 的重录分支拿不到子网，
         // 必须「保留旧值」而不是擦除（保存发生在蜂窝下时旧指纹仍有效）。
-        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+        settings.setPairedSubnet(serverA.baseUrl(), "192.168.6.0/24");
 
         settings.saveConfig(serverA);
 
-        assertEquals("<lan-subnet>/24", settings.pairedSubnet(serverA.baseUrl()));
+        assertEquals("192.168.6.0/24", settings.pairedSubnet(serverA.baseUrl()));
     }
 
     @Test
     public void testClearConfigWipesFingerprintAndCellularFlag() {
-        settings.setPairedSubnet(serverA.baseUrl(), "<lan-subnet>/24");
+        settings.setPairedSubnet(serverA.baseUrl(), "192.168.6.0/24");
         settings.setCellularSyncAllowed(true);
         settings.saveConfig(serverA);
 

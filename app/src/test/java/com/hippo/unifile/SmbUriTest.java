@@ -43,12 +43,12 @@ public class SmbUriTest {
 
     @Test
     public void parseCustomPort() {
-        SmbUri uri = SmbUri.parse(Uri.parse("smb://<lan-host>:4450/share/path/to/folder"));
-        assertEquals("<lan-host>", uri.getHost());
+        SmbUri uri = SmbUri.parse(Uri.parse("smb://nas.example.test:4450/share/path/to/folder"));
+        assertEquals("nas.example.test", uri.getHost());
         assertEquals(4450, uri.getPort());
         assertEquals("share", uri.getShare());
         assertEquals("path/to/folder", uri.getPath());
-        assertEquals("<lan-host>:4450", uri.toUri().getEncodedAuthority());
+        assertEquals("nas.example.test:4450", uri.toUri().getEncodedAuthority());
     }
 
     @Test

@@ -65,7 +65,7 @@ public class WebUiGalleryProviderFallbackTest {
     }
 
     private static final WebUiConfig SERVER =
-            new WebUiConfig("http", "<lan-host>", 8080, "", "");
+            new WebUiConfig("http", "nas.example.test", 8080, "", "");
 
     /** Recording stand-in for the direct-EH provider; no SpiderQueen involved. */
     private static final class FakeFallback extends SiteGalleryProvider {

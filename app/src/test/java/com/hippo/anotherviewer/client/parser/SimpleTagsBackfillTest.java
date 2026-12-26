@@ -1,12 +1,15 @@
 package com.hippo.anotherviewer.client.parser;
 
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import com.hippo.anotherviewer.client.data.GalleryInfo;
 import com.hippo.anotherviewer.client.data.ListUrlBuilder;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -27,7 +30,13 @@ import java.util.Scanner;
  * 注意：`app` 与 `anotherviewer-core` 各有一份 `GalleryListParser` 独立副本，
  * 两处都必须有这个回填。本测试锁定 Android 这份的行为。
  */
+@RunWith(RobolectricTestRunner.class)
 public class SimpleTagsBackfillTest {
+
+    private static final String FIXTURE_COMPAT =
+            "/com/hippo/anotherviewer/client/parser/GalleryListParserTestECompat.html";
+    private static final String FIXTURE_EXTENDED =
+            "/com/hippo/anotherviewer/client/parser/GalleryListParserTestEExtended.html";
 
     private String readFixture(String name) throws Exception {
         InputStream in = getClass().getResourceAsStream(name);
@@ -47,7 +56,9 @@ public class SimpleTagsBackfillTest {
 
     @Test
     public void listRowsCarryNamespacedTags() throws Exception {
-        List<GalleryInfo> rows = parse("/com/hippo/anotherviewer/client/parser/GalleryListParserTestEMinimal.html");
+        // ECompat 是带完整标签的真实列表页（24/25 行有标签）；EMinimal 等精简页
+        // 本来就没有标签，拿来断言「有标签」只会误报解析器回归。
+        List<GalleryInfo> rows = parse(FIXTURE_COMPAT);
 
         int withTags = 0;
         for (GalleryInfo gi : rows) {
@@ -59,15 +70,24 @@ public class SimpleTagsBackfillTest {
                     "标签应是 namespace:tag 形态，实际=" + Arrays.toString(gi.simpleTags),
                     Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")));
         }
-        assertTrue("应有多数列表行带标签，实际 " + withTags + "/" + rows.size(), withTags > 0);
+        // fixture 中 25 行有 24 行带 .gt/.gtl 标题；回填失效时这里会是 0。
+        assertEquals("ECompat 带标签行数", 24, withTags);
     }
 
     @Test
     public void extendedListRowsCarryNamespacedTags() throws Exception {
-        List<GalleryInfo> rows = parse("/com/hippo/anotherviewer/client/parser/GalleryListParserTestEExtended.html");
-        assertTrue(
-                "扩展列表页同样要带标签",
-                rows.stream().anyMatch(gi -> gi.simpleTags != null && gi.simpleTags.length > 0));
+        List<GalleryInfo> rows = parse(FIXTURE_EXTENDED);
+        int withTags = 0;
+        for (GalleryInfo gi : rows) {
+            if (gi.simpleTags == null || gi.simpleTags.length == 0) {
+                continue;
+            }
+            withTags++;
+            assertTrue(
+                    "标签应是 namespace:tag 形态，实际=" + Arrays.toString(gi.simpleTags),
+                    Arrays.stream(gi.simpleTags).anyMatch(t -> t != null && t.contains(":")));
+        }
+        assertEquals("EExtended 带标签行数", 24, withTags);
     }
 
     /**
@@ -79,7 +99,7 @@ public class SimpleTagsBackfillTest {
      */
     @Test
     public void backfilledTagsAreMatchableByBlockRules() throws Exception {
-        List<GalleryInfo> rows = parse("/com/hippo/anotherviewer/client/parser/GalleryListParserTestEMinimal.html");
+        List<GalleryInfo> rows = parse(FIXTURE_COMPAT);
 
         GalleryInfo withTags = null;
         for (GalleryInfo gi : rows) {
