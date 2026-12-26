@@ -3,6 +3,7 @@ package com.hippo.anotherviewer.web.api
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.AuthResponse
 import com.hippo.anotherviewer.web.dto.ChangePasswordRequest
+import com.hippo.anotherviewer.web.dto.EhCookieImportResult
 import com.hippo.anotherviewer.web.dto.EhSessionCookieDto
 import com.hippo.anotherviewer.web.dto.EhSessionResponse
 import com.hippo.anotherviewer.web.dto.LoginRequest
@@ -14,6 +15,7 @@ import com.hippo.anotherviewer.web.entity.TokenEntity
 import com.hippo.anotherviewer.web.repository.AuthConfigRepository
 import com.hippo.anotherviewer.web.repository.SyncDeviceRepository
 import com.hippo.anotherviewer.web.repository.TokenRepository
+import com.hippo.anotherviewer.web.service.EhImportService
 import com.hippo.anotherviewer.web.service.SiteAuthService
 import com.hippo.anotherviewer.web.service.SiteSessionManager
 import com.hippo.anotherviewer.web.service.EncryptionService
@@ -83,7 +85,7 @@ class AuthControllerTest {
                     .thenReturn(serviceResult)
             }
         }
-        return MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false))).build()
+        return MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false), mock(EhImportService::class.java))).build()
     }
 
     @Test
@@ -179,7 +181,7 @@ class AuthControllerTest {
         // back to the anonymous "default" principal.
         `when`(authService.registerDevice("default", RegisterDeviceRequest("android-x", "Phone", "android", null)))
             .thenReturn(response)
-        return MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false))).build()
+        return MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false), mock(EhImportService::class.java))).build()
     }
 
     private fun registerDevicePost(body: String) = post("/api/v1/auth/register-device")
@@ -243,7 +245,7 @@ class AuthControllerTest {
         val authService = mock(SiteAuthService::class.java)
         `when`(authService.login(LoginRequest("alice", "wrong-pass")))
             .thenReturn(AuthResponse(false, "Invalid username or password"))
-        return MockMvcBuilders.standaloneSetup(AuthController(authService, rateLimiter)).build()
+        return MockMvcBuilders.standaloneSetup(AuthController(authService, rateLimiter, mock(EhImportService::class.java))).build()
     }
 
     @Test
@@ -283,7 +285,9 @@ class AuthControllerTest {
             .thenReturn(AuthResponse(false, "Invalid username or password"))
         `when`(authService.login(LoginRequest("alice", "right-pass")))
             .thenReturn(AuthResponse(true, "Logged in", token = "tok"))
-        val mvc = MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, true))).build()
+        val mvc = MockMvcBuilders.standaloneSetup(
+            AuthController(authService, LoginRateLimiter(5, 60000, true), mock(EhImportService::class.java))
+        ).build()
 
         repeat(4) {
             mvc.perform(loginPost()).andExpect(status().isBadRequest)
@@ -318,7 +322,7 @@ class AuthControllerTest {
     // ---------------------------------------------------------------------
 
     private fun ehMvc(authService: SiteAuthService): MockMvc =
-        MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false))).build()
+        MockMvcBuilders.standaloneSetup(AuthController(authService, LoginRateLimiter(5, 60000, false), mock(EhImportService::class.java))).build()
 
     @Test
     fun `eh login success returns 200 with the exact contract body`() {
@@ -349,6 +353,118 @@ class AuthControllerTest {
             .andExpect(status().isBadRequest)
             .andExpect(jsonPath("$.success").value(false))
             .andExpect(jsonPath("$.message").value("Gallery Site login failed: invalid credentials"))
+    }
+
+    // ---------------------------------------------------------------------
+    // EH login error codes (P0-3) + rate limiting (P0-2)
+    // ---------------------------------------------------------------------
+
+    private fun ehLoginPost(username: String = "alice", password: String = "wrong", ip: String = "127.0.0.1") =
+        post("/api/v1/auth/eh-login")
+            .with { request ->
+                request.remoteAddr = ip
+                request
+            }
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""{"username":"$username","password":"$password"}""")
+
+    private fun ehLoginMvc(
+        response: AuthResponse,
+        rateLimiter: LoginRateLimiter = LoginRateLimiter(5, 60000, true),
+    ): MockMvc {
+        val authService = mock(SiteAuthService::class.java)
+        `when`(authService.loginEh("alice", "wrong")).thenReturn(response)
+        return MockMvcBuilders.standaloneSetup(
+            AuthController(authService, rateLimiter, mock(EhImportService::class.java))
+        ).build()
+    }
+
+    @Test
+    fun `eh login bad credentials returns 400 with the machine-readable code`() {
+        val mvc = ehLoginMvc(AuthResponse(false, "Gallery Site login failed: invalid credentials", code = "BAD_CREDENTIALS"))
+        mvc.perform(ehLoginPost())
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.success").value(false))
+            .andExpect(jsonPath("$.code").value("BAD_CREDENTIALS"))
+    }
+
+    @Test
+    fun `eh login cloudflare challenge returns 502 and never counts toward lockout`() {
+        val mvc = ehLoginMvc(AuthResponse(false, "Gallery Site login failed: Cloudflare", code = "CF_CHALLENGE"))
+        repeat(6) {
+            mvc.perform(ehLoginPost())
+                .andExpect(status().isBadGateway)
+                .andExpect(jsonPath("$.code").value("CF_CHALLENGE"))
+        }
+    }
+
+    @Test
+    fun `eh login upstream error returns 502`() {
+        val mvc = ehLoginMvc(AuthResponse(false, "Gallery Site login failed: HTTP 500", code = "UPSTREAM_ERROR"))
+        mvc.perform(ehLoginPost())
+            .andExpect(status().isBadGateway)
+            .andExpect(jsonPath("$.code").value("UPSTREAM_ERROR"))
+    }
+
+    @Test
+    fun `eh login locks after 5 bad-credential failures and rejects the 6th with 429 RATE_LIMITED`() {
+        val mvc = ehLoginMvc(AuthResponse(false, "Gallery Site login failed: invalid credentials", code = "BAD_CREDENTIALS"))
+        repeat(5) {
+            mvc.perform(ehLoginPost()).andExpect(status().isBadRequest)
+        }
+        mvc.perform(ehLoginPost())
+            .andExpect(status().isTooManyRequests)
+            .andExpect(jsonPath("$.code").value("RATE_LIMITED"))
+            .andExpect(jsonPath("$.message").value("Too many login attempts. Try again later."))
+    }
+
+    // ---------------------------------------------------------------------
+    // EH cookie paste import (P1)
+    // ---------------------------------------------------------------------
+
+    private fun ehCookiesMvc(imported: Int): MockMvc {
+        val ehImportService = mock(EhImportService::class.java)
+        `when`(ehImportService.importPastedCookies("ipb_member_id=12345; ipb_pass_hash=abc; Secure"))
+            .thenReturn(EhCookieImportResult(imported = imported, siteDomain = if (imported > 0) 2 else 0))
+        return MockMvcBuilders.standaloneSetup(
+            AuthController(mock(SiteAuthService::class.java), LoginRateLimiter(5, 60000, false), ehImportService)
+        ).build()
+    }
+
+    private fun ehCookiesPost(cookies: String = "ipb_member_id=12345; ipb_pass_hash=abc; Secure") =
+        post("/api/v1/auth/eh-cookies")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""{"cookies":"$cookies"}""")
+
+    @Test
+    fun `eh cookies import success returns 200 with the imported count`() {
+        ehCookiesMvc(imported = 2).perform(ehCookiesPost())
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.imported").value(2))
+            .andExpect(jsonPath("$.message").value("Imported 2 cookie(s)"))
+    }
+
+    @Test
+    fun `eh cookies import with no usable cookies returns 400`() {
+        val ehImportService = mock(EhImportService::class.java)
+        `when`(ehImportService.importPastedCookies("Secure; HttpOnly"))
+            .thenReturn(EhCookieImportResult(imported = 0, siteDomain = 0))
+        val mvc = MockMvcBuilders.standaloneSetup(
+            AuthController(mock(SiteAuthService::class.java), LoginRateLimiter(5, 60000, false), ehImportService)
+        ).build()
+        mvc.perform(ehCookiesPost("Secure; HttpOnly"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.success").value(false))
+            .andExpect(jsonPath("$.imported").value(0))
+            .andExpect(jsonPath("$.message").value("No usable site cookies found in the pasted text"))
+    }
+
+    @Test
+    fun `eh cookies import blank text fails bean validation with 400`() {
+        ehCookiesMvc(imported = 2).perform(ehCookiesPost(""))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.success").value(false))
     }
 
     @Test

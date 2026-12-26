@@ -135,6 +135,10 @@ class SiteAuthService(
      * Establish an Gallery Site session through the unified cookie store shared with
      * anotherviewer-core. On success the login cookies live in [SiteSessionManager.cookieStore]
      * and are reused by core's HTTP client.
+     *
+     * 失败响应携带机器可读 code（P0-3）：[EhLoginException.code] 的 name；非
+     * EhLoginException（理论不可达）折叠为 LOGIN_FAILED。message 保留旧前缀
+     * 「Gallery Site login failed: 」，前端按 code 引导。
      */
     fun loginEh(username: String, password: String): AuthResponse {
         return sessionManager.signIn(username, password).fold(
@@ -142,7 +146,9 @@ class SiteAuthService(
                 AuthResponse(true, "Gallery Site login successful", username = displayName ?: username)
             },
             onFailure = { err ->
-                AuthResponse(false, "Gallery Site login failed: ${err.message}")
+                val code = (err as? EhLoginException)?.code?.name
+                    ?: EhLoginErrorCode.LOGIN_FAILED.name
+                AuthResponse(false, "Gallery Site login failed: ${err.message}", code = code)
             }
         )
     }

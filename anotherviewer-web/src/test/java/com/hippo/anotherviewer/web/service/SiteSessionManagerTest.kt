@@ -1,10 +1,21 @@
 package com.hippo.anotherviewer.web.service
 
 import com.hippo.anotherviewer.Settings
+import com.hippo.anotherviewer.client.SiteEngine
+import com.hippo.anotherviewer.client.exception.SiteException
+import com.hippo.anotherviewer.network.SiteCookieStore
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.entity.EhSessionEntity
 import com.hippo.anotherviewer.web.repository.EhSessionRepository
+import com.hippo.network.StatusCodeException
+import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.Cookie
+import okhttp3.Interceptor
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -17,6 +28,8 @@ import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class SiteSessionManagerTest {
 
@@ -412,5 +425,128 @@ class SiteSessionManagerTest {
         restarted.restorePersistedSession()
 
         assertTrue(restarted.hasSignedIn())
+    }
+
+    // ── P0-1/P0-3：bootstrap 响应分类 & 登录失败映射 ──
+
+    @Test
+    fun `bootstrap CF challenge or empty body maps to CF_CHALLENGE`() {
+        val cfPage = "<html><head><title>Just a moment...</title></head>" +
+            "<body>Checking your browser before accessing e-hentai.org</body></html>"
+        assertEquals(EhLoginErrorCode.CF_CHALLENGE, manager.classifyBootstrapResponse(200, cfPage)?.code)
+        assertEquals(EhLoginErrorCode.CF_CHALLENGE, manager.classifyBootstrapResponse(200, "")?.code)
+        assertEquals(EhLoginErrorCode.CF_CHALLENGE, manager.classifyBootstrapResponse(200, "plain text")?.code)
+    }
+
+    @Test
+    fun `bootstrap login-form echo maps to SESSION_NOT_ESTABLISHED`() {
+        val formPage = "<html><body><form><input type=\"password\" name=\"password\"></form></body></html>"
+        assertEquals(EhLoginErrorCode.SESSION_NOT_ESTABLISHED, manager.classifyBootstrapResponse(200, formPage)?.code)
+    }
+
+    @Test
+    fun `bootstrap 5xx maps to UPSTREAM_ERROR and healthy page maps to null`() {
+        assertEquals(
+            EhLoginErrorCode.UPSTREAM_ERROR,
+            manager.classifyBootstrapResponse(503, "<html><body>oops</body></html>")?.code,
+        )
+        assertNull(manager.classifyBootstrapResponse(200, "<html><body>gallery home</body></html>"))
+    }
+
+    @Test
+    fun `mapSignInFailure passes EhLoginException through unchanged`() {
+        val original = EhLoginException(EhLoginErrorCode.RATE_LIMITED, "slow down")
+        assertSame(original, manager.mapSignInFailure(original))
+    }
+
+    @Test
+    fun `mapSignInFailure maps LoginResponseException kinds`() {
+        assertEquals(
+            EhLoginErrorCode.CF_CHALLENGE,
+            manager.mapSignInFailure(SiteEngine.LoginResponseException(SiteEngine.LoginResponseKind.CLOUDFLARE, "cf")).code,
+        )
+        assertEquals(
+            EhLoginErrorCode.LOGIN_FORM_ECHO,
+            manager.mapSignInFailure(SiteEngine.LoginResponseException(SiteEngine.LoginResponseKind.FORM_ECHO, "echo")).code,
+        )
+    }
+
+    @Test
+    fun `mapSignInFailure maps SiteException text to BAD_CREDENTIALS or LOGIN_FAILED`() {
+        assertEquals(
+            EhLoginErrorCode.BAD_CREDENTIALS,
+            manager.mapSignInFailure(SiteException("The error returned was: your password is incorrect")).code,
+        )
+        assertEquals(EhLoginErrorCode.LOGIN_FAILED, manager.mapSignInFailure(SiteException("Sad Panda")).code)
+    }
+
+    @Test
+    fun `mapSignInFailure maps status and IO failures`() {
+        assertEquals(EhLoginErrorCode.CF_CHALLENGE, manager.mapSignInFailure(StatusCodeException(403)).code)
+        assertEquals(EhLoginErrorCode.UPSTREAM_ERROR, manager.mapSignInFailure(StatusCodeException(500)).code)
+        assertEquals(EhLoginErrorCode.UPSTREAM_ERROR, manager.mapSignInFailure(IOException("connection reset")).code)
+        assertEquals(EhLoginErrorCode.LOGIN_FAILED, manager.mapSignInFailure(IllegalStateException("weird")).code)
+    }
+
+    // ── P0-1：登录后 Set-Cookie 持久化拦截器（域扇出） ──
+
+    private fun forumResponse(vararg setCookies: String): Response {
+        val request = Request.Builder()
+            .url("https://forums.e-hentai.org/index.php?act=Login&CODE=01")
+            .build()
+        return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body("".toResponseBody(null))
+            .apply { setCookies.forEach { addHeader("Set-Cookie", it) } }
+            .build()
+    }
+
+    @Test
+    fun `cookie persist interceptor fans out session cookies to all gallery domains`() {
+        val store = SiteCookieStore()
+        val response = forumResponse(
+            "ipb_member_id=12345; Domain=forums.e-hentai.org; Path=/; Max-Age=3600",
+            "ipb_pass_hash=abc; Domain=forums.e-hentai.org; Path=/; Max-Age=3600; HttpOnly",
+        )
+        SiteCookiePersistInterceptor(store).intercept(PersistFakeChain(response.request, response))
+
+        val all = store.getAll()
+        assertEquals(setOf("e-hentai.org", "exhentai.org", "forums.e-hentai.org"), all.keys)
+        val memberIds = all.values.flatten().filter { it.name == "ipb_member_id" }
+        assertEquals(3, memberIds.size)
+        assertTrue(memberIds.all { it.value == "12345" })
+        val passHashes = all.values.flatten().filter { it.name == "ipb_pass_hash" }
+        assertEquals(3, passHashes.size)
+        assertTrue(passHashes.all { it.httpOnly })
+    }
+
+    @Test
+    fun `cookie persist interceptor skips cf_clearance and malformed headers`() {
+        val store = SiteCookieStore()
+        val response = forumResponse(
+            "cf_clearance=xyz; Domain=forums.e-hentai.org; Path=/",
+            "garbage-without-equals",
+        )
+        SiteCookiePersistInterceptor(store).intercept(PersistFakeChain(response.request, response))
+        assertTrue(store.getAll().isEmpty())
+    }
+
+    private class PersistFakeChain(
+        private val request: Request,
+        private val response: Response,
+    ) : Interceptor.Chain {
+        override fun request(): Request = request
+        override fun proceed(request: Request): Response = response
+        override fun connection(): Connection? = null
+        override fun call(): Call = throw UnsupportedOperationException()
+        override fun connectTimeoutMillis(): Int = 0
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        override fun readTimeoutMillis(): Int = 0
+        override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        override fun writeTimeoutMillis(): Int = 0
+        override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
     }
 }

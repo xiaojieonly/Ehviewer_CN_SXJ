@@ -28,7 +28,28 @@ data class AuthResponse(
     val success: Boolean,
     val message: String,
     val token: String? = null,
-    val username: String? = null
+    val username: String? = null,
+    /**
+     * 机器可读结果码（P0-3）：eh-login 失败时为 EhLoginErrorCode 的 name
+     * （CF_CHALLENGE / BAD_CREDENTIALS / LOGIN_FORM_ECHO / SESSION_NOT_ESTABLISHED /
+     * RATE_LIMITED / UPSTREAM_ERROR / LOGIN_FAILED）。其余端点恒为 null——
+     * 新增可选字段，不破坏既有响应形状。
+     */
+    val code: String? = null
+)
+
+/** POST /api/v1/auth/eh-cookies 请求：从已登录浏览器/App 会话粘贴的原始 cookie 文本。 */
+data class EhCookieImportRequest(
+    @field:NotBlank
+    @field:Size(max = 16384)
+    val cookies: String
+)
+
+/** POST /api/v1/auth/eh-cookies 响应。 */
+data class EhCookieImportResponse(
+    val success: Boolean,
+    val message: String,
+    val imported: Int = 0
 )
 
 data class ChangePasswordRequest(

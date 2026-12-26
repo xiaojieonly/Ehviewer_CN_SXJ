@@ -5,9 +5,11 @@
 
     - 站点选择：GET /auth/eh-session 返回 gallerySite（0=e-hentai，1=exhentai），
       切换走 PUT /auth/eh-site {gallerySite}。
-    - 会话状态：EH 登录在 Android App 内完成（WebView 通过 Cloudflare/CAPTCHA），
-      cookie 经 ehSession 同步实体自动上传；本页 POST /auth/eh-logout 撤销、
-      展示 cookie 列表，并提供「刷新状态」检测同步结果。
+    - 会话状态：三条登录路径——① 服务器侧账号密码登录 POST /auth/eh-login
+      （失败响应带机器可读 code，前端映射引导文案）；② cookie 粘贴备选
+      POST /auth/eh-cookies；③ Android App 登录后 cookie 经 ehSession 同步
+      实体自动上传。本页 POST /auth/eh-logout 撤销、展示 cookie 列表，
+      并提供「刷新状态」检测同步结果。
     - 出站代理：GET/PUT /api/v1/settings {proxy} 读取/保存，POST /api/v1/proxy/test
       用表单当前值测试连通性。
 
@@ -55,11 +57,81 @@
       <!-- ═══ 登录引导（未登录 / 已过期） ═════════════════════════════════ -->
       <section v-if="!session || !session.signedIn || session.expired">
         <SectionHeader title="EH 会话登录" />
+
+        <!-- 方式一：账号密码（服务器侧登录 POST /auth/eh-login） -->
+        <PrefCard>
+          <PrefRow
+            icon="sec-primary"
+            title="账号密码登录"
+            summary="由服务器直接向 EH 提交凭据；被 Cloudflare 挑战或上游故障拦截时会给出明确提示"
+          >
+            <div class="eh-session__login-form">
+              <div class="eh-session__login-field">
+                <AppTextField
+                  :model-value="ehUsername"
+                  placeholder="EH 用户名"
+                  :disabled="ehLoggingIn"
+                  aria-label="EH 用户名"
+                  @update:model-value="(v) => (ehUsername = v)"
+                />
+              </div>
+              <div class="eh-session__login-field">
+                <AppTextField
+                  :model-value="ehPassword"
+                  type="password"
+                  placeholder="EH 密码"
+                  :disabled="ehLoggingIn"
+                  aria-label="EH 密码"
+                  @update:model-value="(v) => (ehPassword = v)"
+                  @keydown.enter="submitEhLogin"
+                />
+              </div>
+              <button
+                type="button"
+                class="eh-session__btn eh-session__btn--primary"
+                :disabled="ehLoggingIn"
+                @click="submitEhLogin"
+              >
+                {{ ehLoggingIn ? '登录中…' : '登录' }}
+              </button>
+            </div>
+          </PrefRow>
+        </PrefCard>
+
+        <!-- 方式二（备选）：粘贴已登录浏览器导出的 cookie 文本 POST /auth/eh-cookies -->
+        <PrefCard>
+          <PrefRow
+            icon="cookie-brown"
+            title="Cookie 粘贴"
+            summary="备选：粘贴已登录浏览器/App 导出的 EH cookie 文本（含 ipb_member_id / pass / igneous 等）"
+          >
+            <div class="eh-session__cookie-paste">
+              <textarea
+                v-model="cookiesPasted"
+                class="eh-session__cookie-textarea"
+                rows="3"
+                placeholder="ipb_member_id=…; pass=…; igneous=…"
+                :disabled="cookiesImporting"
+                aria-label="EH cookie 文本"
+              ></textarea>
+              <button
+                type="button"
+                class="eh-session__btn eh-session__btn--secondary"
+                :disabled="cookiesImporting"
+                @click="submitCookieImport"
+              >
+                {{ cookiesImporting ? '导入中…' : '导入 cookie' }}
+              </button>
+            </div>
+          </PrefRow>
+        </PrefCard>
+
+        <!-- 方式三（备选）：Android App 登录后同步 -->
         <PrefCard>
           <PrefRow
             icon="mobile-hand-left"
-            title="在 Android 上登录"
-            summary="EH 登录请在 Android App 中完成，登录成功后会自动同步到本服务器"
+            title="Android App 同步"
+            summary="在 Android App 中登录 EH，会话 cookie 会自动同步到本服务器"
           >
             <div class="eh-session__guide-actions">
               <button
@@ -81,7 +153,7 @@
           </PrefRow>
         </PrefCard>
         <p class="eh-session__note">
-          提示：EH 登录需在 Android App 中完成（App 内置浏览器可正常通过 Cloudflare 等验证）。若设备尚未配对，请先到「设备与配对」生成配对码；登录后 App 会自动将会话 cookie 同步到本服务器，点击「刷新状态」确认同步结果。
+          提示：服务器侧登录可能被 Cloudflare 挑战拦截（提示会明确说明），此时请改用「Cookie 粘贴」或稍后重试。若走 Android App 同步且设备尚未配对，请先到「设备与配对」生成配对码。任一路径完成后点击「刷新状态」确认会话。
         </p>
       </section>
 
@@ -317,6 +389,13 @@ const siteSwitching = ref(false)
 const checkingSession = ref(false)
 const loggingOut = ref(false)
 
+// 服务器侧登录表单（POST /auth/eh-login）与 cookie 粘贴备选（POST /auth/eh-cookies）。
+const ehUsername = ref('')
+const ehPassword = ref('')
+const ehLoggingIn = ref(false)
+const cookiesPasted = ref('')
+const cookiesImporting = ref(false)
+
 const proxyForm = reactive<ProxySettings>({
   enabled: false,
   type: 'http',
@@ -418,11 +497,78 @@ async function checkSession(): Promise<void> {
       state && state.signedIn && !state.expired
         ? 'EH 会话已同步到服务器'
         : state?.expired
-          ? 'EH 会话已过期，请在 Android 重新登录'
-          : '尚未检测到 EH 会话，请在 Android 完成登录',
+          ? 'EH 会话已过期，请通过上方任一方式重新登录'
+          : '尚未检测到 EH 会话，可通过上方任一方式登录',
     )
   } finally {
     checkingSession.value = false
+  }
+}
+
+/**
+ * P0-3 错误码 → 用户引导文案。后端失败响应带机器可读的 EhLoginErrorCode 名
+ * （AuthResponse.code）；未收录的 code 回落到后端 message。
+ */
+const EH_LOGIN_ERROR_HINTS: Record<string, string> = {
+  CF_CHALLENGE: '服务器侧登录被 Cloudflare 挑战拦截。请改用「Cookie 粘贴」，或稍后重试 / 在 Android App 登录同步。',
+  BAD_CREDENTIALS: 'EH 用户名或密码错误。',
+  LOGIN_FORM_ECHO: 'EH 返回了登录页（凭据未被接受或触发验证）。请核对后重试，或改用「Cookie 粘贴」。',
+  SESSION_NOT_ESTABLISHED: '登录已提交但未建立会话（可能触发风控）。请稍后重试或改用「Cookie 粘贴」。',
+  RATE_LIMITED: '尝试次数过多，请稍后再试。',
+  UPSTREAM_ERROR: '无法连接 EH 上游（服务器网络/代理故障）。请检查「代理」设置后重试。',
+  LOGIN_FAILED: '登录失败，请重试或改用「Cookie 粘贴」。',
+}
+
+function ehLoginHint(code: string | undefined, message: string): string {
+  const hint = code ? EH_LOGIN_ERROR_HINTS[code] : undefined
+  return hint || message || 'EH 登录失败，请重试'
+}
+
+async function submitEhLogin(): Promise<void> {
+  if (ehLoggingIn.value) return
+  const username = ehUsername.value.trim()
+  if (!username || !ehPassword.value) {
+    showSnack('请输入 EH 用户名和密码')
+    return
+  }
+  ehLoggingIn.value = true
+  try {
+    const result = await authApi.ehLogin(username, ehPassword.value)
+    if (result.success) {
+      ehPassword.value = ''
+      showSnack('EH 登录成功，会话已保存到服务器')
+      await refresh()
+    } else {
+      showSnack(ehLoginHint(result.code, result.message))
+    }
+  } catch (thrown) {
+    showSnack(messageOf(thrown, 'EH 登录失败，请重试'))
+  } finally {
+    ehLoggingIn.value = false
+  }
+}
+
+async function submitCookieImport(): Promise<void> {
+  if (cookiesImporting.value) return
+  const text = cookiesPasted.value.trim()
+  if (!text) {
+    showSnack('请粘贴 EH cookie 文本')
+    return
+  }
+  cookiesImporting.value = true
+  try {
+    const result = await authApi.importEhCookies(text)
+    if (result.success) {
+      cookiesPasted.value = ''
+      showSnack(result.message || `已导入 ${result.imported} 条 cookie`)
+      await refresh()
+    } else {
+      showSnack(result.message || '未能从粘贴文本中解析出可用 cookie')
+    }
+  } catch (thrown) {
+    showSnack(messageOf(thrown, 'cookie 导入失败'))
+  } finally {
+    cookiesImporting.value = false
   }
 }
 
@@ -682,6 +828,48 @@ onMounted(() => {
 
 .proxy-auth-field {
   width: 180px;
+}
+
+/* ------------------------- 登录表单 / cookie 粘贴 ------------------------- */
+
+.eh-session__login-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 520px;
+}
+
+.eh-session__login-field {
+  flex: 1 1 140px;
+  min-width: 120px;
+}
+
+.eh-session__cookie-paste {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  max-width: 520px;
+}
+
+.eh-session__cookie-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 25%, transparent);
+  border-radius: var(--card-radius);
+  background: var(--color-surface);
+  color: var(--text-color-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--text-super-small);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.eh-session__cookie-textarea:disabled {
+  opacity: 0.6;
 }
 
 .proxy-result {

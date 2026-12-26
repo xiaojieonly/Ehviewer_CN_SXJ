@@ -86,6 +86,13 @@ export interface AuthResponse {
   message: string
   token?: string
   username?: string
+  /**
+   * 机器可读结果码（P0-3）：/auth/eh-login 失败时为后端 EhLoginErrorCode 名
+   * （CF_CHALLENGE / BAD_CREDENTIALS / LOGIN_FORM_ECHO / SESSION_NOT_ESTABLISHED /
+   * RATE_LIMITED / UPSTREAM_ERROR / LOGIN_FAILED）；其余端点恒为 null——
+   * 新增可选字段，不破坏既有响应形状。
+   */
+  code?: string
 }
 
 export interface AuthStatusResponse {
@@ -125,4 +132,3 @@ export interface TopListResponse {
   total: number
   cause?: ListCause | null
 }
-

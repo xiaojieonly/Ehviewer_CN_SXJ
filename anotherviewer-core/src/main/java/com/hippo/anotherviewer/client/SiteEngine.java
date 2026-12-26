@@ -195,6 +195,80 @@ public class SiteEngine {
         }
     }
 
+    /** 登录响应异常分类（P0-3）：调用方据此映射可区分的用户可见错误码。 */
+    public enum LoginResponseKind {
+        /** Cloudflare 挑战页（JS challenge / turnstile / 拦截页）。 */
+        CLOUDFLARE,
+        /** 登录表单回显：凭据未被接受且无站点错误文本。 */
+        FORM_ECHO,
+        /** 空或非 HTML body（常见于 CF/网络层异常）。 */
+        EMPTY_NON_HTML
+    }
+
+    /**
+     * {@link #signIn} 收到挑战页 / 登录表单回显 / 空非 HTML body 时抛出——即响应
+     * 不是可解析的登录结果。继承 {@link SiteException}，故 {@code throwException}
+     * 的 SiteException 分支会原样透传，不会被吞成 ParseException。
+     */
+    public static class LoginResponseException extends SiteException {
+        private final LoginResponseKind kind;
+
+        public LoginResponseException(LoginResponseKind kind, String detailMessage) {
+            super(detailMessage);
+            this.kind = kind;
+        }
+
+        public LoginResponseKind getKind() {
+            return kind;
+        }
+    }
+
+    /**
+     * 保守的 Cloudflare 标记清单（小写子串匹配）。刻意收窄：误判 CLOUDFLARE 会
+     * 掩盖真实的凭据错误。裸 "cloudflare"/"cdn-cgi" 不算标记——CF 代理后的正常
+     * EH 页面也可能引用它们。
+     */
+    private static final String[] CF_CHALLENGE_MARKERS = {
+            "just a moment",
+            "checking your browser",
+            "challenge-platform",
+            "challenges.cloudflare.com",
+            "cf-turnstile",
+            "cf_chl",
+            "attention required",
+    };
+
+    /** EH 登录表单字段（大写 W 归一化后）——只出现在真实登录表单上。 */
+    private static final String LOGIN_FORM_MARKER = "name=\"password\"";
+    private static final String LOGIN_SUCCESS_MARKER = "you are now logged in as";
+    private static final String LOGIN_ERROR_MARKER = "the error returned was";
+    private static final String LOGIN_ERROR_MARKER_POSTCOLOR = "<span class=\"postcolor\">";
+
+    /**
+     * 分类登录（或 bootstrap）响应。body 看起来是正常可解析页面时返回 null，
+     * 否则返回检出的异常形态。public 供 web 侧 bootstrap（home.php GET）复用
+     * 同一口径。
+     */
+    public static LoginResponseKind classifyLoginResponse(int code, String body) {
+        if (body == null || body.trim().isEmpty() || !body.contains("<")) {
+            return LoginResponseKind.EMPTY_NON_HTML;
+        }
+        String lower = body.toLowerCase(Locale.ROOT);
+        for (String marker : CF_CHALLENGE_MARKERS) {
+            if (lower.contains(marker)) {
+                return LoginResponseKind.CLOUDFLARE;
+            }
+        }
+        boolean formEcho = lower.contains(LOGIN_FORM_MARKER)
+                && !lower.contains(LOGIN_SUCCESS_MARKER)
+                && !lower.contains(LOGIN_ERROR_MARKER)
+                && !lower.contains(LOGIN_ERROR_MARKER_POSTCOLOR);
+        if (formEcho) {
+            return LoginResponseKind.FORM_ECHO;
+        }
+        return null;
+    }
+
     public static String signIn(SiteClient.Task task, OkHttpClient okHttpClient,
                                 String username, String password) throws Throwable {
         FormBody.Builder builder = new FormBody.Builder()
@@ -226,6 +300,13 @@ public class SiteEngine {
             headers = response.headers();
             assert response.body() != null;
             body = response.body().string();
+            // P0-3：先分类异常响应（CF 挑战 / 登录表单回显 / 空非 HTML），让调用方
+            // 拿到可区分的错误码，而不是一律吞成通用解析失败。
+            LoginResponseKind kind = classifyLoginResponse(code, body);
+            if (kind != null) {
+                throw new LoginResponseException(kind,
+                        "sign-in response was " + kind + " (HTTP " + code + ")");
+            }
             return SignInParser.parse(body);
         } catch (Throwable e) {
             ExceptionUtils.throwIfFatal(e);

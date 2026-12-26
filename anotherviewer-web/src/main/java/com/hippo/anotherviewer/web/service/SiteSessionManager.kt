@@ -5,7 +5,11 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.hippo.anotherviewer.Settings
 import com.hippo.anotherviewer.client.SiteEngine
+import com.hippo.anotherviewer.client.SiteRequestBuilder
+import com.hippo.anotherviewer.client.SiteUrl
+import com.hippo.anotherviewer.client.exception.SiteException
 import com.hippo.anotherviewer.network.SiteCookieStore
+import com.hippo.network.StatusCodeException
 import com.hippo.anotherviewer.web.config.SiteCoreConfigProperties
 import com.hippo.anotherviewer.web.dto.SyncEhSessionCookieDto
 import com.hippo.anotherviewer.web.dto.SyncEhSessionDto
@@ -13,11 +17,15 @@ import com.hippo.anotherviewer.web.entity.EhSessionEntity
 import com.hippo.anotherviewer.web.repository.EhSessionRepository
 import jakarta.annotation.PostConstruct
 import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import org.slf4j.LoggerFactory
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -88,6 +96,12 @@ class SiteSessionManager(
             // 原始 HTML 归档必须在 CurlSiteExecutor 外层（先注册）：站点流量由 curl
             // 合成响应，只有外层拦截器才看得到最终 body。
             .addInterceptor(com.hippo.anotherviewer.web.crawler.CrawlRawCaptureInterceptor(rawArchive))
+            // P0-1：站点流量在 CurlSiteExecutor 内被 curl 短路（chain.proceed 到不了
+            // OkHttp 内建持久化），响应里的 Set-Cookie 此前无人入库——已实证。本拦截器
+            // 把 Set-Cookie 写回共享 cookieStore，并照 app CookieSignInScene.storeCookie
+            // 先例做三域扇出。注册位置：CrawlRawCapture 之内（须保持最外）、
+            // CurlSiteExecutor 之外。
+            .addInterceptor(SiteCookiePersistInterceptor(cookieStore))
             // remoteapi.php 会话挑战 → signOut()（清共享 cookie + 落 tombstone），
             // 让既有重登录机制接管；CurlSiteExecutor 自身只持有 CookieJar，故经回调注入。
             .addInterceptor(CurlSiteExecutor(
@@ -157,20 +171,126 @@ class SiteSessionManager(
     )
 
     /**
-     * Sign in to Gallery Site using [username] / [password]. The response cookies are
-     * stored automatically into the shared [cookieStore] by OkHttp. Returns the
-     * display name parsed from the sign-in response on success.
+     * Sign in to Gallery Site using [username] / [password].
+     *
+     * 流程（P0-1）：POST 凭据（[SiteEngine.signIn] 对响应分类，异常形态抛
+     * [SiteEngine.LoginResponseException]），随后 GET 画廊主机 home.php 做
+     * bootstrap/验证——论坛登录的裸 200 不保证画廊主机接受 cookie，且主机级
+     * cookie（igneous 等）正是在首个已认证 GET 的响应里下发（Set-Cookie 由
+     * [SiteCookiePersistInterceptor] 持久化）。
+     *
+     * 任何失败都以带具体 [EhLoginErrorCode] 的 [EhLoginException] 浮出（P0-3），
+     * 且 cookie 存储回滚到登录前快照，失败尝试不留半截会话。
      */
     fun signIn(username: String, password: String): Result<String> = runCatching {
-        val displayName = SiteEngine.signIn(null, okHttpClient, username, password)
-        lastValidatedAt.set(System.currentTimeMillis())
-        lastState.set(SessionState.VALID)
-        syncLoginFlag(SessionState.VALID)
-        logger.info("Gallery Site sign-in succeeded")
-        saveSessionSnapshot(displayName)
-        displayName
+        val prior = snapshotCookies()
+        try {
+            val displayName = SiteEngine.signIn(null, okHttpClient, username, password)
+            verifyBootstrapSession()
+            lastValidatedAt.set(System.currentTimeMillis())
+            lastState.set(SessionState.VALID)
+            syncLoginFlag(SessionState.VALID)
+            logger.info("Gallery Site sign-in succeeded")
+            saveSessionSnapshot(displayName)
+            displayName
+        } catch (e: Exception) {
+            restoreCookies(prior)
+            throw mapSignInFailure(e)
+        }
     }.onFailure {
         logger.warn("Gallery Site sign-in failed: {}", it.message)
+    }
+
+    /**
+     * 登录后 bootstrap/验证（P0-1）：经 [okHttpClient] GET 画廊主机 home.php
+     * （共享 cookie 生效；Set-Cookie 由 [SiteCookiePersistInterceptor] 持久化）。
+     * home.php 是已认证区探针——站点把未登录用户 302 到登录表单（见 app 版
+     * SiteUrl 注释），故此处回显登录表单即代表 cookie 未生效。
+     */
+    private fun verifyBootstrapSession() {
+        val url = SiteUrl.getHost() + "home.php"
+        val request = SiteRequestBuilder(url).get().build()
+        okHttpClient.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            classifyBootstrapResponse(resp.code, body)?.let { throw it }
+        }
+    }
+
+    /** 把 bootstrap（home.php）响应映射为 [EhLoginException]；null = 会话正常。 */
+    internal fun classifyBootstrapResponse(code: Int, body: String): EhLoginException? {
+        val kind = SiteEngine.classifyLoginResponse(code, body)
+        return when {
+            kind == SiteEngine.LoginResponseKind.CLOUDFLARE ||
+                kind == SiteEngine.LoginResponseKind.EMPTY_NON_HTML ->
+                EhLoginException(
+                    EhLoginErrorCode.CF_CHALLENGE,
+                    "Gallery Site home page returned a Cloudflare challenge or an empty/non-HTML page (HTTP $code): " +
+                        "the server cannot complete a JS challenge; use the cookie-paste fallback instead"
+                )
+            kind == SiteEngine.LoginResponseKind.FORM_ECHO ->
+                EhLoginException(
+                    EhLoginErrorCode.SESSION_NOT_ESTABLISHED,
+                    "Gallery Site home page echoed a login form (HTTP $code): the session cookies were not accepted"
+                )
+            code >= 400 ->
+                EhLoginException(
+                    EhLoginErrorCode.UPSTREAM_ERROR,
+                    "Gallery Site home page returned HTTP $code"
+                )
+            else -> null
+        }
+    }
+
+    /** 把 signIn 的任意失败映射为带可区分错误码的 [EhLoginException]（P0-3）。 */
+    internal fun mapSignInFailure(e: Throwable): EhLoginException = when (e) {
+        is EhLoginException -> e
+        is SiteEngine.LoginResponseException -> when (e.kind) {
+            SiteEngine.LoginResponseKind.CLOUDFLARE,
+            SiteEngine.LoginResponseKind.EMPTY_NON_HTML ->
+                EhLoginException(
+                    EhLoginErrorCode.CF_CHALLENGE,
+                    "Gallery Site returned a Cloudflare challenge or an empty/non-HTML page instead of the sign-in result: " +
+                        "the server cannot complete a JS challenge; use the cookie-paste fallback instead"
+                )
+            SiteEngine.LoginResponseKind.FORM_ECHO ->
+                EhLoginException(
+                    EhLoginErrorCode.LOGIN_FORM_ECHO,
+                    "Gallery Site echoed the login form back: the credentials were not accepted"
+                )
+        }
+        is SiteException -> {
+            // EH 明确报了账号级问题（错误凭据回显、kokomade 等）：message 即站点
+            // 文本。Sad Panda / 解析失败 / 站点限流页不是「凭据错误」也不是 CF
+            // 挑战，归入通用失败，别误导用户改密码。
+            val msg = e.message
+            if (msg != null && msg != "Sad Panda") {
+                EhLoginException(EhLoginErrorCode.BAD_CREDENTIALS, msg)
+            } else {
+                EhLoginException(EhLoginErrorCode.LOGIN_FAILED, msg ?: "Gallery Site rejected the sign-in")
+            }
+        }
+        is StatusCodeException ->
+            if (e.code == 403) {
+                EhLoginException(EhLoginErrorCode.CF_CHALLENGE, "Gallery Site returned HTTP 403 (blocked)")
+            } else {
+                EhLoginException(EhLoginErrorCode.UPSTREAM_ERROR, "Gallery Site returned HTTP ${e.code}")
+            }
+        is IOException ->
+            EhLoginException(EhLoginErrorCode.UPSTREAM_ERROR, "Gallery Site request failed: ${e.message}")
+        else ->
+            EhLoginException(EhLoginErrorCode.LOGIN_FAILED, e.message ?: "Gallery Site sign-in failed")
+    }
+
+    /** 登录失败回滚用：当前 cookie 存储快照。 */
+    private fun snapshotCookies(): Map<String, List<Cookie>> =
+        cookieStore.getAll().mapValues { (_, cookies) -> cookies.toList() }
+
+    /** 恢复 [snapshotCookies] 快照：清空后逐条重加（失败尝试不留半截会话）。 */
+    private fun restoreCookies(snapshot: Map<String, List<Cookie>>) {
+        cookieStore.clear()
+        snapshot.values.flatten().forEach { cookie ->
+            runCatching { cookieStore.addCookie(cookie) }
+        }
     }
 
     /**
@@ -566,5 +686,91 @@ class SiteSessionManager(
         const val ENC_PREFIX = "enc:v1:"
 
         private val SITE_DOMAINS = setOf("e-hentai.org", "exhentai.org", "ehgt.org", "forums.e-hentai.org")
+
+        /** 每条持久化 cookie 都要扇出到的画廊域（app CookieSignInScene.storeCookie 先例）。 */
+        internal val COOKIE_FANOUT_DOMAINS = listOf(SiteUrl.DOMAIN_E, SiteUrl.DOMAIN_EX, SiteUrl.DOMAIN_FORUMS)
+    }
+
+}
+
+/**
+ * P0-1：把响应的 Set-Cookie 头持久化进共享 cookieStore（构造注入，便于直测）。
+ *
+ * 为什么必须存在：站点流量在 [CurlSiteExecutor] 内被 curl 短路（合成响应、
+ * 从不调 chain.proceed），OkHttp 内建的 cookie 持久化永远看不到这些响应——
+ * 已实证（短路合成响应后 jar 为空）。本拦截器位于 CrawlRawCaptureInterceptor
+ * （须保持最外）之内、CurlSiteExecutor 之外，恰好覆盖全部站点流量。
+ *
+ * 域扇出：[SiteCookieStore] 按精确 host 键控且 loadForRequest 只匹配精确
+ * host，存到单一 host 的 cookie 对其他 EH 主机不可见。照 app
+ * CookieSignInScene.storeCookie 先例，每条 cookie 在三个画廊域下各加一份。
+ * cf_clearance 跳过（materializeCookies 同理：绑定别的 UA+IP 的 clearance
+ * cookie 比没有更糟）。
+ */
+internal class SiteCookiePersistInterceptor(private val cookieStore: SiteCookieStore) : Interceptor {
+
+    private val logger = LoggerFactory.getLogger(SiteCookiePersistInterceptor::class.java)
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val requestUrl = chain.request().url
+        response.headers("Set-Cookie").forEach { header ->
+            val parsed = runCatching { Cookie.parse(requestUrl, header) }.getOrNull()
+            if (parsed == null || parsed.name.isBlank() ||
+                parsed.name.equals(SiteSessionManager.CF_CLEARANCE_NAME, ignoreCase = true)
+            ) {
+                return@forEach
+            }
+            SiteSessionManager.COOKIE_FANOUT_DOMAINS.forEach { domain ->
+                runCatching {
+                    // 显式 Builder 重建（扇出域覆盖原 Domain；cf_clearance 已在上游滤掉）。
+                    val builder = Cookie.Builder()
+                        .name(parsed.name)
+                        .value(parsed.value)
+                        .domain(domain)
+                        .path(parsed.path)
+                        .expiresAt(parsed.expiresAt)
+                    if (parsed.secure) builder.secure()
+                    if (parsed.httpOnly) builder.httpOnly()
+                    cookieStore.addCookie(builder.build())
+                }.onFailure {
+                    logger.debug("Cookie persist skipped {}@{}: {}", parsed.name, domain, it.message)
+                }
+            }
+        }
+        return response
     }
 }
+
+/**
+ * WebUI Gallery Site 登录的可区分失败码（P0-3 契约）。web 层把每个码映射为
+ * 用户引导文案；前端 auth.ts / AdminEhSession.vue 按 name 匹配。
+ */
+enum class EhLoginErrorCode {
+    /** Cloudflare 挑战/验证码页，或异常空/非 HTML body。 */
+    CF_CHALLENGE,
+
+    /** EH 明确拒绝凭据（或报出站点侧账号问题）。 */
+    BAD_CREDENTIALS,
+
+    /** EH 回显登录表单：凭据未被接受且无错误文本。 */
+    LOGIN_FORM_ECHO,
+
+    /** 登录 POST 看似成功，但画廊主机未接受会话（bootstrap 验证失败）。 */
+    SESSION_NOT_ESTABLISHED,
+
+    /** 调用方被限流（暴力破解防护）。 */
+    RATE_LIMITED,
+
+    /** 上游/网络/HTTP 故障（超时、5xx、连接重置）。 */
+    UPSTREAM_ERROR,
+
+    /** 其余未分类失败。 */
+    LOGIN_FAILED,
+}
+
+/** 携带机器可读 [code] 的登录失败，供 WebUI 映射引导文案。 */
+class EhLoginException(
+    val code: EhLoginErrorCode,
+    message: String,
+) : Exception(message)

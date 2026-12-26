@@ -11,6 +11,8 @@ vi.mock('@/api/auth', () => ({
     ehLogout: vi.fn(),
     ehSession: vi.fn(),
     setEhSite: vi.fn(),
+    ehLogin: vi.fn(),
+    importEhCookies: vi.fn(),
   },
 }))
 
@@ -110,14 +112,15 @@ describe('AdminEhSession (EH 会话)', () => {
     expect(w.text()).toContain('未登录')
   })
 
-  it('renders the Android login guide when signed out (no credential form)', async () => {
+  it('renders all three login paths when signed out (form, cookie paste, Android sync)', async () => {
     const w = await mountView()
-    expect(w.text()).toContain('在 Android 上登录')
-    // 表单登录已移除：不再有 EH 用户名/密码输入框。
-    const ehFields = w
-      .findAllComponents(AppTextField)
-      .filter((f) => (f.props('ariaLabel') ?? '').startsWith('EH'))
-    expect(ehFields.length).toBe(0)
+    // P1：账号密码表单（主路径）+ cookie 粘贴（备选）+ Android App 同步（备选）。
+    expect(w.text()).toContain('账号密码登录')
+    expect(w.text()).toContain('Cookie 粘贴')
+    expect(w.text()).toContain('Android App 同步')
+    expect(field('EH 用户名').exists()).toBe(true)
+    expect(field('EH 密码').exists()).toBe(true)
+    expect(w.find('[aria-label="EH cookie 文本"]').exists()).toBe(true)
   })
 
   it('navigates to the pairing page from the guide', async () => {
@@ -152,7 +155,60 @@ describe('AdminEhSession (EH 会话)', () => {
     vi.mocked(authApi.ehSession).mockResolvedValue(EXPIRED)
     const w = await mountView()
     expect(w.text()).toContain('已过期')
-    expect(w.text()).toContain('在 Android 上登录')
+    expect(w.text()).toContain('账号密码登录')
+  })
+
+  it('submits the credential form via authApi.ehLogin and refreshes on success', async () => {
+    vi.mocked(authApi.ehSession)
+      .mockResolvedValueOnce(SIGNED_OUT)
+      .mockResolvedValueOnce(SIGNED_IN)
+    vi.mocked(authApi.ehLogin).mockResolvedValue({
+      success: true,
+      message: 'Gallery Site login successful',
+      username: 'alice',
+    })
+    const w = await mountView()
+    await field('EH 用户名').find('input').setValue('alice')
+    await field('EH 密码').find('input').setValue('pw')
+    await w.findAll('button').find((b) => b.text() === '登录')!.trigger('click')
+    await flushPromises()
+    expect(authApi.ehLogin).toHaveBeenCalledWith('alice', 'pw')
+    // Mount-time fetch + post-login refresh.
+    expect(authApi.ehSession).toHaveBeenCalledTimes(2)
+    expect(w.text()).toContain('EH 登录成功')
+  })
+
+  it('maps a CF_CHALLENGE failure code to guidance text', async () => {
+    vi.mocked(authApi.ehLogin).mockResolvedValue({
+      success: false,
+      message: 'Gallery Site login failed: cloudflare challenge',
+      code: 'CF_CHALLENGE',
+    })
+    const w = await mountView()
+    await field('EH 用户名').find('input').setValue('alice')
+    await field('EH 密码').find('input').setValue('pw')
+    await w.findAll('button').find((b) => b.text() === '登录')!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('Cloudflare 挑战拦截')
+    // Failure must not trigger a refresh.
+    expect(authApi.ehSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('imports pasted cookies via authApi.importEhCookies', async () => {
+    vi.mocked(authApi.ehSession)
+      .mockResolvedValueOnce(SIGNED_OUT)
+      .mockResolvedValueOnce(SIGNED_IN)
+    vi.mocked(authApi.importEhCookies).mockResolvedValue({
+      success: true,
+      message: 'Imported 1 cookie(s)',
+      imported: 1,
+    })
+    const w = await mountView()
+    await w.find('[aria-label="EH cookie 文本"]').setValue('ipb_member_id=1; igneous=x')
+    await w.findAll('button').find((b) => b.text() === '导入 cookie')!.trigger('click')
+    await flushPromises()
+    expect(authApi.importEhCookies).toHaveBeenCalledWith('ipb_member_id=1; igneous=x')
+    expect(w.text()).toContain('Imported 1 cookie(s)')
   })
 
   it('calls ehLogout and refreshes the session when logging out', async () => {

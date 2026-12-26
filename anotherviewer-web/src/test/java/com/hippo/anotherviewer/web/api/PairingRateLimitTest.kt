@@ -3,6 +3,7 @@ package com.hippo.anotherviewer.web.api
 import com.hippo.anotherviewer.web.dto.PairCompleteRequest
 import com.hippo.anotherviewer.web.dto.PairCompleteResponse
 import com.hippo.anotherviewer.web.dto.RegisterDeviceRequest
+import com.hippo.anotherviewer.web.service.EhImportService
 import com.hippo.anotherviewer.web.service.LoginRateLimiter
 import com.hippo.anotherviewer.web.service.SiteAuthService
 import org.junit.jupiter.api.BeforeEach
@@ -34,7 +35,9 @@ class PairingRateLimitTest {
     }
 
     private fun mockMvc(limiter: LoginRateLimiter): MockMvc =
-        MockMvcBuilders.standaloneSetup(AuthController(authService, limiter)).build()
+        MockMvcBuilders.standaloneSetup(
+            AuthController(authService, limiter, mock(EhImportService::class.java))
+        ).build()
 
     @Test
     fun `pair complete locks out with 429 after threshold consecutive failures`() {

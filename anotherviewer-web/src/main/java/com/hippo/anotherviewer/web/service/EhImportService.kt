@@ -605,6 +605,41 @@ class EhImportService(
         return EhCookieImportResult(imported = imported, siteDomain = siteDomain)
     }
 
+    /**
+     * WebUI 备选入口（P1）：导入粘贴的 cookie 文本——已登录会话的原始
+     * `name=value` 对（Cookie 头风格；`;`、换行或二者混合分隔）。忽略不含 `=`
+     * 的属性 token（Secure、HttpOnly…）与已知属性名（expires、path、domain…）；
+     * cf_clearance 丢弃（绑定别的机器 UA+IP 的 clearance cookie 比没有更糟，
+     * 同 SiteSessionManager.materializeCookies 口径）。身份 cookie 按 app
+     * CookieSignInScene.storeCookie 先例扇出到三个画廊域，成功后立即持久化。
+     */
+    fun importPastedCookies(raw: String): EhCookieImportResult {
+        val pairs = mutableMapOf<String, String>()
+        raw.split(';', '\n', '\r', '\t')
+            .forEach { token ->
+                val trimmed = token.trim()
+                if (trimmed.isEmpty() || !trimmed.contains('=')) return@forEach
+                val name = trimmed.substringBefore('=').trim()
+                val value = trimmed.substringAfter('=').trim().trim('"')
+                if (name.isEmpty() || value.isEmpty()) return@forEach
+                if (name.equals(SiteSessionManager.CF_CLEARANCE_NAME, ignoreCase = true)) return@forEach
+                if (name.lowercase() in COOKIE_ATTRIBUTE_NAMES) return@forEach
+                pairs[name] = value
+            }
+        var imported = 0
+        pairs.forEach { (name, value) ->
+            PASTE_FANOUT_DOMAINS.forEach { domain ->
+                buildOkHttpCookie(
+                    EhImportCookieDto(name = name, value = value, expiresAt = 0, domain = domain)
+                )?.let { sessionManager.cookieStore.addCookie(it) }
+            }
+            imported++
+        }
+        // ADR-0004：导入即持久化（与备份导入的 cookie 段一致）。
+        if (imported > 0) sessionManager.saveSessionSnapshot()
+        return EhCookieImportResult(imported = imported, siteDomain = imported)
+    }
+
     private fun isSqlite(bytes: ByteArray): Boolean =
         bytes.size >= 16 && bytes.copyOfRange(0, 16).contentEquals("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII))
 
@@ -731,6 +766,14 @@ class EhImportService(
 
     private companion object {
         val SITE_DOMAINS = setOf("e-hentai.org", "exhentai.org", "ehgt.org", "forums.e-hentai.org")
+
+        /** 粘贴 cookie 导入的扇出域（app CookieSignInScene.storeCookie 先例）。 */
+        val PASTE_FANOUT_DOMAINS = listOf("e-hentai.org", "exhentai.org", "forums.e-hentai.org")
+
+        /** 解析粘贴 cookie 文本时忽略的 Set-Cookie 属性名（小写比较）。 */
+        val COOKIE_ATTRIBUTE_NAMES = setOf(
+            "expires", "max-age", "path", "domain", "secure", "httponly", "samesite", "partitioned",
+        )
         val GALLERY_TAG_NAMESPACES = listOf(
             "rows", "artist", "cosplayer", "character", "female", "group",
             "language", "male", "misc", "mixed", "other", "parody", "reclass",

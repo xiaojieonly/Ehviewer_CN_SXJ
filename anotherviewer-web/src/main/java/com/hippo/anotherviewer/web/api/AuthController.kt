@@ -1,6 +1,8 @@
 package com.hippo.anotherviewer.web.api
 
 import com.hippo.anotherviewer.web.dto.*
+import com.hippo.anotherviewer.web.service.EhImportService
+import com.hippo.anotherviewer.web.service.EhLoginErrorCode
 import com.hippo.anotherviewer.web.service.LoginRateLimiter
 import com.hippo.anotherviewer.web.service.SiteAuthService
 import jakarta.servlet.http.HttpServletRequest
@@ -17,6 +19,7 @@ import org.springframework.web.bind.annotation.*
 class AuthController(
     private val authService: SiteAuthService,
     private val loginRateLimiter: LoginRateLimiter,
+    private val ehImportService: EhImportService,
 ) {
 
     @PostMapping("/register")
@@ -84,9 +87,61 @@ class AuthController(
     }
 
     @PostMapping("/eh-login")
-    fun ehLogin(@Valid @RequestBody request: LoginRequest): ResponseEntity<AuthResponse> {
+    fun ehLogin(
+        httpRequest: HttpServletRequest,
+        @Valid @RequestBody request: LoginRequest,
+    ): ResponseEntity<AuthResponse> {
+        // P0-2：与 /login 同一套限流机器，按 username+IP 键控防暴力破解。
+        // 只有「凭据形态」失败才计入锁定——站点侧故障（CF 挑战、上游 5xx）
+        // 不得把用户锁在门外。
+        val ip = httpRequest.remoteAddr ?: UNKNOWN_IP
+        if (loginRateLimiter.isLocked(request.username, ip)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .body(AuthResponse(false, LOCKED_MESSAGE, code = EhLoginErrorCode.RATE_LIMITED.name))
+        }
         val response = authService.loginEh(request.username, request.password)
-        return if (response.success) ResponseEntity.ok(response) else ResponseEntity.badRequest().body(response)
+        if (response.success) {
+            loginRateLimiter.recordSuccess(request.username, ip)
+            return ResponseEntity.ok(response)
+        }
+        if (response.code == EhLoginErrorCode.BAD_CREDENTIALS.name ||
+            response.code == EhLoginErrorCode.LOGIN_FORM_ECHO.name
+        ) {
+            loginRateLimiter.recordFailure(request.username, ip)
+        }
+        // P0-3：可区分状态——CF 挑战/上游故障 502，其余（含限流回显）400。
+        return ResponseEntity.status(ehLoginHttpStatus(response.code)).body(response)
+    }
+
+    private fun ehLoginHttpStatus(code: String?): HttpStatus = when (code) {
+        EhLoginErrorCode.CF_CHALLENGE.name, EhLoginErrorCode.UPSTREAM_ERROR.name -> HttpStatus.BAD_GATEWAY
+        EhLoginErrorCode.RATE_LIMITED.name -> HttpStatus.TOO_MANY_REQUESTS
+        else -> HttpStatus.BAD_REQUEST
+    }
+
+    /**
+     * EH 登录备选路径（P1）：粘贴从已登录浏览器/App 会话导出的 cookie 文本。
+     * 默认受 /api 前缀认证保护；用共享限流器以专用键做轻量滥用防护。
+     */
+    @PostMapping("/eh-cookies")
+    fun importEhCookies(
+        httpRequest: HttpServletRequest,
+        @Valid @RequestBody request: EhCookieImportRequest,
+    ): ResponseEntity<EhCookieImportResponse> {
+        val ip = httpRequest.remoteAddr ?: UNKNOWN_IP
+        if (loginRateLimiter.isLocked(EH_COOKIE_IMPORT_KEY, ip)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .body(EhCookieImportResponse(false, LOCKED_MESSAGE, imported = 0))
+        }
+        val result = ehImportService.importPastedCookies(request.cookies)
+        return if (result.imported > 0) {
+            loginRateLimiter.recordSuccess(EH_COOKIE_IMPORT_KEY, ip)
+            ResponseEntity.ok(EhCookieImportResponse(true, "Imported ${result.imported} cookie(s)", result.imported))
+        } else {
+            loginRateLimiter.recordFailure(EH_COOKIE_IMPORT_KEY, ip)
+            ResponseEntity.badRequest()
+                .body(EhCookieImportResponse(false, "No usable site cookies found in the pasted text", imported = 0))
+        }
     }
 
     @PostMapping("/eh-logout")
@@ -186,5 +241,6 @@ class AuthController(
         private const val ANONYMOUS_USERNAME = "default"
         private const val PAIR_COMPLETE_KEY = "pair-complete"
         private const val REGISTER_DEVICE_KEY = "register-device"
+        private const val EH_COOKIE_IMPORT_KEY = "eh-cookie-import"
     }
 }
