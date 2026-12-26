@@ -33,7 +33,7 @@ ospackage {
     // 安装路径 /opt/anotherviewer ↔ zip 内 lib/（同一 app.jar）
     installDir '/opt/anotherviewer'
 
-    from("${project(':anotherviewer-web').buildDir}/libs/anotherviewer-web-${avVersion}.jar") {
+    from("${project(':anotherviewer-web').layout.buildDirectory.get().asFile}/libs/anotherviewer-web-${avVersion}.jar") {
         into 'lib'
         rename { 'app.jar' }
         fileMode 0644
@@ -43,7 +43,7 @@ ospackage {
     directory('/var/lib/anotherviewer', 0755)
 
     // systemd unit：模板安装为 /lib/systemd/system/anotherviewer.service
-    from(project.file('packaging/systemd/anotherviewer.service.tpl')) {
+    from(rootProject.file('packaging/systemd/anotherviewer.service.tpl')) {
         into '/lib/systemd/system/'
         rename { 'anotherviewer.service' }
         fileMode 0644

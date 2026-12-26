@@ -8,6 +8,6 @@ build/
 node_modules/
 web-frontend/dist/
 anotherviewer-core/build/
-anotherviewer-web/build/
+# 注意：anotherviewer-web/build/ 不可整体排除——Dockerfile 需要 COPY anotherviewer-web/build/libs/*.jar
 app/build/
 daogenerator/build/
