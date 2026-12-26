@@ -24,23 +24,15 @@ import static com.hippo.widget.ContentLayout.ContentHelper.TYPE_SOMEWHERE;
 
 import android.os.Parcel;
 import android.os.Parcelable;
-import android.text.TextUtils;
-import android.util.Log;
+
+import androidx.annotation.Nullable;
 
 import com.hippo.ehviewer.client.EhUrl;
 import com.hippo.ehviewer.widget.GalleryInfoContentHelper;
-import com.hippo.network.UrlBuilder;
 
-import java.io.UnsupportedEncodingException;
-import java.net.URLEncoder;
-import java.util.Objects;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import okhttp3.HttpUrl;
 
 public class FavListUrlBuilder implements Parcelable {
-    private static final Pattern PATTERN_SEEK_DATE = Pattern.compile("seek=(\\d+)-(\\d+)-(\\d+)");
-    private static final Pattern  PATTERN_JUMP_NODE = Pattern.compile("jump=(\\d)[ymwd]");
-    private static final String TAG = FavListUrlBuilder.class.getSimpleName();
 
     public static final int FAV_CAT_ALL = -1;
     public static final int FAV_CAT_LOCAL = -2;
@@ -77,20 +69,42 @@ public class FavListUrlBuilder implements Parcelable {
         return mFavCat == FAV_CAT_LOCAL;
     }
 
-
-    public String jumpHrefBuild(String urlOld,String appendParam){
-        Matcher seekM = PATTERN_SEEK_DATE.matcher(urlOld);
-        Matcher jumpM = PATTERN_JUMP_NODE.matcher(urlOld);
-
-        String urlNew;
-        if (seekM.find()){
-            urlNew = urlOld.replace(Objects.requireNonNull(seekM.group(0)),appendParam);
-        }else if (jumpM.find()){
-            urlNew = urlOld.replace(Objects.requireNonNull(jumpM.group(0)),appendParam);
-        }else{
-            urlNew = urlOld+"&"+appendParam;
+    public String jumpHrefBuild(@Nullable String urlOld, @Nullable String appendParam) {
+        HttpUrl url = urlOld == null ? null : HttpUrl.parse(urlOld);
+        if (url == null) {
+            url = HttpUrl.get(build());
         }
-        return urlNew;
+        if (appendParam == null || appendParam.trim().isEmpty()) {
+            return url.toString();
+        }
+        String query = appendParam.trim().replaceFirst("^[?&]+", "");
+        HttpUrl params = url.newBuilder().encodedQuery(query).build();
+        HttpUrl.Builder builder = url.newBuilder().removeAllQueryParameters("");
+        for (int i = 0; i < params.querySize(); i++) {
+            String key = params.queryParameterName(i);
+            if (key.isEmpty()) {
+                continue;
+            }
+            if ("jump".equals(key) || "seek".equals(key)) {
+                builder.removeAllQueryParameters("jump").removeAllQueryParameters("seek");
+            }
+            builder.setQueryParameter(key, params.queryParameterValue(i));
+        }
+        return builder.build().toString();
+    }
+
+    /** Only accept pagination links to the same endpoint as the trusted favorites URL. */
+    public static String resolvePostUrl(@Nullable String href, String fallbackUrl) {
+        if (href == null || href.trim().isEmpty()) {
+            return fallbackUrl;
+        }
+        HttpUrl base = HttpUrl.get(fallbackUrl);
+        HttpUrl target = base.resolve(href.trim());
+        if (target == null || !target.newBuilder().query(null).fragment(null).build()
+                .equals(base.newBuilder().query(null).fragment(null).build())) {
+            return fallbackUrl;
+        }
+        return target.newBuilder().fragment(null).build().toString();
     }
 
     public String build(int pageAction, GalleryInfoContentHelper helper){
@@ -109,29 +123,26 @@ public class FavListUrlBuilder implements Parcelable {
     }
 
     public String build() {
-        UrlBuilder ub = new UrlBuilder(EhUrl.getFavoritesUrl());
+        return build(EhUrl.getFavoritesUrl());
+    }
+
+    String build(String baseUrl) {
+        HttpUrl.Builder builder = HttpUrl.get(baseUrl).newBuilder();
         if (isValidFavCat(mFavCat)) {
-            ub.addQuery("favcat", Integer.toString(mFavCat));
+            builder.setQueryParameter("favcat", Integer.toString(mFavCat));
         } else if (mFavCat == FAV_CAT_ALL) {
-//            ub.addQuery("favcat", "all");
+            builder.setQueryParameter("favcat", "all");
         }
-        if (!TextUtils.isEmpty(mKeyword)) {
-            try {
-                ub.addQuery("f_search", URLEncoder.encode(mKeyword, "UTF-8"));
-                // Name
-                ub.addQuery("sn", "on");
-                // Tags
-                ub.addQuery("st", "on");
-                // Note
-                ub.addQuery("sf", "on");
-            } catch (UnsupportedEncodingException e) {
-                Log.e(TAG, "Can't URLEncoder.encode " + mKeyword);
-            }
+        if (mKeyword != null && !mKeyword.isEmpty()) {
+            builder.setQueryParameter("f_search", mKeyword)
+                    .setQueryParameter("sn", "on")
+                    .setQueryParameter("st", "on")
+                    .setQueryParameter("sf", "on");
         }
         if (mIndex > 0) {
-            ub.addQuery("page", Integer.toString(mIndex));
+            builder.setQueryParameter("page", Integer.toString(mIndex));
         }
-        return ub.build();
+        return builder.build().toString();
     }
 
     @Override

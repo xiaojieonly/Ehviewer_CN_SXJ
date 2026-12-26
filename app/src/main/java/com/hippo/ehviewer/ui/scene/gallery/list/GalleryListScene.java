@@ -1296,17 +1296,31 @@ public final class GalleryListScene extends BaseScene
         boolean downloaded = mDownloadManager.getDownloadState(gi.gid) != DownloadInfo.STATE_INVALID;
         boolean favourited = gi.favoriteSlot != -2;
 
-        CharSequence[] items = new CharSequence[]{
-                context.getString(R.string.read),
-                context.getString(downloaded ? R.string.delete_downloads : R.string.download),
-                context.getString(favourited ? R.string.remove_from_favourites : R.string.add_to_favourites),
-        };
+        CharSequence[] items = favourited
+                ? new CharSequence[]{
+                        context.getString(R.string.read),
+                        context.getString(downloaded ? R.string.delete_downloads : R.string.download),
+                        context.getString(R.string.fav_dialog_manage),
+                        context.getString(R.string.remove_from_favourites),
+                }
+                : new CharSequence[]{
+                        context.getString(R.string.read),
+                        context.getString(downloaded ? R.string.delete_downloads : R.string.download),
+                        context.getString(R.string.add_to_favourites),
+                };
 
-        int[] icons = new int[]{
-                R.drawable.v_book_open_x24,
-                downloaded ? R.drawable.v_delete_x24 : R.drawable.v_download_x24,
-                favourited ? R.drawable.v_heart_broken_x24 : R.drawable.v_heart_x24,
-        };
+        int[] icons = favourited
+                ? new int[]{
+                        R.drawable.v_book_open_x24,
+                        downloaded ? R.drawable.v_delete_x24 : R.drawable.v_download_x24,
+                        R.drawable.v_heart_x24,
+                        R.drawable.v_heart_broken_x24,
+                }
+                : new int[]{
+                        R.drawable.v_book_open_x24,
+                        downloaded ? R.drawable.v_delete_x24 : R.drawable.v_download_x24,
+                        R.drawable.v_heart_x24,
+                };
 
         @SuppressLint("InflateParams") LinearLayout linearLayout = (LinearLayout) getLayoutInflater2().inflate(R.layout.gallery_item_dialog_coustom_title, null);
 
@@ -1353,11 +1367,16 @@ public final class GalleryListScene extends BaseScene
                                 CommonOperations.startDownload(activity, gi, false);
                             }
                             break;
-                        case 2: // Favorites
+                        case 2: // Add or Edit Favorites
+                            if (favourited) {
+                                CommonOperations.manageFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag(), gi));
+                            } else {
+                                CommonOperations.addToFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag(), gi), false);
+                            }
+                            break;
+                        case 3: // Remove Favorites
                             if (favourited) {
                                 CommonOperations.removeFromFavorites(activity, gi, new RemoveFromFavoriteListener(context, activity.getStageId(), getTag()));
-                            } else {
-                                CommonOperations.addToFavorites(activity, gi, new AddToFavoriteListener(context, activity.getStageId(), getTag()), false);
                             }
                             break;
                     }
@@ -2227,18 +2246,21 @@ public final class GalleryListScene extends BaseScene
 
     private static class AddToFavoriteListener extends EhCallback<GalleryListScene, Void> {
 
-        public AddToFavoriteListener(Context context, int stageId, String sceneTag) {
+        private final GalleryInfo gallery;
+
+        AddToFavoriteListener(Context context, int stageId, String sceneTag, GalleryInfo gallery) {
             super(context, stageId, sceneTag);
+            this.gallery = gallery;
         }
 
         @Override
         public void onSuccess(Void result) {
-            showTip(R.string.add_to_favorite_success, LENGTH_SHORT);
+            showTip(gallery.favoriteSlot == -2 ? R.string.remove_from_favorite_success : R.string.fav_dialog_saved, LENGTH_SHORT);
         }
 
         @Override
         public void onFailure(Exception e) {
-            showTip(R.string.add_to_favorite_failure, LENGTH_LONG);
+            showTip(R.string.fav_dialog_failure, LENGTH_LONG);
         }
 
         @Override

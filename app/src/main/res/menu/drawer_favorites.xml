@@ -20,6 +20,12 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <item
+        android:id="@+id/action_manage_favorites_slots"
+        android:icon="@drawable/v_settings_dark_x24"
+        android:title="@string/fav_manage_slots_title"
+        app:showAsAction="always"/>
+
+    <item
         android:id="@+id/action_default_favorites_slot"
         android:icon="@drawable/v_heart_box_dark_x24"
         android:title="@string/default_favorites_collection"
