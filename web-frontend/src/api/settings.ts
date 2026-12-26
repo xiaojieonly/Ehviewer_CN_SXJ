@@ -11,6 +11,9 @@ export interface DownloadSettings {
 export interface CacheSettings {
   path: string
   sizeMb: number
+  /** 内存池上限（MB，64–32768，Wave 3a 热键 cache.memory_pool_mb）；保存即热生效，
+   *  服务端有效上限再受 JVM 堆约束 min(配置值, 最大堆/2) 钳制。 */
+  memoryPoolMb: number
 }
 
 export interface SmbSettings {

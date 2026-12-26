@@ -63,7 +63,7 @@ function fullSettings(): Settings {
       maxConcurrentGalleries: 2,
       maxConcurrentImages: 8,
     },
-    cache: { path: '/cache', sizeMb: 5120 },
+    cache: { path: '/cache', sizeMb: 5120, memoryPoolMb: 512 },
     smb: { enabled: false },
     security: { requireAuth: false, sessionTimeout: 86400 },
     processing: { enabled: false, defaultType: 'UPSCALE_2X', outputFormat: 'png', outputQuality: 90, entrypointUrl: 'http://127.0.0.1:9800', entrypointTokenSet: false, automationEnabled: false, periodicEnabled: false, periodicIntervalMinutes: 60, enhancedRetentionEnabled: true, enhancedMaxSizeMb: 20480 },
@@ -115,16 +115,17 @@ describe('AdminServer (缓存与存储)', () => {
     expect(w.findAllComponents(SectionHeader).map((h) => h.props('title'))).toEqual(['缓存', 'SMB 备份'])
     const titles = w.findAllComponents(PrefRow).map((r) => r.props('title'))
     // F2：SMB 开关行改为只读状态行；「前往备份页面」常驻。
-    expect(titles).toEqual(['缓存路径', '缓存大小 (MB)', '缓存统计', '清除缓存', 'SMB 备份', '前往备份页面'])
+    expect(titles).toEqual(['缓存路径', '缓存大小 (MB)', '内存池上限 (MB)', '缓存统计', '清除缓存', 'SMB 备份', '前往备份页面'])
     expect(w.find('select').exists()).toBe(false)
     expect(w.find('.switch').exists()).toBe(false)
     // 本页不再有任何开关（真实 SMB 开关在「备份」页）。
     expect(w.findComponent(AppSwitch).exists()).toBe(false)
 
     const fields = w.findAllComponents(AppTextField)
-    expect(fields.length).toBe(2)
-    expect(fields.map((f) => f.props('ariaLabel'))).toEqual(['缓存路径', '缓存大小'])
+    expect(fields.length).toBe(3)
+    expect(fields.map((f) => f.props('ariaLabel'))).toEqual(['缓存路径', '缓存大小', '内存池上限'])
     expect(fields[1].props('type')).toBe('number')
+    expect(fields[2].props('type')).toBe('number')
   })
 
   it('persists the cache path after typing pauses', async () => {
@@ -147,6 +148,45 @@ describe('AdminServer (缓存与存储)', () => {
     expect(settingsApi.update).toHaveBeenCalledWith(
       expect.objectContaining({ cache: expect.objectContaining({ sizeMb: 10240 }) }),
     )
+  })
+
+  it('persists the memory pool cap as a clamped number (Wave 3a)', async () => {
+    const w = await mountView()
+    vi.useFakeTimers()
+    const field = w.findAllComponents(AppTextField).find((f) => f.props('ariaLabel') === '内存池上限')!
+    await field.find('input').setValue('8192')
+    await vi.advanceTimersByTimeAsync(600)
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({ cache: expect.objectContaining({ memoryPoolMb: 8192 }) }),
+    )
+  })
+
+  it('clamps the memory pool cap locally to 64–32768 before sending', async () => {
+    const w = await mountView()
+    vi.useFakeTimers()
+    const field = w.findAllComponents(AppTextField).find((f) => f.props('ariaLabel') === '内存池上限')!
+    await field.find('input').setValue('5')
+    await vi.advanceTimersByTimeAsync(600)
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({ cache: expect.objectContaining({ memoryPoolMb: 64 }) }),
+    )
+    await field.find('input').setValue('999999')
+    await vi.advanceTimersByTimeAsync(600)
+    expect(settingsApi.update).toHaveBeenCalledWith(
+      expect.objectContaining({ cache: expect.objectContaining({ memoryPoolMb: 32768 }) }),
+    )
+  })
+
+  it('rolls back the memory pool cap draft when the save fails', async () => {
+    vi.mocked(settingsApi.update).mockRejectedValue(new Error('boom'))
+    const w = await mountView()
+    vi.useFakeTimers()
+    const field = w.findAllComponents(AppTextField).find((f) => f.props('ariaLabel') === '内存池上限')!
+    await field.find('input').setValue('4096')
+    await vi.advanceTimersByTimeAsync(600)
+    expect(w.text()).toContain('无法在服务器上保存内存池上限')
+    // 草稿与已提交值均回滚到原值 512。
+    expect(field.props('modelValue')).toBe('512')
   })
 
   it('shows the real SMB enabled state read from GET /smb/config', async () => {

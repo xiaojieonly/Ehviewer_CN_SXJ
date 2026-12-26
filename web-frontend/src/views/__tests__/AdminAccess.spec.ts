@@ -22,7 +22,7 @@ function settingsWithSecurity(overrides: Partial<Settings['security']> = {}): Se
       maxConcurrentGalleries: 2,
       maxConcurrentImages: 8,
     },
-    cache: { path: '/cache', sizeMb: 5120 },
+    cache: { path: '/cache', sizeMb: 5120, memoryPoolMb: 512 },
     smb: { enabled: false },
     security: { requireAuth: false, sessionTimeout: 86400, ...overrides },
     processing: { enabled: false, defaultType: 'UPSCALE_2X', outputFormat: 'png', outputQuality: 90, entrypointUrl: 'http://127.0.0.1:9800', entrypointTokenSet: false, automationEnabled: false, periodicEnabled: false, periodicIntervalMinutes: 60, enhancedRetentionEnabled: true, enhancedMaxSizeMb: 20480 },

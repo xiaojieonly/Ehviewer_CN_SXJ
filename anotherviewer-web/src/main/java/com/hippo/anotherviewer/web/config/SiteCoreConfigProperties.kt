@@ -25,7 +25,13 @@ class SiteCoreConfigProperties {
         var path: String = ""
         var cachePath: String = ""
         var cacheSizeMb: Long = 10240
-        /** MASTER-2026-08-22 P4：图片内存缓存字节上限（MB）。 */
+        /**
+         * MASTER-2026-08-22 P4：图片内存缓存字节上限（MB）。
+         * Wave 3a 起为遗留：生产有效上限由 server_config 热键 cache.memory_pool_mb 决定
+         * （另含堆约束钳制，见 ImageCacheService.resolveEffectiveMemoryCapBytes）；本属性
+         * 仅在未注入 serverConfig 的旧式回退路径被读取，启动回喂管线不再涉及
+         * （application.yml 也从未配置过该键）。
+         */
         var cacheMemoryMb: Long = 64
         var workerCount: Int = 3
         var downloadDelay: Int = 0

@@ -39,12 +39,19 @@ data class CacheClearOutcome(
 @Service
 class ImageCacheService(
     private val config: SiteCoreConfigProperties,
+    /**
+     * Wave 3a：内存池热配置键（cache.memory_pool_mb）来源。生产由 Spring 注入单例
+     * （ServerConfigService 不反向依赖本服务，无环）；null（测试旧式构造形态）时
+     * 回退为直读 yml cache-memory-mb，见 [resolveEffectiveMemoryCapBytes]。
+     */
+    private val serverConfig: ServerConfigService? = null,
 ) {
     private val logger = LoggerFactory.getLogger(ImageCacheService::class.java)
 
     companion object {
         private const val DEFAULT_MAX_MEMORY_ENTRIES = 200L
-        /** 默认内存层字节上限（64MB）；可经 anotherviewer.download.cache-memory-mb 调整。 */
+        /** 历史遗留（Wave 3a）：内存层上限现由 server_config 热键 cache.memory_pool_mb + 堆约束决定
+         *  （见 [resolveEffectiveMemoryCapBytes]），本常量不再被引用；yml cache-memory-mb 同样仅为遗留回退。 */
         private const val DEFAULT_MAX_MEMORY_MB = 64L
         private const val URL_DIR = "_url"
 
@@ -85,18 +92,136 @@ class ImageCacheService(
 
     private val maxMemoryEntries: Long get() = DEFAULT_MAX_MEMORY_ENTRIES
 
-    /** MASTER-2026-08-22 P4：内存层字节上限（真实配置值，Metrics 与淘汰共用）。 */
-    val maxMemoryBytes: Long get() = config.download.cacheMemoryMb * 1024L * 1024L
+    /**
+     * 内存层字节上限（Metrics/仪表盘与淘汰共用）。
+     * Wave 3a：改为「有效上限」——server_config 热键 cache.memory_pool_mb（钳制到 MIN/MAX）
+     * 与 JVM 堆约束 min(配置值, 最大堆/2) 取小，解析顺序见 [resolveEffectiveMemoryCapBytes]。
+     */
+    val maxMemoryBytes: Long get() = resolveEffectiveMemoryCapBytes()
     private val maxDiskBytes: Long get() = config.download.cacheSizeMb * 1024L * 1024L
     private val cacheDir: File get() = File(config.download.cachePath)
+
+    // ── Wave 3a：内存池热配置（有效上限解析 + 内存层热重建） ──────────────
+
+    /**
+     * 测试 seam（Wave 3a，包内验收专用）：堆约束计算使用的 JVM 最大堆字节覆盖；
+     * null = 使用真实 Runtime 值。
+     */
+    @Volatile
+    internal var heapMaxBytesOverride: Long? = null
+
+    /** 堆约束已 WARN 过的配置 MB 值：同一配置值只 WARN 一次（内存层访问高频，不得刷屏）。 */
+    @Volatile
+    private var heapClampWarnedConfiguredMb: Long? = null
+
+    /** 内存层热重建锁：串行化「上限变化 → Caffeine 实例重建」（锁内双重检查防并发重建）。 */
+    private val memoryResizeLock = Any()
+
+    /** 当前内存层实例构建时的有效上限（bytes）——热重建比较基线，同时是包内验收 seam（[builtMemoryCapBytes]）。 */
+    @Volatile
+    private var memoryCacheBuiltCapBytes: Long = -1L
+
+    /** 当前内存层 Caffeine 实例：以初始有效上限构建；热配置变化后经 [resizeMemoryCacheIfNeeded] 重建。 */
+    @Volatile
+    private var memoryCacheInstance: Cache<String, ByteArray> = buildMemoryCache(
+        // .also 先落基线再建实例：构建上限与实例必须同源同次解析。
+        resolveEffectiveMemoryCapBytes().also { memoryCacheBuiltCapBytes = it }
+    )
+
+    /** 测试 seam（Wave 3a，包内验收专用）：当前内存层实例实际构建时的有效上限。 */
+    internal fun builtMemoryCapBytes(): Long = memoryCacheBuiltCapBytes
 
     /** Hot memory tier — Caffeine with stats recording for hit/miss tracking.
      *
      * MASTER-2026-08-22 P4：按字节加权淘汰（此前仅按条目数 200 淘汰，单张巨图
      * 常驻堆、memorySizeBytes 只统计不设限）。注意 Caffeine 不允许 maximumSize
-     * 与 maximumWeight 并存，字节上限即唯一硬界。 */
-    private val memoryCache: Cache<String, ByteArray> = Caffeine.newBuilder()
-        .maximumWeight(maxMemoryBytes)
+     * 与 maximumWeight 并存，字节上限即唯一硬界。
+     *
+     * Wave 3a 热重建：Caffeine 的 maximumWeight 构建后不可变，有效上限因热配置变化时
+     * 在下次内存层访问重建实例（[resizeMemoryCacheIfNeeded]）——内存层 best-effort，
+     * 旧条目直接丢弃。 */
+    private val memoryCache: Cache<String, ByteArray>
+        get() {
+            resizeMemoryCacheIfNeeded()
+            return memoryCacheInstance
+        }
+
+    /**
+     * 有效上限解析纯函数（Wave 3a，可单测）：min(配置 MB → 字节, 最大堆字节 / 2)。
+     * 内存层不得吃掉超过一半堆，另一半留给业务对象与 GC 余量。
+     */
+    internal fun computeEffectiveMemoryCapBytes(configuredMb: Long, heapMaxBytes: Long): Long =
+        minOf(configuredMb * 1024L * 1024L, heapMaxBytes / 2)
+
+    /**
+     * Wave 3a：有效内存池上限（bytes）解析，优先级：
+     * 1. server_config 热键 [ServerConfigService.KEY_CACHE_MEMORY_POOL_MB]（钳制到 MIN/MAX）——单一事实来源；
+     * 2. 堆约束 min(配置值, 最大堆/2)——约束生效时按配置值变化 WARN 一次（不刷屏）。
+     *
+     * 遗留回退（serverConfig 未注入 = 测试旧式构造形态）：直读 yml cache-memory-mb，
+     * 不钳制、不 WARN——保持历史行为。
+     */
+    internal fun resolveEffectiveMemoryCapBytes(): Long {
+        val sc = serverConfig
+            ?: return config.download.cacheMemoryMb * 1024L * 1024L
+        val configuredMb = sc.getLong(
+            ServerConfigService.KEY_CACHE_MEMORY_POOL_MB,
+            ServerConfigService.DEFAULT_CACHE_MEMORY_POOL_MB,
+        ).coerceIn(
+            ServerConfigService.CACHE_MEMORY_POOL_MB_MIN,
+            ServerConfigService.CACHE_MEMORY_POOL_MB_MAX,
+        )
+        val heapMaxBytes = heapMaxBytesOverride ?: Runtime.getRuntime().maxMemory()
+        val effective = computeEffectiveMemoryCapBytes(configuredMb, heapMaxBytes)
+        if (effective < configuredMb * 1024L * 1024L) {
+            // 堆约束生效：同一配置值只 WARN 一次，不刷屏。
+            if (heapClampWarnedConfiguredMb != configuredMb) {
+                heapClampWarnedConfiguredMb = configuredMb
+                logger.warn(
+                    "图片内存池上限 {}MB 超过堆约束（最大堆 {}MB，取其半），有效上限钳制为 {}MB；" +
+                        "如需提高有效上限请先调整 JVM -Xmx 再改配置",
+                    configuredMb, heapMaxBytes / (1024 * 1024), effective / (1024 * 1024),
+                )
+            }
+        } else {
+            // 约束未生效：复位水位，未来变化再生效时可再次 WARN。
+            heapClampWarnedConfiguredMb = null
+        }
+        return effective
+    }
+
+    /**
+     * Wave 3a：热重建检查——有效上限与当前实例构建上限不一致时按新上限重建
+     * （下次内存层访问即生效，无需重启）。锁内双重检查防并发重建。
+     */
+    private fun resizeMemoryCacheIfNeeded() {
+        val effectiveCap = resolveEffectiveMemoryCapBytes()
+        if (effectiveCap == memoryCacheBuiltCapBytes) return
+        synchronized(memoryResizeLock) {
+            if (effectiveCap != memoryCacheBuiltCapBytes) {
+                rebuildMemoryCache(effectiveCap)
+            }
+        }
+    }
+
+    /**
+     * Wave 3a：按新有效上限重建内存层。旧实例直接弃用（不调 invalidateAll）：
+     * 其 removalListener 是异步的，失效化会对同一批条目二次扣减；改为在此一次性
+     * 扣掉旧实例当前存活字节，保持 [memorySizeBytes] 与新上限口径一致。
+     * best-effort 记账：扣减与监听器回调间存在微秒级窗口，gauge 容忍（同 P4 口径）。
+     */
+    private fun rebuildMemoryCache(effectiveCap: Long) {
+        val old = memoryCacheInstance
+        val droppedBytes = old.asMap().values.sumOf { it.size.toLong() }
+        memorySizeBytes.addAndGet(-droppedBytes)
+        memoryCacheInstance = buildMemoryCache(effectiveCap)
+        memoryCacheBuiltCapBytes = effectiveCap
+        logger.info("内存层缓存热重建：有效上限 {}MB（无需重启，旧条目已丢弃）", effectiveCap / (1024 * 1024))
+    }
+
+    /** 按给定字节上限构建内存层 Caffeine 实例（字节加权淘汰 + stats + 移除记账）。 */
+    private fun buildMemoryCache(capBytes: Long): Cache<String, ByteArray> = Caffeine.newBuilder()
+        .maximumWeight(capBytes)
         .weigher { _: String, value: ByteArray -> value.size.coerceAtLeast(1) }
         .recordStats()
         .removalListener<String, ByteArray> { _, value: ByteArray?, _: RemovalCause ->

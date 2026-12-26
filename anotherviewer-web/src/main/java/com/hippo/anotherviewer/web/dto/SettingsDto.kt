@@ -33,7 +33,15 @@ data class DownloadSettings(
 data class CacheSettings(
     val path: String,
     @field:Min(1, message = "sizeMb must be positive")
-    val sizeMb: Long
+    val sizeMb: Long,
+    /**
+     * 图片内存池上限（MB）——Wave 3a 热配置（无需重启）。服务端有效值另钳制到
+     * min(配置值, 最大堆/2)（见 ImageCacheService.resolveEffectiveMemoryCapBytes）；
+     * 脏值同样钳制到 64–32768。
+     */
+    @field:Min(64, message = "memoryPoolMb must be at least 64")
+    @field:Max(32768, message = "memoryPoolMb must be at most 32768")
+    val memoryPoolMb: Long = 512,
 )
 
 data class SmbSettings(
@@ -110,6 +118,11 @@ data class CacheSettingsUpdate(
     val path: String? = null,
     @field:Min(1, message = "sizeMb must be positive")
     val sizeMb: Long? = null,
+    // 图片内存池上限（MB）热配置（Wave 3a）：@Min/@Max 字面量镜像
+    // ServerConfigService.CACHE_MEMORY_POOL_MB_MIN/MAX（消费端另有 coerceIn 钳制脏值，P2-10 模式）。
+    @field:Min(64, message = "memoryPoolMb must be at least 64")
+    @field:Max(32768, message = "memoryPoolMb must be at most 32768")
+    val memoryPoolMb: Long? = null,
 )
 
 data class SmbSettingsUpdate(

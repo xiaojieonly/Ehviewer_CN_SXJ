@@ -23,7 +23,15 @@ class SettingsService(
             ),
             cache = CacheSettings(
                 path = config.download.cachePath,
-                sizeMb = config.download.cacheSizeMb
+                sizeMb = config.download.cacheSizeMb,
+                // Wave 3a：内存池上限读 server_config 热键（非 yml），钳制到 MIN/MAX。
+                memoryPoolMb = serverConfig.getLong(
+                    ServerConfigService.KEY_CACHE_MEMORY_POOL_MB,
+                    ServerConfigService.DEFAULT_CACHE_MEMORY_POOL_MB,
+                ).coerceIn(
+                    ServerConfigService.CACHE_MEMORY_POOL_MB_MIN,
+                    ServerConfigService.CACHE_MEMORY_POOL_MB_MAX,
+                ),
             ),
             smb = SmbSettings(
                 enabled = config.smb.enabled
@@ -111,6 +119,11 @@ class SettingsService(
             cache.sizeMb?.let {
                 config.download.cacheSizeMb = it
                 serverConfig.set(ServerConfigService.KEY_CACHE_SIZE_MB, it.toString())
+            }
+            // Wave 3a：内存池上限直落 server_config——ImageCacheService 实时读热键，
+            // 无需 yml 回喂（热重建生效，无需重启）。
+            cache.memoryPoolMb?.let {
+                serverConfig.set(ServerConfigService.KEY_CACHE_MEMORY_POOL_MB, it.toString())
             }
         }
         request.smb?.let { smb ->

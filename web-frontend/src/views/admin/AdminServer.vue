@@ -7,6 +7,8 @@
   服务端设置持久化模式（PUT /settings）：
 
     - 缓存路径 / 缓存大小 → settingsApi.update({ cache: { ... } })；
+    - 内存池上限（Wave 3a 热键 cache.memory_pool_mb）→ 同 cache 段 memoryPoolMb：
+      保存即热生效（无需重启）；服务端有效上限再受 JVM 堆约束（≤最大堆/2）钳制；
     - SMB 备份 → 只读状态行：真实开关是 SmbBackupView 写的
       GET/PUT /smb/config 的 enabled；PUT /settings {smb.enabled} 写的
       config.smb.enabled 无任何消费方（F2），本页不再读写该字段；
@@ -14,7 +16,7 @@
     - 清除缓存 → imageApi.clearCacheAsync()：202 提交 CACHE_CLEAR Job，
       WS 进度（JobProgressPanel「清缓存」）+ jobsApi 轮询兜底，完成后刷新统计。
 
-  缓存路径与缓存大小在编辑完成（change 事件）后保存，失败时回滚本地值。
+  缓存路径、缓存大小与内存池上限在编辑停顿（防抖）后保存，失败时回滚本地值。
 -->
 <template>
   <div class="server">
@@ -50,6 +52,17 @@
                 :disabled="!server"
                 aria-label="缓存大小"
                 @update:model-value="(v) => (sizeDraft = v === '' ? null : Number(v))"
+              />
+            </div>
+          </PrefRow>
+          <PrefRow icon="settings-dark" title="内存池上限 (MB)" summary="图片内存缓存上限，保存即热生效；有效上限受 JVM 堆约束（不超过最大堆的一半）钳制">
+            <div class="server__field server__field--number">
+              <AppTextField
+                :model-value="memoryPoolDraft === null ? '' : String(memoryPoolDraft)"
+                type="number"
+                :disabled="!server"
+                aria-label="内存池上限"
+                @update:model-value="(v) => (memoryPoolDraft = v === '' ? null : Number(v))"
               />
             </div>
           </PrefRow>
@@ -111,6 +124,7 @@ import { AppTextField, PrefCard, PrefRow, SectionHeader } from '@/components/for
 const server = ref<Settings | null>(null)
 const pathDraft = ref('')
 const sizeDraft = ref<number | null>(null)
+const memoryPoolDraft = ref<number | null>(null)
 const cacheSize = ref<number | null>(null)
 
 /**
@@ -284,6 +298,7 @@ function onClearFailed(job: Job): void {
 
 let cachePathTimer: number | undefined
 let cacheSizeTimer: number | undefined
+let memoryPoolTimer: number | undefined
 
 /** AppTextField 只在输入时发裸值；在编辑停顿后提交（等价原 change 保存语义）。 */
 watch(pathDraft, () => {
@@ -296,10 +311,16 @@ watch(sizeDraft, () => {
   cacheSizeTimer = window.setTimeout(saveCacheSize, 500)
 })
 
+watch(memoryPoolDraft, () => {
+  if (memoryPoolTimer) window.clearTimeout(memoryPoolTimer)
+  memoryPoolTimer = window.setTimeout(saveMemoryPoolMb, 500)
+})
+
 onBeforeUnmount(() => {
   stopJobTracking()
   if (cachePathTimer) window.clearTimeout(cachePathTimer)
   if (cacheSizeTimer) window.clearTimeout(cacheSizeTimer)
+  if (memoryPoolTimer) window.clearTimeout(memoryPoolTimer)
   if (snackTimer) window.clearTimeout(snackTimer)
 })
 
@@ -335,6 +356,28 @@ async function saveCacheSize(): Promise<void> {
     sizeDraft.value = previous
     console.error('[AdminServer] failed to save cache size', error)
     showSnack('无法在服务器上保存缓存大小')
+  }
+}
+
+/**
+ * Wave 3a：内存池上限保存——本地钳制 64–32768（与服务端 bean 校验同界，
+ * 脏值不出网），防抖提交、乐观更新、失败回滚（同缓存大小口径）。
+ */
+async function saveMemoryPoolMb(): Promise<void> {
+  if (!server.value || memoryPoolDraft.value === null) return
+  const next = Math.min(32768, Math.max(64, Math.floor(memoryPoolDraft.value)))
+  if (next === server.value.cache.memoryPoolMb) return
+  const previous = server.value.cache.memoryPoolMb
+  memoryPoolDraft.value = next
+  server.value.cache.memoryPoolMb = next
+  try {
+    await settingsApi.update({ cache: { ...server.value.cache, memoryPoolMb: next } })
+    showSnack('内存池上限已保存')
+  } catch (error) {
+    server.value.cache.memoryPoolMb = previous
+    memoryPoolDraft.value = previous
+    console.error('[AdminServer] failed to save memory pool cap', error)
+    showSnack('无法在服务器上保存内存池上限')
   }
 }
 
@@ -375,6 +418,7 @@ onMounted(async () => {
     server.value = await settingsApi.get()
     pathDraft.value = server.value.cache.path
     sizeDraft.value = server.value.cache.sizeMb
+    memoryPoolDraft.value = server.value.cache.memoryPoolMb
   } catch (error) {
     console.error('[AdminServer] failed to load settings', error)
     showSnack('无法加载服务器设置')

@@ -150,6 +150,17 @@ class ServerConfigService(
         const val KEY_MAX_CONCURRENT_GALLERIES = "download.max_concurrent_galleries"
         const val KEY_MAX_CONCURRENT_IMAGES = "download.max_concurrent_images"
         const val KEY_CACHE_SIZE_MB = "cache.size_mb"
+        // Wave 3a（2026-12-26）：图片内存池上限（MB）热配置——settings PUT 落盘后
+        // ImageCacheService 在下次内存层访问时感知变化并热重建，无需重启。有效上限
+        // 另取 min(配置值, 最大堆/2)，见 ImageCacheService.resolveEffectiveMemoryCapBytes。
+        // 旧 yml 键 anotherviewer.download.cache-memory-mb 仅保留为未注入 serverConfig
+        // 的旧式构造回退。
+        const val KEY_CACHE_MEMORY_POOL_MB = "cache.memory_pool_mb"
+
+        /** 内存池上限（MB）校验区间：写入入口 DTO @Min/@Max 与消费端 coerceIn 的单一来源（P2-10 模式，同 ENHANCED_MAX_SIZE_MB）。 */
+        const val CACHE_MEMORY_POOL_MB_MIN = 64L
+        const val CACHE_MEMORY_POOL_MB_MAX = 32_768L
+        const val DEFAULT_CACHE_MEMORY_POOL_MB = 512L
         // App 推送下载开关（openapi.yaml 上传端点要求「upload disabled → 400」）。
         const val KEY_UPLOAD_ENABLED = "download.upload_enabled"
         const val ENV_REQUIRE_AUTH = "ANOTHERVIEWER_REQUIRE_AUTH"
@@ -291,6 +302,8 @@ class ServerConfigService(
             // 增强图留存清理：默认开、宽限额（20G）；脏值由消费端钳制到 MIN/MAX。
             KEY_ENHANCED_RETENTION_ENABLED to "true",
             KEY_ENHANCED_MAX_SIZE_MB to "20480",
+            // 图片内存池上限（Wave 3a）：默认 512MB；脏值由消费端钳制到 MIN/MAX。
+            KEY_CACHE_MEMORY_POOL_MB to "512",
             // 自动订阅默认（保守：功能默认关，间隔≥30min）。
             KEY_SUBSCRIPTION_LAST_SCAN to "0",
             KEY_SUBSCRIPTION_REFRESH_INTERVAL to "60",

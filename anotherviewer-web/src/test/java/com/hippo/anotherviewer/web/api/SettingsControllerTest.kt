@@ -95,4 +95,46 @@ class SettingsControllerTest {
             .andExpect(jsonPath("$").value(true))
         verify(settingsService).updateSettings(any())
     }
+
+    @Test
+    fun `update rejects memoryPoolMb below the floor with 400 envelope`() {
+        mockMvc.perform(
+            put("/api/v1/settings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"cache":{"memoryPoolMb":10}}""")
+        )
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.error.status").value(400))
+            .andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"))
+            .andExpect(jsonPath("$.error.message").value("memoryPoolMb must be at least 64"))
+            .andExpect(jsonPath("$.error.traceId").exists())
+        verify(settingsService, never()).updateSettings(any())
+    }
+
+    @Test
+    fun `update rejects memoryPoolMb above the ceiling with 400 envelope`() {
+        mockMvc.perform(
+            put("/api/v1/settings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"cache":{"memoryPoolMb":99999}}""")
+        )
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"))
+            .andExpect(jsonPath("$.error.message").value("memoryPoolMb must be at most 32768"))
+        verify(settingsService, never()).updateSettings(any())
+    }
+
+    @Test
+    fun `update accepts an 8GB memory pool cap`() {
+        `when`(settingsService.updateSettings(any())).thenReturn(true)
+
+        mockMvc.perform(
+            put("/api/v1/settings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"cache":{"memoryPoolMb":8192}}""")
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$").value(true))
+        verify(settingsService).updateSettings(any())
+    }
 }

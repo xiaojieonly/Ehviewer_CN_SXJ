@@ -27,7 +27,7 @@ function settingsWithMetadata(overrides: Partial<NonNullable<Settings['metadata'
       maxConcurrentGalleries: 2,
       maxConcurrentImages: 8,
     },
-    cache: { path: '/cache', sizeMb: 5120 },
+    cache: { path: '/cache', sizeMb: 5120, memoryPoolMb: 512 },
     smb: { enabled: false },
     security: { requireAuth: false, sessionTimeout: 86400 },
     processing: {

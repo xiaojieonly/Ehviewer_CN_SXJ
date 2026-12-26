@@ -20,7 +20,7 @@ function settingsFixture(): Settings {
       maxConcurrentGalleries: 1,
       maxConcurrentImages: 3,
     },
-    cache: { path: '/data/cache', sizeMb: 512 },
+    cache: { path: '/data/cache', sizeMb: 512, memoryPoolMb: 512 },
     smb: { enabled: false },
     security: { requireAuth: true, sessionTimeout: 604800 },
     processing: {

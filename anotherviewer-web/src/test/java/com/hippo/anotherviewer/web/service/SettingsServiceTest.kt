@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when`
 
 /**
  * F7/F8：下载数值组经 serverConfig 落盘 + 画廊并发即时对齐 worker pool。
@@ -80,5 +81,33 @@ class SettingsServiceTest {
             eq(ServerConfigService.KEY_MAX_CONCURRENT_GALLERIES),
             any<String>(),
         )
+    }
+
+    @Test
+    fun `getSettings exposes the memory pool cap clamped into the MIN-MAX window`() {
+        // get() 单参形态默认回空串，防 mock null 在 .isNotEmpty() 处解引用 NPE。
+        `when`(serverConfig.get(any<String>(), any<String>())).thenReturn("")
+        `when`(serverConfig.getLong(
+            ServerConfigService.KEY_CACHE_MEMORY_POOL_MB,
+            ServerConfigService.DEFAULT_CACHE_MEMORY_POOL_MB,
+        )).thenReturn(10L)
+        assertEquals(64L, service.getSettings().cache.memoryPoolMb)
+
+        `when`(serverConfig.getLong(
+            ServerConfigService.KEY_CACHE_MEMORY_POOL_MB,
+            ServerConfigService.DEFAULT_CACHE_MEMORY_POOL_MB,
+        )).thenReturn(99_999L)
+        assertEquals(32_768L, service.getSettings().cache.memoryPoolMb)
+    }
+
+    @Test
+    fun `updateSettings persists the memory pool cap to the hot key only`() {
+        service.updateSettings(
+            SettingsUpdateRequest(cache = CacheSettingsUpdate(memoryPoolMb = 8_192L))
+        )
+
+        verify(serverConfig).set(ServerConfigService.KEY_CACHE_MEMORY_POOL_MB, "8192")
+        // 磁盘限额组不连带回喂；内存池不写 yml 属性（热重建直接生效）。
+        verify(serverConfig, never()).set(eq(ServerConfigService.KEY_CACHE_SIZE_MB), any<String>())
     }
 }
