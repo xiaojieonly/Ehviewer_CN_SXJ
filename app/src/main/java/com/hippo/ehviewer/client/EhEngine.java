@@ -701,7 +701,8 @@ public class EhEngine {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern POPUP_SUCCESS = Pattern.compile(
             "\\b(?:window|self)\\s*\\.\\s*close\\s*\\(\\s*\\)"
-                    + "|\\bopener\\s*\\.\\s*location\\s*(?:\\.\\s*reload\\s*\\(|(?:\\.\\s*href\\s*)?=(?!=))",
+                    + "|\\bopener\\s*\\.\\s*location\\s*(?:\\.\\s*reload\\s*\\(|(?:\\.\\s*href\\s*)?=(?!=))"
+                    + "|\\bopener\\s*\\.\\s*document\\s*\\.\\s*getElementById\\s*\\(\\s*[\"'](?:favoritelink|fav)[\"']\\s*\\)",
             Pattern.CASE_INSENSITIVE);
 
     public static boolean isFavoriteUpdateResponseConfirmed(int code, @Nullable String body) {
@@ -711,13 +712,31 @@ public class EhEngine {
         if (body == null || body.trim().isEmpty()) return redirect;
 
         Document page = Jsoup.parse(body);
-        if (page.selectFirst("form, [name=favnote], [name=favcat], input[type=password], .error, #error") != null
-                || FAVORITE_FAILURE.matcher(page.text()).find()) {
+        // Real E-Hentai/ExHentai addfav success pages wrap the confirmation inside <form id="galpop">.
+        // Only reject when actual form input fields, login prompts, or error containers are present.
+        if (page.selectFirst("[name=favnote], [name=favcat], input[type=password], .error, #error") != null) {
             return false;
+        }
+        String lowerBody = body.toLowerCase(java.util.Locale.ROOT);
+        if (lowerBody.contains("this page requires you to log on")
+                || lowerBody.contains("please select a favorite category")
+                || lowerBody.contains("an error occurred")
+                || lowerBody.contains("key missing, or incorrect key provided")
+                || FAVORITE_FAILURE.matcher(page.title()).find()) {
+            return false;
+        }
+        // Check direct body text and paragraph messages only (avoid matching gallery title divs
+        // containing words like "error"/"login").
+        if (FAVORITE_FAILURE.matcher(page.body().ownText()).find()) {
+            return false;
+        }
+        for (Element p : page.select("p")) {
+            if (FAVORITE_FAILURE.matcher(p.ownText()).find()) {
+                return false;
+            }
         }
         if (redirect) return true;
 
-        // A Close button or an opener reference on a form is not an acknowledgement.
         String onLoad = page.body().attr("onload");
         if (FAVORITE_FAILURE.matcher(onLoad).find()) return false;
         boolean popup = POPUP_SUCCESS.matcher(onLoad).find();
@@ -727,8 +746,14 @@ public class EhEngine {
             popup |= POPUP_SUCCESS.matcher(js).find();
         }
         if (popup) return true;
-        String text = page.body().text().toLowerCase(java.util.Locale.ROOT);
+
+        StringBuilder confirmationText = new StringBuilder(page.body().text());
+        for (Element ns : page.select("noscript")) {
+            confirmationText.append(' ').append(ns.html());
+        }
+        String text = confirmationText.toString().toLowerCase(java.util.Locale.ROOT);
         return (body.indexOf('<') < 0 && POPUP_SUCCESS.matcher(body).find())
+                || text.contains("the requested action has been performed")
                 || text.contains("has been added to your favorites")
                 || text.contains("has been removed from your favorites")
                 || text.contains("favorite settings updated");
