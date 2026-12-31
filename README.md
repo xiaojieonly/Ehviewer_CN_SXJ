@@ -30,7 +30,7 @@ Telegram通知群: https://telegram.me/Ehviewer_xiaojieonly_channel
 
 # Changelog
 
-## 2026/12/28
+## 2027/01/01
 ### 新版发布2.0.2.12 元旦快乐
 - 阅读页支持保存站点原图
 - 档案下载可选择下载标签，并支持取消进行中的任务
