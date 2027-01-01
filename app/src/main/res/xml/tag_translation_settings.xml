@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <com.hippo.preference.ListPreference
+        android:defaultValue="1"
+        android:key="tag_display_mode"
+        android:title="@string/settings_tag_display_mode"
+        app:entries="@array/tag_display_mode_entries"
+        app:entryValues="@array/tag_display_mode_entry_values" />
+
+    <com.hippo.preference.SwitchPreference
+        android:defaultValue="true"
+        android:key="show_list_preview_tags"
+        android:summary="@string/settings_tag_show_list_preview_summary"
+        android:title="@string/settings_tag_show_list_preview" />
+
+    <Preference
+        android:key="tag_translation_preview"
+        android:selectable="false"
+        android:title="@string/settings_tag_preview_title"
+        app:allowDividerAbove="true" />
+
+    <Preference
+        android:key="tag_translation_update"
+        android:title="@string/settings_tag_db_update"
+        app:allowDividerAbove="true" />
+
+    <com.hippo.preference.UrlPreference
+        android:key="tag_translations_source"
+        android:title="@string/settings_eh_tag_translations_source"
+        app:url="@string/settings_eh_tag_translations_source_url" />
+
+</PreferenceScreen>

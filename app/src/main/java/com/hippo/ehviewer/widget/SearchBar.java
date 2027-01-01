@@ -211,13 +211,29 @@ public class SearchBar extends CardView implements View.OnClickListener,
 
                 if(!keyword.isEmpty()) 
                 {
+                    int tagDisplayMode = Settings.getTagDisplayMode();
                     List<Pair<String, String>> searchHints = ehTagDatabase.suggest(keyword);
 
                     for (Pair<String, String> searchHint : searchHints) {
-                        if (showTranslation) {
-                            mSuggestionList.add(new TagSuggestion(searchHint.first, searchHint.second));
+                        String zh = searchHint.first;
+                        String en = searchHint.second;
+                        if (tagDisplayMode == Settings.TAG_DISPLAY_MODE_EN) {
+                            mSuggestionList.add(new TagSuggestion(null, en, en));
                         } else {
-                            mSuggestionList.add(new TagSuggestion(null, searchHint.second));
+                            String zhWithNs = (!TextUtils.isEmpty(zh) && !"null".equalsIgnoreCase(zh)) ? zh : en;
+                            int colon = en != null ? en.indexOf(':') : -1;
+                            if (colon > 0 && !zhWithNs.contains(":")) {
+                                String nsEn = en.substring(0, colon);
+                                String nsZh = ehTagDatabase.getTranslation("n:" + nsEn);
+                                String nsDisplay = (!TextUtils.isEmpty(nsZh) && !"null".equalsIgnoreCase(nsZh)) ? nsZh : nsEn;
+                                zhWithNs = nsDisplay + ":" + zhWithNs;
+                            }
+                            if (tagDisplayMode == Settings.TAG_DISPLAY_MODE_ZH) {
+                                mSuggestionList.add(new TagSuggestion(null, en, zhWithNs));
+                            } else {
+                                String secondary = TextUtils.equals(zhWithNs, en) ? null : en;
+                                mSuggestionList.add(new TagSuggestion(secondary, en, zhWithNs));
+                            }
                         }
                     }
                 }
@@ -691,11 +707,16 @@ public class SearchBar extends CardView implements View.OnClickListener,
     }
 
     private class TagSuggestion extends Suggestion {
-        public String show, mKeyword;
+        public String show, mKeyword, mPrimary;
 
         public TagSuggestion(String show, String mKeyword) {
+            this(show, mKeyword, mKeyword);
+        }
+
+        public TagSuggestion(String show, String mKeyword, String mPrimary) {
             this.show = show;
             this.mKeyword = mKeyword;
+            this.mPrimary = mPrimary;
         }
 
         @Override
@@ -706,7 +727,7 @@ public class SearchBar extends CardView implements View.OnClickListener,
         @Override
         public CharSequence getText(TextView textView) {
             if (textView.getId() == R.id.hintView) {
-                return mKeyword;
+                return mPrimary;
             }
             return show;
         }
