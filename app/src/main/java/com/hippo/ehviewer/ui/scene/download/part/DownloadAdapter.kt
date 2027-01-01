@@ -72,7 +72,6 @@ import com.hippo.util.NaturalComparator
 import com.hippo.widget.LoadImageView
 import java.util.Collections
 import java.util.Locale
-import kotlin.math.min
 import androidx.core.graphics.drawable.toDrawable
 
 // 拖拽排序相关导入
@@ -92,12 +91,8 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
     private val thumbnailCache: MutableMap<String?, Bitmap?> = HashMap<String?, Bitmap?>()
 
     interface DownloadAdapterCallback {
-        val indexPage: Int
-        val pageSize: Int
-        val paginationSize: Int
-        val isCanPagination: Boolean
+        val pageItemCount: Int
         fun positionInList(position: Int): Int
-        fun listIndexInPage(position: Int): Int
         val list: MutableList<DownloadInfo>?
         val spiderInfoMap: MutableMap<Long?, SpiderInfo?>?
         val downloadManager: DownloadManager?
@@ -251,15 +246,7 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
         }
     }
 
-    override fun getItemCount(): Int {
-        val list = mCallback.list ?: return 0
-        val listSize = list.size
-        if (listSize < mCallback.paginationSize || !mCallback.isCanPagination) {
-            return listSize
-        }
-        val count = listSize - mCallback.pageSize * (mCallback.indexPage - 1)
-        return min(count, mCallback.pageSize)
-    }
+    override fun getItemCount(): Int = mCallback.pageItemCount
 
     private fun isImportedArchive(info: DownloadInfo?): Boolean {
         return info != null && info.archiveUri != null && info.archiveUri.startsWith("content://")
@@ -806,9 +793,8 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
             if (list == null) {
                 return
             }
-            val size = list.size
             val index = recyclerView.getChildAdapterPosition(itemView)
-            if (index !in 0..<size) {
+            if (index !in 0 until itemCount) {
                 return
             }
 

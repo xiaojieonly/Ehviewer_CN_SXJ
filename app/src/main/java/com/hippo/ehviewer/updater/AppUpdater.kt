@@ -2,7 +2,6 @@ package com.hippo.ehviewer.updater
 
 import android.app.Activity
 import android.content.Context
-import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.alibaba.fastjson.JSON
@@ -17,7 +16,7 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.ui.dialog.UpdateDialog
 import com.hippo.lib.yorozuya.FileUtils
 import com.hippo.lib.yorozuya.IOUtils
-import com.hippo.util.AppHelper.Companion.compareVersion
+import com.hippo.util.AppHelper
 import com.hippo.util.ExceptionUtils
 import com.hippo.util.IoThreadPoolExecutor
 import okhttp3.OkHttpClient
@@ -34,21 +33,9 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.Volatile
 
 class AppUpdater(private val name: String, source: BufferedSource) {
-    private val updateData: JSONObject
-
-
-    init {
-        val jsonObject: JSONObject = try {
-            JSONObject.parseObject(source.readUtf8())
-        } catch (e: JSONException) {
-            JSONObject()
-        }
-        updateData = jsonObject
-    }
+    private val updateData = parseData(source.readUtf8()) ?: JSONObject()
 
     companion object {
-        private const val TAG = "AppUpdater"
-
         const val VERSION: String = "version"
         const val VERSION_CODE: String = "versionCode"
         const val FILE_DOWNLOAD_URL: String = "fileDownloadUrl"
@@ -138,23 +125,8 @@ class AppUpdater(private val name: String, source: BufferedSource) {
                         return@execute
                     }
 
-                    val needUpdate: Boolean
-                    // 使用FastJSON的parseObject方法解析JSON内容
-                    val tempUpdateData =
-                        JSON.parseObject(FileUtils.read(tempDataFile))
-
-                    // Check new data
-                    needUpdate = if (instance != null) {
-                        checkData(
-                            instance!!.updateData,
-                            tempUpdateData,
-                            manualChecking
-                        )
-                    } else {
-                        checkData(null, tempUpdateData, manualChecking)
-                    }
-
-                    if (!needUpdate) {
+                    val tempUpdateData = parseData(FileUtils.read(tempDataFile))
+                    if (tempUpdateData == null || !checkData(instance?.updateData, tempUpdateData, manualChecking)) {
                         FileUtils.delete(tempDataFile)
                         if (manualChecking) {
                             ContextCompat.getMainExecutor(activity).execute {
@@ -185,42 +157,36 @@ class AppUpdater(private val name: String, source: BufferedSource) {
             }
         }
 
+        private fun parseData(json: String?): JSONObject? = try {
+            JSON.parseObject(json)
+        } catch (_: JSONException) {
+            null
+        }
+
+        private class Release(val version: AppHelper.Version, val code: Int) : Comparable<Release> {
+            override fun compareTo(other: Release): Int =
+                compareValuesBy(this, other, Release::version, Release::code)
+        }
+
+        private fun JSONObject.release(): Release? {
+            val name = this[VERSION] as? String ?: return null
+            val version = AppHelper.parseVersion(name) ?: return null
+            val code = this[VERSION_CODE]?.toString()?.toIntOrNull() ?: return null
+            return Release(version, code)
+        }
+
         private fun checkData(
             updateData: JSONObject?,
-            tempUpdateData: JSONObject,
+            tempUpdateData: JSONObject?,
             manualChecking: Boolean
         ): Boolean {
-            try {
-                val currentVersion = BuildConfig.VERSION_NAME
-                val currentVersionCode = BuildConfig.VERSION_CODE
-                var updateResult: Int
-                if (updateData != null) {
-                    val version1 = updateData.getString(VERSION) ?: "0.0.0"
-                    val version2 = tempUpdateData.getString(VERSION) ?: "0.0.0"
-                    updateResult = compareVersion(version1, version2)
-                    if (updateResult < 0) {
-                        return true
-                    } else if (updateResult == 0) {
-                        if (updateData.getInteger(VERSION_CODE) < tempUpdateData.getInteger(
-                                VERSION_CODE
-                            )
-                        ) {
-                            return true
-                        }
-                    }
-                    if (!manualChecking) {
-                        return false
-                    }
-                }
-                updateResult = compareVersion(currentVersion, tempUpdateData.getString(VERSION))
-                return if (updateResult < 0) {
-                    true
-                } else currentVersionCode < tempUpdateData.getInteger(VERSION_CODE)
-            } catch (e: JSONException) {
-                Log.e(TAG, e.message, e)
-                Analytics.recordException(e)
-                return false
-            }
+            val remote = tempUpdateData?.release() ?: return false
+            val installed = AppHelper.parseVersion(BuildConfig.VERSION_NAME) ?: return false
+            if (remote <= Release(installed, BuildConfig.VERSION_CODE)) return false
+            if (updateData == null) return true
+
+            val cached = updateData.release() ?: return false
+            return manualChecking || remote > cached
         }
 
         private fun save(client: OkHttpClient, url: String, file: File): Boolean {
