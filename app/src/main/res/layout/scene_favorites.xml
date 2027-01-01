@@ -26,14 +26,63 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <com.hippo.ehviewer.widget.SearchBar
-        android:id="@+id/search_bar"
-        style="@style/CardView.Normal"
+    <LinearLayout
+        android:id="@+id/favorites_top_header"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginLeft="@dimen/gallery_search_bar_margin_h"
-        android:layout_marginTop="@dimen/gallery_search_bar_margin_v"
-        android:layout_marginRight="@dimen/gallery_search_bar_margin_h" />
+        android:orientation="vertical">
+
+        <com.hippo.ehviewer.widget.SearchBar
+            android:id="@+id/search_bar"
+            style="@style/CardView.Normal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="@dimen/gallery_search_bar_margin_h"
+            android:layout_marginTop="@dimen/gallery_search_bar_margin_v"
+            android:layout_marginRight="@dimen/gallery_search_bar_margin_h" />
+
+        <LinearLayout
+            android:id="@+id/favorites_switcher_bar"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="@dimen/gallery_search_bar_margin_h"
+            android:paddingTop="2dp"
+            android:paddingEnd="@dimen/gallery_search_bar_margin_h"
+            android:paddingBottom="2dp">
+
+            <HorizontalScrollView
+                android:id="@+id/favorites_switcher_scroll"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:clipToPadding="false"
+                android:fillViewport="false"
+                android:overScrollMode="never"
+                android:paddingStart="2dp"
+                android:paddingEnd="4dp"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/favorites_switcher_container"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <ImageButton
+                android:id="@+id/favorites_switcher_drawer_btn"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/fav_switcher_open_drawer"
+                android:padding="6dp"
+                android:src="@drawable/v_heart_box_dark_x24"
+                app:tint="?attr/drawableColorPrimary" />
+        </LinearLayout>
+    </LinearLayout>
 
     <com.hippo.widget.FabLayout xmlns:app="http://schemas.android.com/apk/res-auto"
         android:id="@+id/fab_layout"

@@ -133,6 +133,7 @@ object EhUtils {
         Settings.putAvatar(null)
         Settings.putDisplayName(null)
         Settings.putNeedSignIn(true)
+        Settings.clearFavCloudState()
     }
 
     @JvmStatic

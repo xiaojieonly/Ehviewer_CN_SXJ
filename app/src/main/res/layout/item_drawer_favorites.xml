@@ -20,8 +20,17 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
+    android:gravity="center_vertical"
     android:minHeight="?attr/listPreferredItemHeightSmall"
-    android:background="?android:attr/selectableItemBackground">
+    android:background="?android:attr/selectableItemBackground"
+    android:paddingStart="?attr/listPreferredItemPaddingLeft"
+    android:paddingEnd="?attr/listPreferredItemPaddingRight">
+
+    <View
+        android:id="@+id/color_dot"
+        android:layout_width="12dp"
+        android:layout_height="12dp"
+        android:layout_marginEnd="12dp" />
 
     <TextView
         android:id="@+id/key"
@@ -30,16 +39,15 @@
         android:layout_weight="1"
         android:textColor="?android:attr/textColorPrimary"
         android:textAppearance="?attr/textAppearanceListItemSmall"
-        android:gravity="center_vertical"
-        android:paddingLeft="?attr/listPreferredItemPaddingLeft"/>
+        android:gravity="center_vertical" />
 
     <TextView
         android:id="@+id/value"
         android:layout_width="wrap_content"
         android:layout_height="match_parent"
+        android:layout_marginStart="8dp"
         android:textColor="?android:attr/textColorPrimary"
         android:textAppearance="?attr/textAppearanceListItemSmall"
-        android:gravity="center_vertical"
-        android:paddingRight="?attr/listPreferredItemPaddingRight"/>
+        android:gravity="center_vertical" />
 
 </LinearLayout>

@@ -34,20 +34,15 @@ public abstract class GalleryInfoContentHelper extends ContentLayout.ContentHelp
 
   @SuppressLint("UseSparseArrays")
   private Map<Long, GalleryInfo> map = new HashMap<>();
-  private FavouriteStatusRouter.Listener listener;
+  // The map is replaced on restore, so look it up at notification time.
+  private final FavouriteStatusRouter.GalleryLookup lookup = gid -> map.get(gid);
 
   public GalleryInfoContentHelper() {
-    listener = (gid, slot) -> {
-      GalleryInfo info = map.get(gid);
-      if (info != null) {
-        info.favoriteSlot = slot;
-      }
-    };
-    EhApplication.getFavouriteStatusRouter().addListener(listener);
+    EhApplication.getFavouriteStatusRouter().track(lookup);
   }
 
   public void destroy() {
-    EhApplication.getFavouriteStatusRouter().removeListener(listener);
+    EhApplication.getFavouriteStatusRouter().untrack(lookup);
   }
 
   @Override
