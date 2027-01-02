@@ -66,8 +66,11 @@ public class Settings {
         sSettingsPre = PreferenceManager.getDefaultSharedPreferences(sContext);
         sArchiverPre = context.getSharedPreferences("archiver_cache",Context.MODE_PRIVATE);
         sEhConfig = loadEhConfig();
-        if (getDarkModeStatus(context) && isThemeAutoSwitchAvailable()) {
-            putTheme(THEME_DARK);
+        if (isThemeAutoSwitchAvailable()) {
+            int theme = getDarkModeStatus(context) ? THEME_DARK : THEME_LIGHT;
+            if (getTheme() != theme) {
+                putTheme(theme);
+            }
         }
 
         fixDefaultValue();
